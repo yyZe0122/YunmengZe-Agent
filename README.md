@@ -9,7 +9,7 @@ A coding agent for your terminal, written in Go. Explore a codebase, edit files 
 - **Terminal workflow** — switch models, resume conversations, steer an active turn and answer questions without leaving the terminal.
 - **Two execution modes** — inspect and plan with `plan`, or let `agent` edit files and execute commands.
 - **Your choice of model** — connect OpenAI-compatible Chat Completions, Responses, Anthropic Messages or Gemini services, including compatible local endpoints.
-- **Local conversation storage** — sessions, context summaries and memory share a SQLite database. Context compaction handles long tool runs; low-frequency memory curation keeps only evidenced user preferences.
+- **Local conversation storage** — SQLite stores sessions and context summaries. Context compaction handles long tool runs.
 - **Optional capabilities** — load file-based skills and MCP servers, run up to two independent child tasks, search the web and inspect images with the current or a separately configured vision model. Each capability can be disabled in configuration.
 - **One executable** — `ymz` runs on Windows, Linux and macOS; no separate service is needed.
 
@@ -90,18 +90,19 @@ ymz run --mode plan "Explain how this project is organized"
 ymz run --json "Summarize the changes in this workspace"
 ```
 
-Use `ymz models` to list the configured main model, role models and provider catalog entries without requiring complete API credentials. Enabled preference memory refreshes automatically at the start of each run.
+Use `ymz models` to list the configured main model, role models and provider catalog entries without requiring complete API credentials.
 
 ## Configuration
 
 `YMZ_HOME` changes the configuration directory, which also holds `core.db`. `agent.local.json` takes precedence over `agent.json`; the two files are not merged. Start from the [configuration example](configs/agent.json.example) to use another provider or model.
 
-The following switches default to `true`, including when omitted. Set a switch to `false` to disable that capability; existing sessions and memory remain stored.
+Put long-term preferences and work habits in the global `<config>/AGENTS.md` or the project-specific `<workspace>/.yunmengze/AGENTS.md`. See [runtime rules](docs/wiki/skills.md#运行规则).
+
+The following switches default to `true`, including when omitted. Set a switch to `false` to disable that capability. Existing sessions remain stored.
 
 | Capability | Configuration key |
 | --- | --- |
 | File skills | `chat.skills.enabled` |
-| Preference memory | `chat.memory.enabled` |
 | Child tasks | `chat.task.enabled` |
 | Web search, extraction and web child tasks | `chat.web.enabled` |
 | Image analysis | `chat.vision.enabled` |
@@ -117,7 +118,7 @@ Missing credential references block startup only for the main model or enabled c
 | Mode | Behavior |
 | --- | --- |
 | `agent` — default | Executes tools with your current OS account's access, including file changes and shell commands, without approval prompts. |
-| `plan` | Allows inspection, search and discussion. The tool registry blocks file changes, shell, memory edits and MCP. |
+| `plan` | Allows inspection, search and discussion. The tool registry blocks file changes, shell and MCP. |
 
 In the terminal UI, press **Tab** to switch modes while idle, **Ctrl+L** to choose a model, and **Ctrl+S** to resume a session. **Enter** sends a message or queues steering during a run; **Esc** cancels the turn. `/help` lists commands.
 
@@ -128,7 +129,7 @@ For scripts, use `ymz run`. Put flags before the task text; `--json` emits one J
 Double-click `docs/wiki/index.html` to read the wiki offline, or run `start-wiki.cmd` or `python scripts/serve_wiki.py` from the repository root to browse it locally.
 
 - [Getting started](docs/wiki/installation.md) and [configuration](docs/wiki/configuration.md)
-- [Tools](docs/wiki/tools.md), [skills](docs/wiki/skills.md) and [memory](docs/wiki/memory.md)
+- [Tools](docs/wiki/tools.md), [rules and skills](docs/wiki/skills.md)
 - [Architecture](docs/wiki/architecture.md), [provider adapters](docs/wiki/provider-protocols.md) and [database](docs/wiki/database.md)
 - [Contributing](CONTRIBUTING.md) and [release process](docs/release.md)
 

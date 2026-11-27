@@ -33,14 +33,6 @@
     "web": {
       "enabled": true,
       "search": "ddg"
-    },
-    "memory": {
-      "enabled": true,
-      "curator": {
-        "enabled": true,
-        "min_turns": 8,
-        "min_interval": "30m"
-      }
     }
   },
   "mcp": {

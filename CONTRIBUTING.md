@@ -26,13 +26,13 @@ A tool must declare its plan availability and execute through `tools.Registry.Ex
 
 ## Module boundaries
 
-Keep optional capability wiring in the corresponding `internal/agent/feature_*.go` file; MCP connection ownership remains in `internal/agent/mcp.go`. CLI and TUI use Engine operations rather than its private session store or memory manager. Providers return provider-neutral messages and results without depending on tools; tools receive their own configuration values. Memory consumes an evidence interface, while session owns transcript SQL.
+Keep optional capability wiring in the corresponding `internal/agent/feature_*.go` file. MCP connection ownership remains in `internal/agent/mcp.go`. CLI and TUI use Engine session operations, and the session package owns transcript SQL. Providers return provider-neutral messages and results independently of tools. Tools receive their own configuration values.
 
 When replacing or removing a capability, update its implementation, composition calls, configuration, prompts and frontend entries together. Disabled capabilities must skip their initialization and tool registration; disabling skills also skips directory discovery and expansion. Keep existing data and migration history. These are explicit compile-time dependencies and startup configuration switches; keep the [architecture](docs/wiki/architecture.md) and [configuration reference](docs/wiki/configuration.md) aligned with the resulting boundaries.
 
 Keep cross-capability decisions in Agent composition: a web child task needs both task and web, and a separate vision model needs a provider. Do not make one optional package import another optional package's storage or UI. Core conversation, provider and tool contracts must remain usable when an optional capability is disabled; source removal must account for the actual wiring listed in the architecture guide. Do not introduce a plugin runtime, service locator or interface for every concrete type.
 
-Before removing code, inspect production calls, registration, embedded resources and existing assertions. Remove obsolete paths and their exclusive tests together. Keep assertions for current behavior, including protocol conversion, cancellation, tool pairing, preference evidence and persisted legacy data; update their existing fixtures or entry points when the implementation changes. A helper used by tests or a released migration is not automatically dead code. Keep cleanup separate from behavior fixes and record unimplemented findings in the current backlog.
+Before removing code, inspect production calls, registration, embedded resources and existing assertions. Remove obsolete paths and their exclusive tests together. Keep assertions for current behavior, including protocol conversion, cancellation, tool pairing and persisted legacy data. Update their existing fixtures or entry points when the implementation changes. A helper used by tests or a released migration is not automatically dead code. Keep cleanup separate from behavior fixes and record unimplemented findings in the current backlog.
 
 ## Documentation
 

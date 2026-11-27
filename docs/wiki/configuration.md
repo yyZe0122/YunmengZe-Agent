@@ -22,7 +22,7 @@
 | `model` | 新会话默认模型 `provider/model` |
 | `provider` | 按 ID 命名的连接与模型目录 |
 | `models` | 可选模型角色，见下表 |
-| `chat` | 压缩、记忆、技能、子任务、图像、模板和网页设置 |
+| `chat` | 压缩、技能、子任务、图像、模板和网页设置 |
 | `mcp` | MCP 总开关与服务配置 |
 
 模型引用只按第一个 `/` 分隔：`router/vendor/model` 对应 provider `router`、模型 key `vendor/model`。provider 模型目录为空时透传模型段；非空时必须命中目录。
@@ -59,11 +59,10 @@
 | --- | --- | --- |
 | `subagent` | general / explore 子会话 | 父会话模型 |
 | `compact` | 通用摘要压缩 | 当前会话模型 |
-| `memory` | 低频用户偏好整理 | 当前会话模型 |
 | `web` | web 子会话 | subagent → 父会话模型 |
 | `vision` | 独立图像分析 | 当前会话模型原生接收图片；能力未知或不支持时提示配置 |
 
-启用相应功能时，其已配置角色的凭证及模型设置必须通过启动快照解析：subagent 受 task 控制，web 同时受 task / web 控制，vision 受 vision 控制，memory 受 memory / curator 控制，compact 受自动 compaction 控制。角色省略时按表中规则回退，不要求额外配置模型或密钥。关闭自动压缩后仍可手动压缩；需要通用摘要时，配置的 compact 模型不可用会明确报错。
+启动时解析已启用功能对应的角色凭证和模型设置。subagent 受 task 控制，web 同时受 task / web 控制，vision 受 vision 控制，compact 受自动 compaction 控制。省略角色时按表中的默认模型回退。关闭自动压缩后仍可手动压缩。需要通用摘要时，配置的 compact 模型不可用会报错。
 
 `web` 角色不改变搜索后端。续接子会话保留其模型；CLI / TUI 模型选择规则见[使用说明](usage.md)。
 
@@ -75,27 +74,17 @@
 | --- | --- | --- |
 | `max_iterations` | `0` | 0 不限；1–256 限制单次提交的模型循环次数 |
 | `compaction.enabled` | `true` | 自动压缩和超限重试；不关闭基础打包与手动压缩 |
-| `memory.enabled` | `true` | 记忆初始化、工具、注入、整理和维护总开关；保留已有数据 |
 | `skills.enabled` | `true` | 技能发现、工具、补全和 slash 展开；不关闭规则与 chat.commands |
 | `task.enabled` | `true` | 子任务工具和委派提示 |
 | `vision.enabled` | `true` | 图像工具与独立 vision 模型 |
 | `web.enabled` | `true` | 内置网页工具及 web 子任务入口；不限制 shell、MCP 或图片 URL 联网 |
-| `memory.max_inject_runes` | `2000` | 0 用默认；非零 200–16000 |
-| `memory.default_ttl` | 空 | 偏好不默认过期；可设正 Go duration，最多 `8760h`，如 `720h` |
-| `memory.curator.enabled` | `true` | 自动整理用户偏好，受 memory 总开关限制 |
-| `memory.curator.max_facts` | `3` | 0 用默认；非零 1–8 |
-| `memory.curator.min_turns` | `8` | 至少累计多少条直接用户消息；0 用默认，非零 1–64 |
-| `memory.curator.min_interval` | `30m` | 整理尝试的最小间隔；1m–720h，失败也遵守间隔 |
-| `memory.curator.timeout_ms` | `15000` | 0 用默认；非零 1000–120000 毫秒 |
 | `commands.<name>.description` | 空 | 模板说明 |
 | `commands.<name>.template` | 必填 | 非空，最多 8000 字符；见[模板规则](skills.md) |
 | `web.search` | `ddg` | `ddg`、`searxng`、`tavily` |
 | `web.searxng_url` | 空 | searxng 必填 HTTP(S) 基址，无 userinfo；末尾追加 `/search`，勿带尾斜杠或查询参数 |
 | `web.tavily_key` | 空 | tavily 必填密钥 |
 
-整理频率是可调的成本控制参数，不是偏好真实性的判断门槛。偏好采纳规则见[记忆](memory.md)。
-
-关闭可选能力会跳过对应装配与工具注册；已有会话、记忆记录和迁移历史继续保留。`vision.enabled=true` 只启用图像工具，不会让不支持图片的模型获得图像能力。示例中的 `deepseek-chat` 显式设置 `supportsImages=false`；需要识图时配置支持图片的当前模型或 `models.vision`，不需要时可关闭 vision。
+关闭可选能力会跳过对应装配与工具注册。已有会话与迁移历史继续保留。`vision.enabled=true` 启用图像工具。示例中的 `deepseek-chat` 显式设置 `supportsImages=false`。需要识图时配置支持图片的当前模型或 `models.vision`。
 
 ## MCP
 

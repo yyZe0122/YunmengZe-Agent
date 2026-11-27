@@ -25,10 +25,6 @@
         },
         "vision": {
           "type": "string"
-        },
-        "memory": {
-          "type": "string",
-          "description": "Preference curation model; defaults to the current session model."
         }
       }
     },
@@ -166,72 +162,6 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 256
-        },
-        "memory": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "enabled": {
-              "type": "boolean",
-              "default": true,
-              "description": "Enable memory initialization, tools, injection, curation and maintenance. Disabling preserves stored data."
-            },
-            "max_inject_runes": {
-              "anyOf": [
-                {
-                  "const": 0
-                },
-                {
-                  "type": "integer",
-                  "minimum": 200,
-                  "maximum": 16000
-                }
-              ]
-            },
-            "default_ttl": {
-              "type": "string",
-              "description": "Positive Go duration up to 8760h; empty means no default preference expiry. Expired preferences may be relearned from fresh evidence; explicit forget and existing archives remain tombstones."
-            },
-            "curator": {
-              "type": "object",
-              "additionalProperties": false,
-              "properties": {
-                "enabled": {
-                  "type": "boolean",
-                  "default": true,
-                  "description": "Automatically curate preferences after successful root agent runs; also requires chat.memory.enabled."
-                },
-                "max_facts": {
-                  "type": "integer",
-                  "minimum": 0,
-                  "maximum": 8
-                },
-                "timeout_ms": {
-                  "anyOf": [
-                    {
-                      "const": 0
-                    },
-                    {
-                      "type": "integer",
-                      "minimum": 1000,
-                      "maximum": 120000
-                    }
-                  ]
-                },
-                "min_turns": {
-                  "type": "integer",
-                  "minimum": 0,
-                  "maximum": 64,
-                  "default": 8
-                },
-                "min_interval": {
-                  "type": "string",
-                  "default": "30m",
-                  "description": "Minimum interval between curation attempts, 1m..720h."
-                }
-              }
-            }
-          }
         },
         "commands": {
           "type": "object",

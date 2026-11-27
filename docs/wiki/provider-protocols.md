@@ -44,7 +44,7 @@ headers 覆盖同名默认头。Anthropic 默认版本头为 `2023-06-01`，可�
 
 配置的 maxTokens 是调用方输出请求的上限，取两者较小值。配置未指定输出上限时，Engine 取目录输出上限、16384、窗口四分之一的最小值；未知输出上限采用 4096 再受窗口约束。
 
-Chat 的 responseFormat 只在内部请求带 ResponseSchema 时生效：auto 先用 json_schema，遇到对应不支持错误再回退 json_object。当前主循环、压缩、记忆整理均不传该 schema；它不强制普通回复为 JSON，CLI --json 只控制事件封装。
+Chat 的 responseFormat 在内部请求带 ResponseSchema 时生效。auto 先用 json_schema，遇到对应不支持错误再回退 json_object。当前主循环和压缩使用普通回复，CLI `--json` 只控制事件封装。
 
 ## 完成终态与工具派发
 
@@ -59,7 +59,7 @@ Chat 的 responseFormat 只在内部请求带 ResponseSchema 时生效：auto �
 
 Chat 用 `choice.index=0` 定位正文、思考和工具调用，单候选可以省略索引。同一响应或流帧含多个候选时，每项都须给出索引，且必须恰有一个 `0`，否则返回协议错误。表中的完整终态遇到旧式 `message.function_call` 或 `delta.function_call` 字段时会报协议错误。缺少 `finish_reason` 时，主候选有正文、所有候选均未出现工具片段、拒绝或显式非完整终态，且流式请求收到 `[DONE]`，才按纯文本完整回复处理。任意候选拒绝或报告非完整终态都会阻止同批工具派发。拒绝正文仍会保留。
 
-主循环收到截断或其他非完整终态时，保存可展示的正文、思考和完成事件携带的用量，并报告原因。`response.failed` 和中途断流会报错，并保存此前收到的正文和思考。通用摘要压缩收到完整终态和非空正文才写入摘要并推进 `summary_through`。独立识图和记忆整理收到拒绝、截断或其他非完整终态时也会报错。
+主循环收到截断或其他非完整终态时，保存可展示的正文、思考和完成事件携带的用量，并报告原因。`response.failed` 和中途断流会报错，并保存此前收到的正文和思考。通用摘要压缩收到完整终态和非空正文才写入摘要并推进 `summary_through`。独立识图收到拒绝、截断或其他非完整终态时也会报错。
 
 Chat 收到 `event: error` 或含非空错误对象的帧时返回服务错误。Anthropic 的内容块事件必须提供索引，所有块都必须在 `message_delta` 报告 `stop_reason` 前关闭，并收到 `message_stop` 才完成流。Gemini 的 `promptFeedback.blockReason` 直接结束被拦截的输入。候选给出 `finishReason` 后只接收用量更新，服务端响应体自然结束且通过 SSE 长度检查后才交付终态。传输中断或本地读取超限会报错并阻止工具交付，即使已收到 `STOP`。
 

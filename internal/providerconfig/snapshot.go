@@ -105,7 +105,6 @@ func LoadSnapshot(dir string) (*Snapshot, error) {
 		{RoleCompact, snapshot.Chat.CompactionEnabled()},
 		{RoleWeb, snapshot.Chat.TaskEnabled() && snapshot.Chat.WebEnabled()},
 		{RoleVision, snapshot.Chat.VisionEnabled()},
-		{RoleMemory, snapshot.Chat.MemoryCuratorEnabled()},
 	} {
 		if ref := snapshot.Roles[role.name]; role.enabled && ref != "" {
 			if _, err = snapshot.Resolve(ref); err != nil {

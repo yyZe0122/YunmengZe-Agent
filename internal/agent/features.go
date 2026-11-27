@@ -26,14 +26,9 @@ func (e *Engine) registry(s session.Session, options RunOptions, catalog *skillc
 				return nil, errors.New("question is required; at most 12 options")
 			}
 			answer, err := options.Ask(ctx, q)
-			var original *string
-			if !env.Child && !env.ReadOnly {
-				original = &answer
-			}
-			return tools.Result{Text: answer, UserText: original}, err
+			return tools.Result{Text: answer}, err
 		}})
 	}
-	e.registerMemory(r)
 	e.registerTask(r, s, options)
 	e.registerMCP(r)
 	if err := e.registerVision(r, s); err != nil {

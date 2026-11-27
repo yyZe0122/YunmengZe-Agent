@@ -6,7 +6,6 @@
 
 | 项目 | 待处理内容 | 约束 |
 | --- | --- | --- |
-| [记忆注入缓存](../../internal/memory/manager.go) | 评估将 Manager 的按会话快照收缩到单次运行作用域 | 暂缓删除缓存及相关接口；现有 TestStoreFreeze 依赖缓存语义，测试文件目前保持不变。运行内前缀固定、下一次运行自动刷新。 |
 | [MCP 子会话连接](../../internal/agent/mcp.go) | 决定子任务结束后是否释放连接 | 当前保留至 Engine 退出，支持 task_id 续接时复用服务端状态；提前回收会丢失临时状态，实施前确认。 |
 | [模型缓存选择](../../internal/modelcatalog/refresh.go) | 评估“条目数不少于内嵌目录”的选择条件 | 条目数量不等于更新时间；调整条件前确认所需的缓存优先规则。 |
 
@@ -15,11 +14,10 @@
 | 范围 | 最小方案 | 完成边界 |
 | --- | --- | --- |
 | [CLI](../../cmd/ymz/main.go) | 按入口职责将离线 sessions / db 命令移到同包文件 | 离线操作继续不依赖模型凭证，不新增命令框架。 |
-| [TUI](../../internal/tui/commands.go) | 将技能、记忆的命令呈现与处理集中到对应文件 | 保留公共输入状态机，不为单个前端引入接口体系。 |
+| [TUI](../../internal/tui/commands.go) | 将技能命令的呈现与处理集中到对应文件 | 保留公共输入状态机，不为单个前端引入接口体系。 |
 | [Agent 装配](../../internal/agent/engine.go)、[主循环](../../internal/agent/loop.go) | 收拢可选能力的初始化、提示、运行结束与关闭接入点 | 使用具体结构体和显式调用；保留执行、持久化和压缩顺序。 |
 | [task 调度](../../internal/agent/execution.go) | 将独立批次识别与调度集中到 task 能力的实现文件 | 保留叶子子会话、模式继承、最多两个独立任务并行和结果保存顺序。 |
 | [模板与技能展开](../../internal/agent/feature_skills.go) | 分开公共配置模板与技能展开 | 移除技能后仍可使用 chat.commands 和运行规则，关闭技能不扫描目录。 |
-| [记忆条目与整理](../../internal/memory/preferences.go) | 将纠正、遗忘和整理游标 SQL 收敛到 Store | 保留证据、TTL、遗忘标记、FTS 和历史查询；维护与生命周期操作仍有效。 |
 | [上下文统计](../../internal/contextpack/pack.go) | 将 DroppedMessages 的名称与“删除轮次”的实际统计单位统一 | 需同步现有调用和相关断言；测试文件修改另行确认。 |
 | [Provider 传输](../../internal/providers/) | 评估 SSE 读取机制中可直接共享的部分 | 只归并相同机制，保留各协议的事件、错误、签名、回放和兼容回退行为。 |
 

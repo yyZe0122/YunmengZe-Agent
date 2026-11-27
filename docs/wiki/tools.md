@@ -28,19 +28,18 @@ HTTP 读取超限会返回明确错误，搜索响应必须完整。web_extract 
 
 源码：[文件](../../internal/tools/files.go)、[shell](../../internal/tools/shell.go)、[网页](../../internal/tools/web.go)、[搜索后端](../../internal/tools/web_helpers.go)、[网页与图片共用的 HTTP 请求](../../internal/tools/http.go)。
 
-## 技能、问答、记忆与子任务
+## 技能、问答与子任务
 
 | 工具 | 参数 | 模式 / 注册条件 | 用途 |
 | --- | --- | --- | --- |
 | `skills_list` | 无 | 两者；skills 启用 | 列出技能 ID、描述和来源 |
 | `skill_view` | `id`；（`file_path`） | 两者；skills 启用 | 读取[技能正文或目录内文件](skills.md) |
 | `ask_user` | `question`；（`options`、`multiple`） | 两者；仅 TUI | 非空问题，最多 12 选项，同步等待回答，多个子任务问题在 TUI 排队 |
-| `memory_search` | `query` | 两者；记忆启用 | 查当前会话与全局有效事实，最多 20 条；空 query 列表 |
 | `task` | `prompt`；（`kind`、`task_id`、`independent`） | 两者；task 启用且仅父会话可用 | 新建或续接叶子子会话，默认 kind=general |
 
 task 的 kind 可选 general / explore / web；关闭 web 后 schema 不提供 web，恢复已有 web 子会话也会明确拒绝。explore 固定 plan，其余继承父模式。续接只能使用当前父会话的 task_id，不能改 kind。同步返回 task_id、result 和可选 error；子会话消息独立保存，不能再调用 task。只有较大、目标独立、文件不重叠的任务才应设 independent=true。连续独立 task 最多两个并行，该批次结束后按调用顺序保存结果，再执行后续工具；普通串行工具完成后立即保存结果。保存失败时停止后续调用并尝试保存未执行原因。子结果文字最多 10000 字节，主 Agent 统一收尾。模型选择见[配置](configuration.md)。
 
-源码：[装配入口](../../internal/agent/features.go)、[技能](../../internal/agent/feature_skills.go)、[记忆](../../internal/agent/feature_memory.go)、[子会话](../../internal/agent/feature_task.go)。
+源码见[装配入口](../../internal/agent/features.go)、[技能](../../internal/agent/feature_skills.go)和[子会话](../../internal/agent/feature_task.go)。
 
 ## MCP 与图片
 

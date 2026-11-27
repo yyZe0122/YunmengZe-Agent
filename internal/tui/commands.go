@@ -23,9 +23,6 @@ func (m model) helpText() string {
 	if m.engine.Config.SkillsEnabled() {
 		text += "/skills 查看技能 · /<skill-id> [参数] 加载技能\n"
 	}
-	if m.engine.Config.MemoryEnabled() {
-		text += "/memory 查看记忆及来源\n/memory forget <id> 遗忘 · /memory edit <id> <偏好> 纠正\n"
-	}
 	return text
 }
 
@@ -54,7 +51,7 @@ func (m *model) command(text string) (bool, tea.Cmd) {
 	}
 	if m.busy {
 		switch name {
-		case "model", "mode", "sessions", "resume", "compact", "skills", "memory", "status":
+		case "model", "mode", "sessions", "resume", "compact", "skills", "status":
 			m.status = "请先结束或取消当前运行"
 			return true, nil
 		}
@@ -141,45 +138,6 @@ func (m *model) command(text string) (bool, tea.Cmd) {
 			}
 		}()
 		return true, waitEvent(events, root)
-	case "memory":
-		if !m.engine.Config.MemoryEnabled() {
-			m.status = "记忆已禁用"
-			break
-		}
-		action, rest, _ := strings.Cut(args, " ")
-		if action == "forget" || action == "edit" {
-			if m.mode == session.Plan {
-				m.status = "plan 模式不能修改记忆"
-				break
-			}
-			var err error
-			if action == "forget" {
-				err = m.engine.ForgetMemory(m.ctx, m.mode, strings.TrimSpace(rest))
-			} else {
-				id, content, _ := strings.Cut(rest, " ")
-				err = m.engine.CorrectMemory(m.ctx, m.mode, id, content)
-			}
-			if err != nil {
-				m.status = err.Error()
-			} else {
-				m.status = "记忆已更新，下次运行生效"
-			}
-			break
-		}
-		entries, err := m.engine.MemoryEntries(m.ctx, m.session.ID)
-		if err != nil {
-			m.status = err.Error()
-			break
-		}
-		var lines []string
-		for _, e := range entries {
-			line := fmt.Sprintf("%s [%s] %s", e.ID, e.Kind, e.Content)
-			for _, ev := range e.Evidence {
-				line += fmt.Sprintf("\n  来源消息 %d: %s", ev.MessageID, ev.Quote)
-			}
-			lines = append(lines, line)
-		}
-		m.entries = append(m.entries, entry{role: "info", text: strings.Join(lines, "\n")})
 	case "status":
 		m.entries = append(m.entries, entry{role: "info", text: fmt.Sprintf("mode: %s\nmodel: %s\nsession: %s\nworkspace: %s", m.mode, m.modelRef, m.session.ID, m.session.Workspace)})
 	default:
@@ -191,9 +149,6 @@ func (m *model) command(text string) (bool, tea.Cmd) {
 
 func (m *model) commandNames() {
 	m.commands = []string{"new", "sessions", "resume", "model", "mode", "compact", "status", "help", "quit"}
-	if m.engine.Config.MemoryEnabled() {
-		m.commands = append(m.commands, "memory")
-	}
 	if m.engine.Config.SkillsEnabled() {
 		m.commands = append(m.commands, "skills")
 	}

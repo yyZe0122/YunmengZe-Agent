@@ -50,7 +50,7 @@ run 的任务可使用技能或模板，如 `ymz run "/review 当前修改"`，�
 | PgUp、PgDn / Ctrl+U、Ctrl+D | 整页 / 半页滚动 |
 | `e` / `E` / `c`（输入为空） | 切换最近块 / 展开全部 / 折叠全部工具与思考 |
 
-模型选择器标出启动时不可用的模型及原因；包括准备新会话时的选择在内，选择不可用模型会立即报错并保留原选择。技能 / 记忆禁用后不出现在帮助和补全中；手动输入对应管理命令会提示禁用。
+模型选择器标出启动时不可用的模型及原因。选择不可用模型会立即报错并保留原选择，准备新会话时亦如此。启用技能后，帮助和补全会显示技能入口。禁用时手动输入 `/skills` 会提示禁用。
 
 选择器和 slash 补全用 ↑↓、Enter、Esc。运行中发送的消息进入最多 32 条的纠偏队列，在下次模型循环处理，不打断当前工具；结束时未消费的内容回填输入框。
 
@@ -62,13 +62,13 @@ run 的任务可使用技能或模板，如 `ymz run "/review 当前修改"`，�
 | `/mode plan`、`/mode agent` | 设置模式 |
 | `/skills`、`/<技能 ID> [参数]`、`/<模板名> [参数]` | [发现技能或展开消息](skills.md) |
 | `/compact [重点]` | 手动压缩较早的对话，Esc 可取消 |
-| `/memory` | [查看、纠正或遗忘偏好及证据](memory.md) |
-| `/memory edit <id> <偏好>`、`/memory forget <id>` | 纠正或遗忘记录，仅 agent |
 | `/status` | 显示模式、模型、会话 ID、工作目录 |
 | `/help` | 帮助 |
 | `/quit`、`/q`、`/exit` | 取消当前运行并退出 |
 
 运行中只允许内置的 `/help`、`/new`、退出命令；技能与模板可作为纠偏排队。新会话首次发送时才保存，`/new` 不删旧会话；模型与模式保存到会话，不改全局配置。子会话不在选择器中，由父会话使用 task_id 续接。
+
+在 `<config>/AGENTS.md` 管理长期偏好和工作习惯，在 `<workspace>/.yunmengze/AGENTS.md` 管理项目专用规则。见[运行规则](skills.md#运行规则)。
 
 `ask_user` 只在 TUI 可用：↑↓ 选项，多选时空输入可按 Space 勾选，Enter 提交；手动文本优先，Esc 取消本轮；多个子任务问题排队。子任务进度独立显示，不混入主回复；文件编辑直接显示有界差异预览。运行诊断追加到 `<config>/ymz.log`，启动准备错误可能写入 stderr。
 
@@ -78,7 +78,7 @@ run 的任务可使用技能或模板，如 `ymz run "/review 当前修改"`，�
 | --- | --- |
 | `session` | `id`：本次会话 |
 | `delta`、`thinking`、`info` | `text`：正文、思考或运行信息 |
-| `usage` | `usage`：token 与可选缓存用量；辅助调用另有 `purpose`（compact、memory、vision_analyze） |
+| `usage` | `usage` 包含 token 与可选缓存用量。辅助调用包含 `purpose`（compact、vision_analyze） |
 | `assistant_end` | 当前 assistant 响应已保存，不表示任务结束 |
 | `tool_start`、`tool_progress`、`tool_end` | `tool` 为工具名，`text` 为 JSON 参数或结果 / 错误观察 |
 | `task_start`、`task_end` | `task_id`、`text`：子任务开始与结果状态 |

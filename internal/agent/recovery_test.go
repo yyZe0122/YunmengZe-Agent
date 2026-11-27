@@ -650,31 +650,6 @@ data: {"type":"message_stop"}
 	}
 }
 
-func TestMemoryCuratorRefusalLeavesCursor(t *testing.T) {
-	const body = `{"choices":[{"message":{"refusal":"[]"},"finish_reason":"stop"}]}`
-	b := fixtureBinding(t, providerconfig.ProtocolOpenAIChat, body, "")
-	engine, s := newTestEngine(t, b)
-	engine.Config.Memory = &providerconfig.ChatMemoryConfig{Curator: &providerconfig.ChatMemoryCuratorConfig{MinTurns: 1}}
-	if err := engine.initMemory(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	text := "Always use short replies."
-	appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleUser, Content: text, UserText: &text})
-	var notice string
-	engine.curateMemory(t.Context(), s, RunOptions{Emit: func(event Event) {
-		if event.Type == "info" {
-			notice = event.Text
-		}
-	}})
-	var through int64
-	if err := engine.db.SQL().QueryRowContext(t.Context(), `SELECT through_message_id FROM memory_curation_state WHERE id=1`).Scan(&through); err != nil {
-		t.Fatal(err)
-	}
-	if through != 0 || !strings.Contains(notice, `memory model did not complete normally (finish reason "refusal")`) {
-		t.Fatalf("curation cursor = %d, notice = %q", through, notice)
-	}
-}
-
 type testCompletionProvider struct {
 	response       providerapi.CompletionResponse
 	beforeComplete func()
@@ -714,7 +689,7 @@ func newTestEngine(t *testing.T, b binding) (*Engine, session.Session) {
 		providers: map[string]binding{"test/model": b},
 		Config: providerconfig.ChatConfig{
 			MaxIterations: 2, Compaction: disabled, Skills: disabled, Task: disabled, Vision: disabled,
-			Web: &providerconfig.ChatWebConfig{Enabled: &off}, Memory: &providerconfig.ChatMemoryConfig{Enabled: &off},
+			Web: &providerconfig.ChatWebConfig{Enabled: &off},
 		},
 	}
 	t.Cleanup(func() {

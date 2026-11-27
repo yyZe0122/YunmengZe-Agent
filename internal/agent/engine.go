@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"sync"
 
-	"github.com/yyZe0122/yunmengze-agent/internal/memory"
 	"github.com/yyZe0122/yunmengze-agent/internal/modelcatalog"
 	"github.com/yyZe0122/yunmengze-agent/internal/providerconfig"
 	"github.com/yyZe0122/yunmengze-agent/internal/providers"
@@ -31,7 +30,6 @@ type Engine struct {
 	Main       string
 	Roles      map[string]string
 	Models     []providerconfig.ModelRef
-	memory     *memory.Manager
 	db         *sqlite.DB
 	mcp        providerconfig.MCPConfig
 	mu         sync.Mutex
@@ -102,10 +100,6 @@ func Open(ctx context.Context, configDir, workspace string) (*Engine, error) {
 	}
 	e.db = db
 	e.store = session.New(db.SQL())
-	if err = e.initMemory(ctx); err != nil {
-		db.Close()
-		return nil, err
-	}
 	opened = true
 	return e, nil
 }
@@ -122,9 +116,6 @@ func (e *Engine) Close() error {
 	for _, client := range e.mcpClients {
 		client.cancel()
 		_ = client.session.Close()
-	}
-	if e.memory != nil {
-		_ = e.memory.Shutdown(context.Background())
 	}
 	return e.db.Close()
 }

@@ -55,22 +55,16 @@ func (e *Engine) Run(ctx context.Context, id, input string, options RunOptions) 
 	if err != nil {
 		return "", err
 	}
-	userText := input
 	input, err = e.expand(input, catalog)
 	if err != nil {
 		return "", err
 	}
-	var original *string
-	if s.ParentID == "" && s.Mode == session.Agent && !strings.HasPrefix(userText, "/") {
-		original = &userText
-	}
-	if _, err = e.store.AppendWithLease(ctx, id, token, providerapi.Message{Role: providerapi.RoleUser, Content: input, UserText: original}, providerapi.Usage{}); err != nil {
+	if _, err = e.store.AppendWithLease(ctx, id, token, providerapi.Message{Role: providerapi.RoleUser, Content: input}, providerapi.Usage{}); err != nil {
 		return "", err
 	}
 	env := tools.Env{Workspace: s.Workspace, SessionID: id, ReadOnly: s.Mode == session.Plan, Child: s.ParentID != ""}
 	defs := registry.Definitions(env)
-	e.RefreshMemory(s.ID)
-	prefix := e.prefix(ctx, s, catalog)
+	prefix := e.prefix(s, catalog)
 	var records []session.Record
 	after := s.SummaryThrough
 	last := ""
@@ -90,16 +84,11 @@ func (e *Engine) Run(ctx context.Context, id, input string, options RunOptions) 
 					continue
 				}
 				if strings.TrimSpace(text) != "" {
-					rawText := text
 					text, err = e.expand(text, catalog)
 					if err != nil {
 						return last, err
 					}
-					var original *string
-					if s.ParentID == "" && s.Mode == session.Agent && !strings.HasPrefix(rawText, "/") {
-						original = &rawText
-					}
-					if _, err = e.store.AppendWithLease(ctx, id, token, providerapi.Message{Role: providerapi.RoleUser, Content: text, UserText: original}, providerapi.Usage{}); err != nil {
+					if _, err = e.store.AppendWithLease(ctx, id, token, providerapi.Message{Role: providerapi.RoleUser, Content: text}, providerapi.Usage{}); err != nil {
 						return last, err
 					}
 					options.emit(Event{Type: "steer", Text: text})
@@ -210,13 +199,12 @@ func (e *Engine) Run(ctx context.Context, id, input string, options RunOptions) 
 			if options.Inbox != nil && len(options.Inbox) > 0 {
 				continue
 			}
-			e.curateMemory(ctx, s, options)
 			return last, nil
 		}
 	}
 }
 
-func (e *Engine) prefix(ctx context.Context, s session.Session, catalog *skillcatalog.Catalog) string {
+func (e *Engine) prefix(s session.Session, catalog *skillcatalog.Catalog) string {
 	prefix := fmt.Sprintf("YunmengZe %s is a local coding agent. Complete the user's task using the available tools. Tool errors are observations; use them to correct your next step.\nMode: %s. Workspace: %s. Model: %s.\n", version.Version, s.Mode, s.Workspace, s.Model)
 	if s.Mode == session.Plan {
 		prefix += "Plan mode is read-only. Inspect and explain; do not try to bypass unavailable tools.\n"
@@ -231,7 +219,6 @@ func (e *Engine) prefix(ctx context.Context, s session.Session, catalog *skillca
 			prefix += sk.ID + ": " + sk.Description + "\n"
 		}
 	}
-	prefix += e.memoryBlock(ctx, s.ID)
 	if e.Config.TaskEnabled() && s.ParentID == "" {
 		prefix += "\nUse task only when substantial independent work benefits from delegation. Set independent only for tasks with no dependencies and no overlapping files; never delegate routine small edits. The parent integrates results.\n"
 	}

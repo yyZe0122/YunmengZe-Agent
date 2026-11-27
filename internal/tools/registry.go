@@ -25,10 +25,9 @@ type Env struct {
 
 // Result carries image observations separately from bounded textual output.
 type Result struct {
-	UserText *string
-	Text     string
-	Images   []providerapi.ImagePart
-	Usage    *providerapi.Usage
+	Text   string
+	Images []providerapi.ImagePart
+	Usage  *providerapi.Usage
 }
 type Handler func(context.Context, Env, json.RawMessage) (any, error)
 type Tool struct {

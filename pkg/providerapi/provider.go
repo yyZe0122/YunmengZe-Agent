@@ -23,10 +23,8 @@ const (
 )
 
 type Message struct {
-	// UserText is the original direct input; omitted for skills, child prompts and imported history.
-	UserText *string `json:"user_text,omitempty"`
-	Role     Role    `json:"role"`
-	Content  string  `json:"content"`
+	Role    Role   `json:"role"`
+	Content string `json:"content"`
 	// Thinking is optional model reasoning/scratchpad (not sent back as user-visible
 	// content unless the UI chooses to show it). Provider-neutral; may be empty.
 	Thinking   string      `json:"thinking,omitempty"`

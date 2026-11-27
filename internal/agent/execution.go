@@ -89,7 +89,7 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 		call, result := calls[index], results[index]
 		saveCtx, done := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer done()
-		_, err := e.store.AppendWithLease(saveCtx, id, token, providerapi.Message{Role: providerapi.RoleTool, ToolCallID: call.ID, Content: result.Text, Images: result.Images, UserText: result.UserText}, providerapi.Usage{})
+		_, err := e.store.AppendWithLease(saveCtx, id, token, providerapi.Message{Role: providerapi.RoleTool, ToolCallID: call.ID, Content: result.Text, Images: result.Images}, providerapi.Usage{})
 		return err
 	}
 	var saveErrors []error

@@ -22,7 +22,7 @@ type File struct {
 	Schema string `json:"$schema,omitempty"`
 	Model  string `json:"model"`
 	// Models maps optional role → provider/model . Unset role falls back to Model.
-	// Allowed keys: subagent, compact, web, vision, memory. Unknown keys are rejected.
+	// Allowed keys: subagent, compact, web, vision. Unknown keys are rejected.
 	Models   map[string]string   `json:"models,omitempty"`
 	Provider map[string]Provider `json:"provider"`
 	// Chat configures optional features of the local loop.
@@ -38,7 +38,6 @@ const (
 	RoleCompact  = "compact"
 	RoleWeb      = "web"
 	RoleVision   = "vision"
-	RoleMemory   = "memory"
 )
 
 // AllowedModelRoles are keys permitted under top-level "models" (excluding main).
@@ -47,7 +46,6 @@ var AllowedModelRoles = map[string]struct{}{
 	RoleCompact:  {},
 	RoleWeb:      {},
 	RoleVision:   {},
-	RoleMemory:   {},
 }
 
 func allowedModelRoleList() string {

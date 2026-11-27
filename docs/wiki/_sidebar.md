@@ -6,7 +6,6 @@
 - **功能**
   - [工具](/tools.md)
   - [规则、技能与模板](/skills.md)
-  - [记忆](/memory.md)
 - **实现与维护**
   - [架构与上下文](/architecture.md)
   - [Provider 协议](/provider-protocols.md)

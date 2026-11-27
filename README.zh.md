@@ -9,7 +9,7 @@
 - **终端交互**：切换模型、恢复会话、运行中补充要求，并直接回答 Agent 的澄清问题。
 - **两种执行模式**：使用 `plan` 阅读和规划，使用 `agent` 修改文件、运行命令。
 - **自由选择模型**：支持 OpenAI 兼容 Chat Completions、Responses、Anthropic Messages 和 Gemini，也可连接兼容协议的本地服务。
-- **本地保存会话**：会话、上下文摘要和记忆存入同一个 SQLite 数据库，支持长工具任务的上下文压缩，并低频整理有证据的用户偏好。
+- **本地保存会话**：会话与上下文摘要存入 SQLite，支持长工具任务的上下文压缩。
 - **可选功能**：加载文件技能和 MCP 服务、最多并行执行两个独立子任务、搜索网页，并使用当前模型或单独配置的图像模型识图；每项能力均可通过配置关闭。
 - **单个可执行文件**：`ymz` 支持 Windows、Linux 和 macOS，无需单独启动后台服务。
 
@@ -90,18 +90,19 @@ ymz run --mode plan "解释这个项目的结构"
 ymz run --json "总结当前工作区的修改"
 ```
 
-使用 `ymz models` 列出配置的主模型、角色模型和 provider 目录模型，不要求密钥齐全。启用记忆后，每次运行开始会自动刷新偏好注入。
+使用 `ymz models` 列出配置的主模型、角色模型和 provider 目录模型，不要求密钥齐全。
 
 ## 配置
 
 通过 `YMZ_HOME` 可以更换配置目录，`core.db` 也保存在该目录。`agent.local.json` 优先于 `agent.json`，两者不合并。其他 provider 和模型可参照[配置示例](configs/agent.json.example)填写。
 
-以下开关默认均为 `true`，省略时也保持启用。设为 `false` 可关闭对应能力，已有会话和记忆数据继续保留。
+长期偏好和工作习惯写入全局 `<config>/AGENTS.md`，项目专用规则写入 `<workspace>/.yunmengze/AGENTS.md`。见[运行规则](docs/wiki/skills.md#运行规则)。
+
+以下开关默认均为 `true`，省略时也保持启用。设为 `false` 可关闭对应能力，已有会话继续保留。
 
 | 能力 | 配置项 |
 | --- | --- |
 | 文件技能 | `chat.skills.enabled` |
-| 用户偏好记忆 | `chat.memory.enabled` |
 | 子任务 | `chat.task.enabled` |
 | 网页搜索、提取及 web 子任务 | `chat.web.enabled` |
 | 图像分析 | `chat.vision.enabled` |
@@ -117,7 +118,7 @@ ymz run --json "总结当前工作区的修改"
 | 模式 | 行为 |
 | --- | --- |
 | `agent`，默认 | 使用当前操作系统账户的权限执行工具，包括修改文件和运行 shell，不弹出审批请求。 |
-| `plan` | 允许阅读、搜索与讨论；工具注册表阻止文件修改、shell、记忆修改和 MCP。 |
+| `plan` | 允许阅读、搜索与讨论。工具注册表阻止文件修改、shell 和 MCP。 |
 
 TUI 空闲时按 **Tab** 切换模式，**Ctrl+L** 选择模型，**Ctrl+S** 恢复会话。**Enter** 发送消息，运行中则排队补充要求；**Esc** 取消本轮。输入 `/help` 查看命令。
 
@@ -128,7 +129,7 @@ TUI 空闲时按 **Tab** 切换模式，**Ctrl+L** 选择模型，**Ctrl+S** 恢
 双击 `docs/wiki/index.html` 可离线阅读 Wiki，也可在仓库根目录运行 `start-wiki.cmd` 或 `python scripts/serve_wiki.py` 本地浏览。
 
 - [安装与启动](docs/wiki/installation.md)、[配置](docs/wiki/configuration.md)
-- [工具](docs/wiki/tools.md)、[技能](docs/wiki/skills.md)、[记忆](docs/wiki/memory.md)
+- [工具](docs/wiki/tools.md)、[规则与技能](docs/wiki/skills.md)
 - [架构](docs/wiki/architecture.md)、[Provider 适配](docs/wiki/provider-protocols.md)、[数据库](docs/wiki/database.md)
 - [贡献指南](CONTRIBUTING.md)、[发布流程](docs/release.md)
 

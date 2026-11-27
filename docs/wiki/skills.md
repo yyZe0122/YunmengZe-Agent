@@ -4,7 +4,7 @@
 
 ## 运行规则
 
-每次运行开始只依次读取 `<config>/AGENTS.md` 和 `<workspace>/.yunmengze/AGENTS.md`，每份读取最多 128 KiB、注入最多 8000 字符。`ymz` 只自动创建缺失的 `<config>/AGENTS.md`。仓库根目录的 `AGENTS.md` 不会自动加载。
+把通用偏好和工作习惯写入 `<config>/AGENTS.md`，把项目专用规则写入 `<workspace>/.yunmengze/AGENTS.md`。每次运行开始按此顺序读取两份文件，每份读取最多 128 KiB、注入最多 8000 字符。`ymz` 只自动创建缺失的 `<config>/AGENTS.md`。仓库根目录的 `AGENTS.md` 不会自动加载。
 
 启动准备时，已有的 `<config>/AGENTS.md` 为目录、符号链接等非普通文件会报错并中止启动。每轮读取时，非普通文件、直接符号链接、越界路径、读取或指令扫描失败的规则会被跳过。规则不改变 plan 的工具限制。
 
