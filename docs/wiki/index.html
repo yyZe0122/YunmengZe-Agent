@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="YunmengZe Agent 的使用与实现文档">
+  <title>YunmengZe Agent</title>
+  <link rel="stylesheet" href="assets/docsify-core.min.css">
+  <link rel="stylesheet" href="assets/site.css">
+</head>
+<body>
+  <div id="app">正在载入 Wiki……</div>
+  <noscript>网页目录和搜索需要 JavaScript，也可直接阅读 Wiki 目录中的 Markdown 文件。</noscript>
+  <script>
+    window.$docsify = {
+      name: 'YunmengZe Agent',
+      nameLink: '#/',
+      homepage: 'README.md',
+      loadSidebar: true,
+      relativePath: true,
+      auto2top: true,
+      maxLevel: 3,
+      subMaxLevel: 2,
+      notFoundPage: '_404.md',
+      executeScript: false,
+      nativeEmoji: true,
+      alias: {
+        '/.+/_sidebar\\.md': '/_sidebar.md'
+      },
+      noCompileLinks: ['\\.\\./.*'],
+      search: {
+        paths: 'auto',
+        maxAge: 0,
+        namespace: 'yunmengze-agent-wiki',
+        placeholder: '搜索 Wiki',
+        noData: '没有找到相关内容',
+        depth: 3,
+        resultSource: 'breadcrumb'
+      },
+      plugins: [function (hook, vm) {
+        if (location.protocol === 'file:') return;
+
+        // Resolve links outside the served Wiki to the public repository.
+        const wikiRoot = new URL('/docs/wiki/', location.origin);
+        hook.doneEach(() => {
+          const page = new URL(vm.route.file.replace(/^\/+/, ''), wikiRoot);
+          for (const link of document.querySelectorAll('.markdown-section a[href^="../"]')) {
+            const target = new URL(link.getAttribute('href'), page);
+            if (target.pathname.startsWith(wikiRoot.pathname)) continue;
+
+            const view = target.pathname.endsWith('/') ? 'tree' : 'blob';
+            link.href = 'https://github.com/yyZe0122/YunmengZe-Agent/' + view + '/main'
+              + target.pathname + target.search + target.hash;
+          }
+        });
+      }]
+    };
+
+    function useOfflinePages(pages) {
+      const config = window.$docsify;
+      for (const [name, markdown] of Object.entries(pages)) {
+        // Docsify checks the extension after resolving aliases. The fragment
+        // supplies that extension without changing the blob identifier.
+        const url = URL.createObjectURL(new Blob([markdown], { type: 'text/markdown;charset=utf-8' })) + '#page.md';
+        const route = name.slice(0, -3).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        config.alias['/?' + route + '(?:\\.md)?'] = url;
+        if (name === 'README.md') config.alias['/'] = url;
+      }
+      config.routes = { '.*': pages['_404.md'] };
+    }
+  </script>
+  <script src="assets/offline-pages.js"></script>
+  <script src="assets/docsify.min.js"></script>
+  <script src="assets/search.min.js"></script>
+</body>
+</html>

@@ -2,6 +2,8 @@
 
 [Wiki](wiki/README.md) 是当前实现的完整说明入口。项目介绍与快速开始见[中文 README](../README.zh.md)或 [English README](../README.md)。
 
+在仓库根目录双击 `docs/wiki/index.html` 可离线阅读，双击 `start-wiki.cmd` 可启动本地预览。更多用法见 [Wiki 使用与维护](wiki/wiki.md)。
+
 | 文档 | 用途 |
 | --- | --- |
 | [Wiki](wiki/README.md) | 当前使用方式、配置字段、工具行为与代码结构 |

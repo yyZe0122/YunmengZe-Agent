@@ -125,6 +125,8 @@ For scripts, use `ymz run`. Put flags before the task text; `--json` emits one J
 
 ## Documentation
 
+Double-click `docs/wiki/index.html` to read the wiki offline, or run `start-wiki.cmd` or `python scripts/serve_wiki.py` from the repository root to browse it locally.
+
 - [Getting started](docs/wiki/installation.md) and [configuration](docs/wiki/configuration.md)
 - [Tools](docs/wiki/tools.md), [skills](docs/wiki/skills.md) and [memory](docs/wiki/memory.md)
 - [Architecture](docs/wiki/architecture.md), [provider adapters](docs/wiki/provider-protocols.md) and [database](docs/wiki/database.md)

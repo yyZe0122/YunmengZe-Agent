@@ -1,8 +1,9 @@
 # Keep repository content deterministic across Windows, Linux, and macOS.
 * text=auto eol=lf
 
-# PowerShell scripts are primarily executed on Windows.
+# Windows scripts use CRLF.
 *.ps1 text eol=crlf
+*.cmd text eol=crlf
 
 # Binary artifacts must never be line-ending normalized.
 *.png binary

@@ -125,6 +125,8 @@ TUI 空闲时按 **Tab** 切换模式，**Ctrl+L** 选择模型，**Ctrl+S** 恢
 
 ## 文档
 
+双击 `docs/wiki/index.html` 可离线阅读 Wiki，也可在仓库根目录运行 `start-wiki.cmd` 或 `python scripts/serve_wiki.py` 本地浏览。
+
 - [安装与启动](docs/wiki/installation.md)、[配置](docs/wiki/configuration.md)
 - [工具](docs/wiki/tools.md)、[技能](docs/wiki/skills.md)、[记忆](docs/wiki/memory.md)
 - [架构](docs/wiki/architecture.md)、[Provider 适配](docs/wiki/provider-protocols.md)、[数据库](docs/wiki/database.md)

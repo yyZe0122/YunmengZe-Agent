@@ -1,0 +1,34 @@
+{
+  "name": "docsify",
+  "version": "5.1.0",
+  "license": "MIT",
+  "source": "https://registry.npmjs.org/docsify/-/docsify-5.1.0.tgz",
+  "package_integrity": "sha512-dFreDwkV9GtoLnjbU18VZgmXUEMy1xvwokEpUUqcUN8rgdU2L8zolHgooke2awzlx9uvBfoNgzokcIC9c8qdcQ==",
+  "integrity_verified": true,
+  "files": [
+    {
+      "path": "docsify.min.js",
+      "source_member": "package/dist/docsify.min.js",
+      "sha256": "a1cd0033ddc41a6231d136297f83cedb898319f7931fb1bcb5c72f54f2e0491d",
+      "bytes": 188562
+    },
+    {
+      "path": "search.min.js",
+      "source_member": "package/dist/plugins/search.min.js",
+      "sha256": "a53c0d624a77d7b8501eeda550272e9b769ba38932134f1f46b7cb50cd315994",
+      "bytes": 154504
+    },
+    {
+      "path": "docsify-core.min.css",
+      "source_member": "package/dist/themes/core.min.css",
+      "sha256": "2c028932f6cbd6054a0f32daa75da9c4db3754b29c046ce607a6b2ff8a8c19af",
+      "bytes": 43211
+    },
+    {
+      "path": "docsify-LICENSE.txt",
+      "source_member": "package/LICENSE",
+      "sha256": "65a671d4b5bda281aac624bc6901d8a8c494c15dc3e329760e8652aa0d76519a",
+      "bytes": 1146
+    }
+  ]
+}

@@ -1,0 +1,28 @@
+:root {
+  --theme-color: #327465;
+  --content-max-width: 960px;
+}
+
+body {
+  font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+  font-size: 1rem;
+}
+
+.markdown-section {
+  line-height: 1.85;
+}
+
+.markdown-section table {
+  display: block;
+  overflow-x: auto;
+  width: 100%;
+}
+
+.markdown-section td,
+.markdown-section th {
+  min-width: 7em;
+}
+
+.markdown-section code {
+  overflow-wrap: anywhere;
+}
