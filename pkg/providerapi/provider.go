@@ -3,10 +3,12 @@
 package providerapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -48,6 +50,64 @@ func (m Message) ReplayFor(provider, model string) json.RawMessage {
 		return m.Replay.Data
 	}
 	return nil
+}
+
+// HasReplayContent reports whether a stored replay contains native blocks or
+// a Chat reasoning string. Older versions could persist an empty replay.
+func HasReplayContent(replay *Replay) bool {
+	if replay == nil {
+		return false
+	}
+	if strings.HasSuffix(replay.Provider, "/openai-chat") {
+		var text string
+		return json.Unmarshal(replay.Data, &text) == nil && text != ""
+	}
+	blocks, err := ReplayBlocks(replay.Data)
+	if err != nil {
+		return false
+	}
+	if strings.HasSuffix(replay.Provider, "/anthropic") {
+		return slices.ContainsFunc(blocks, func(raw json.RawMessage) bool {
+			var block struct{ Type, Text, Thinking, Signature, Data string }
+			if json.Unmarshal(raw, &block) != nil {
+				return false
+			}
+			switch block.Type {
+			case "":
+				return false
+			case "text":
+				return block.Text != ""
+			case "thinking":
+				return block.Thinking != "" || block.Signature != ""
+			case "redacted_thinking":
+				return block.Data != ""
+			default:
+				return true
+			}
+		})
+	}
+	return len(blocks) > 0
+}
+
+// ReplayBlocks decodes native blocks, treating empty legacy replays as absent.
+func ReplayBlocks(raw json.RawMessage) ([]json.RawMessage, error) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || (raw[0] == '{' && raw[len(raw)-1] == '}' && !IsReplayBlock(raw)) {
+		return nil, nil
+	}
+	var blocks []json.RawMessage
+	if err := json.Unmarshal(raw, &blocks); err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(blocks, func(block json.RawMessage) bool {
+		return !IsReplayBlock(block)
+	}), nil
+}
+
+// IsReplayBlock reports whether a decoded JSON value is a non-empty object.
+func IsReplayBlock(raw json.RawMessage) bool {
+	raw = bytes.TrimSpace(raw)
+	return len(raw) > 2 && raw[0] == '{' && raw[len(raw)-1] == '}' && len(bytes.TrimSpace(raw[1:len(raw)-1])) > 0
 }
 
 type JSONSchema struct {
@@ -129,13 +189,24 @@ type ToolCall struct {
 	Arguments string `json:"arguments"`
 }
 
+// CompletionOutcome is the adapter's classification of the original finish reason.
+// Only CompletionComplete permits tool dispatch. An unset outcome is unknown.
+type CompletionOutcome string
+
+const (
+	CompletionUnknown   CompletionOutcome = ""
+	CompletionComplete  CompletionOutcome = "complete"
+	CompletionTruncated CompletionOutcome = "truncated"
+)
+
 type CompletionResponse struct {
-	Content      string     `json:"content"`
-	Thinking     string     `json:"thinking,omitempty"`
-	FinishReason string     `json:"finish_reason,omitempty"`
-	ToolCalls    []ToolCall `json:"tool_calls,omitempty"`
-	Usage        Usage      `json:"usage"`
-	Replay       *Replay    `json:"replay,omitempty"`
+	Content      string            `json:"content"`
+	Thinking     string            `json:"thinking,omitempty"`
+	FinishReason string            `json:"finish_reason,omitempty"`
+	Outcome      CompletionOutcome `json:"outcome,omitempty"`
+	ToolCalls    []ToolCall        `json:"tool_calls,omitempty"`
+	Usage        Usage             `json:"usage"`
+	Replay       *Replay           `json:"replay,omitempty"`
 }
 
 type StreamEventType string
@@ -148,13 +219,14 @@ const (
 )
 
 type StreamEvent struct {
-	Type          StreamEventType `json:"type"`
-	ContentDelta  string          `json:"content_delta,omitempty"`
-	ThinkingDelta string          `json:"thinking_delta,omitempty"`
-	ToolCall      *ToolCall       `json:"tool_call,omitempty"`
-	Usage         *Usage          `json:"usage,omitempty"`
-	FinishReason  string          `json:"finish_reason,omitempty"`
-	Replay        *Replay         `json:"replay,omitempty"`
+	Type          StreamEventType   `json:"type"`
+	ContentDelta  string            `json:"content_delta,omitempty"`
+	ThinkingDelta string            `json:"thinking_delta,omitempty"`
+	ToolCall      *ToolCall         `json:"tool_call,omitempty"`
+	Usage         *Usage            `json:"usage,omitempty"`
+	FinishReason  string            `json:"finish_reason,omitempty"`
+	Outcome       CompletionOutcome `json:"outcome,omitempty"`
+	Replay        *Replay           `json:"replay,omitempty"`
 }
 
 type StreamHandler func(StreamEvent) error
@@ -176,6 +248,9 @@ type StreamAccumulator struct {
 func (a *StreamAccumulator) Add(event StreamEvent) error {
 	if a.completed {
 		return fmt.Errorf("%w: event after completion", ErrInvalidStream)
+	}
+	if event.Type != StreamComplete && event.Outcome != CompletionUnknown {
+		return fmt.Errorf("%w: outcome before completion", ErrInvalidStream)
 	}
 	switch event.Type {
 	case StreamDelta:
@@ -204,6 +279,7 @@ func (a *StreamAccumulator) Add(event StreamEvent) error {
 		}
 		a.response.Usage = *event.Usage
 		a.response.FinishReason = event.FinishReason
+		a.response.Outcome = event.Outcome
 		a.response.Replay = event.Replay
 		a.completed = true
 	default:
@@ -255,7 +331,9 @@ func EmitResponse(response CompletionResponse, handler StreamHandler) error {
 		}
 	}
 	usage := response.Usage
-	return handler(StreamEvent{Type: StreamComplete, Usage: &usage, FinishReason: response.FinishReason, Replay: response.Replay})
+	return handler(StreamEvent{
+		Type: StreamComplete, Usage: &usage, FinishReason: response.FinishReason, Outcome: response.Outcome, Replay: response.Replay,
+	})
 }
 
 // Partial contains only displayable output; unfinished tool calls must never run.

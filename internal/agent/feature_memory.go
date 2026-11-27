@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 
 	"github.com/yyZe0122/yunmengze-agent/internal/contextpack"
 	"github.com/yyZe0122/yunmengze-agent/internal/memory"
@@ -147,8 +148,12 @@ func (c curatorCaller) ProposeMemoryFacts(ctx context.Context, user, assistant s
 		return "", errors.New("preference batch exceeds memory model context; configure a larger-context memory model")
 	}
 	r, err := b.provider.Complete(ctx, providerapi.CompletionRequest{Model: b.config.ModelID, Messages: []providerapi.Message{{Role: providerapi.RoleSystem, Content: memory.CuratorSystemPrompt}, {Role: providerapi.RoleUser, Content: prompt}}, MaxOutputTokens: 1024})
-	if err == nil {
-		c.options.emit(Event{Type: "usage", Purpose: "memory", Usage: &r.Usage})
+	if err != nil {
+		return "", err
 	}
-	return r.Content, err
+	c.options.emit(Event{Type: "usage", Purpose: "memory", Usage: &r.Usage})
+	if r.Outcome != providerapi.CompletionComplete {
+		return "", fmt.Errorf("memory model did not complete normally (finish reason %q)", r.FinishReason)
+	}
+	return r.Content, nil
 }

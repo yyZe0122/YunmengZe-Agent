@@ -31,13 +31,16 @@ func (e *Engine) Run(ctx context.Context, id, input string, options RunOptions) 
 		return "", err
 	}
 	defer finish()
-	ctx, release, err := e.acquireSession(ctx, id)
+	ctx, token, release, err := e.acquireSession(ctx, id)
 	if err != nil {
 		return "", err
 	}
 	defer release()
 	s, err := e.store.Get(ctx, id)
 	if err != nil {
+		return "", err
+	}
+	if err = e.recoverToolResults(ctx, s, token); err != nil {
 		return "", err
 	}
 	b, err := e.resolve(s.Model)
@@ -61,7 +64,7 @@ func (e *Engine) Run(ctx context.Context, id, input string, options RunOptions) 
 	if s.ParentID == "" && s.Mode == session.Agent && !strings.HasPrefix(userText, "/") {
 		original = &userText
 	}
-	if _, err = e.store.Append(ctx, id, providerapi.Message{Role: providerapi.RoleUser, Content: input, UserText: original}, providerapi.Usage{}); err != nil {
+	if _, err = e.store.AppendWithLease(ctx, id, token, providerapi.Message{Role: providerapi.RoleUser, Content: input, UserText: original}, providerapi.Usage{}); err != nil {
 		return "", err
 	}
 	env := tools.Env{Workspace: s.Workspace, SessionID: id, ReadOnly: s.Mode == session.Plan, Child: s.ParentID != ""}
@@ -96,7 +99,7 @@ func (e *Engine) Run(ctx context.Context, id, input string, options RunOptions) 
 					if s.ParentID == "" && s.Mode == session.Agent && !strings.HasPrefix(rawText, "/") {
 						original = &rawText
 					}
-					if _, err = e.store.Append(ctx, id, providerapi.Message{Role: providerapi.RoleUser, Content: text, UserText: original}, providerapi.Usage{}); err != nil {
+					if _, err = e.store.AppendWithLease(ctx, id, token, providerapi.Message{Role: providerapi.RoleUser, Content: text, UserText: original}, providerapi.Usage{}); err != nil {
 						return last, err
 					}
 					options.emit(Event{Type: "steer", Text: text})
@@ -123,7 +126,9 @@ func (e *Engine) Run(ctx context.Context, id, input string, options RunOptions) 
 			return last, errors.New("tool definitions exceed the model context window")
 		}
 		if e.Config.CompactionEnabled() && contextpack.EstimateMessages(messages) > budget*3/4 {
-			if changed, compactErr := e.compact(ctx, &s, records, "", options); compactErr != nil {
+			if changed, compactErr := e.compact(ctx, &s, token, records, "", options); errors.Is(compactErr, session.ErrBusy) {
+				return last, compactErr
+			} else if compactErr != nil {
 				options.emit(Event{Type: "info", Text: "Compaction failed: " + compactErr.Error()})
 			} else if changed {
 				for len(records) > 0 && records[0].ID <= s.SummaryThrough {
@@ -141,13 +146,15 @@ func (e *Engine) Run(ctx context.Context, id, input string, options RunOptions) 
 		if streamErr != nil {
 			if partial.Content == "" && partial.Thinking == "" && !overflowRetried && e.Config.CompactionEnabled() && providerapi.IsContextOverflow(streamErr) {
 				overflowRetried = true
-				if changed, ce := e.compact(ctx, &s, records, "", options); ce == nil && changed {
+				if changed, ce := e.compact(ctx, &s, token, records, "", options); errors.Is(ce, session.ErrBusy) {
+					return last, ce
+				} else if ce == nil && changed {
 					continue
 				}
 			}
 			if partial.Content != "" || partial.Thinking != "" {
 				save, done := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-				_, saveErr := e.store.Append(save, id, providerapi.Message{Role: providerapi.RoleAssistant, Content: partial.Content, Thinking: partial.Thinking}, providerapi.Usage{})
+				_, saveErr := e.store.AppendWithLease(save, id, token, providerapi.Message{Role: providerapi.RoleAssistant, Content: partial.Content, Thinking: partial.Thinking}, providerapi.Usage{})
 				done()
 				if saveErr != nil {
 					return partial.Content, errors.Join(streamErr, saveErr)
@@ -155,29 +162,51 @@ func (e *Engine) Run(ctx context.Context, id, input string, options RunOptions) 
 			}
 			return partial.Content, streamErr
 		}
-		seen := map[string]bool{}
-		for _, call := range response.ToolCalls {
-			if seen[call.ID] {
-				return last, errors.New("provider returned duplicate tool call IDs")
+		assistant := providerapi.Message{Role: providerapi.RoleAssistant, Content: response.Content, Thinking: response.Thinking}
+		var terminalErr error
+		switch response.Outcome {
+		case providerapi.CompletionComplete:
+			seen := map[string]bool{}
+			for _, call := range response.ToolCalls {
+				id := strings.TrimSpace(call.ID)
+				if seen[id] {
+					terminalErr = errors.New("provider returned duplicate tool call IDs")
+					break
+				}
+				seen[id] = true
 			}
-			seen[call.ID] = true
+		case providerapi.CompletionTruncated:
+			terminalErr = fmt.Errorf("model reached its output limit (finish reason %q). Increase maxTokens or send a message to continue", response.FinishReason)
+		default:
+			if response.FinishReason == "" {
+				terminalErr = errors.New("model response did not report a finish reason")
+			} else {
+				terminalErr = fmt.Errorf("model did not complete normally (finish reason %q)", response.FinishReason)
+			}
 		}
-		assistant := providerapi.Message{Role: providerapi.RoleAssistant, Content: response.Content, Thinking: response.Thinking, ToolCalls: response.ToolCalls, Replay: response.Replay}
-		if _, err = e.store.Append(ctx, id, assistant, response.Usage); err != nil {
-			return last, err
+		if terminalErr == nil {
+			assistant.ToolCalls, assistant.Replay = response.ToolCalls, response.Replay
+		}
+		if terminalErr == nil || assistant.Content != "" || assistant.Thinking != "" || response.Usage != (providerapi.Usage{}) {
+			if _, saveErr := e.store.AppendWithLease(ctx, id, token, assistant, response.Usage); saveErr != nil {
+				if terminalErr != nil {
+					return response.Content, errors.Join(terminalErr, saveErr)
+				}
+				return last, saveErr
+			}
+			options.emit(Event{Type: "assistant_end"})
 		}
 		last = response.Content
-		options.emit(Event{Type: "assistant_end"})
-		if err = e.executeTools(ctx, id, registry, env, response.ToolCalls, options); err != nil {
+		if terminalErr != nil {
+			return last, terminalErr
+		}
+		if err = e.executeTools(ctx, id, token, registry, env, assistant.ToolCalls, options); err != nil {
 			return last, err
 		}
 		if ctx.Err() != nil {
 			return last, ctx.Err()
 		}
-		if len(response.ToolCalls) == 0 {
-			if response.FinishReason == "length" || response.FinishReason == "max_tokens" || response.FinishReason == "MAX_TOKENS" {
-				return last, errors.New("model reached its output limit; increase maxTokens or send a message to continue")
-			}
+		if len(assistant.ToolCalls) == 0 {
 			if options.Inbox != nil && len(options.Inbox) > 0 {
 				continue
 			}
@@ -211,7 +240,15 @@ func (e *Engine) prefix(ctx context.Context, s session.Session, catalog *skillca
 }
 func (e *Engine) messages(s session.Session, records []session.Record, prefix string, model providerconfig.Resolved) []providerapi.Message {
 	out := []providerapi.Message{{Role: providerapi.RoleSystem, Content: prefix}}
-	native := s.SummaryReplay != nil && s.SummaryReplay.Provider == model.ProviderID+"/openai-responses" && s.SummaryReplay.Model == model.ModelID && model.Protocol == providerconfig.ProtocolOpenAIResponses
+	replayProtocol := string(model.Protocol)
+	switch model.Protocol {
+	case providerconfig.ProtocolAnthropicMessages:
+		replayProtocol = "anthropic"
+	case providerconfig.ProtocolGeminiGenerate:
+		replayProtocol = "gemini"
+	}
+	replayProvider := model.ProviderID + "/" + replayProtocol
+	native := model.Protocol == providerconfig.ProtocolOpenAIResponses && s.SummaryReplay != nil && s.SummaryReplay.Provider == replayProvider && s.SummaryReplay.Model == model.ModelID
 	if native {
 		out = append(out, providerapi.Message{Role: providerapi.RoleAssistant, Replay: s.SummaryReplay})
 	}
@@ -222,9 +259,11 @@ func (e *Engine) messages(s session.Session, records []session.Record, prefix st
 		out = append(out, providerapi.Message{Role: providerapi.RoleUser, Content: "Continue the current task described in the summary, observing all user constraints."})
 	}
 	for _, r := range records {
-		if r.Message.Role == providerapi.RoleAssistant && r.Message.Content == "" && len(r.Message.ToolCalls) == 0 && r.Message.Replay == nil {
-			// Interrupted thinking remains in storage/UI but is not a valid wire message.
-			continue
+		if r.Message.Role == providerapi.RoleAssistant && r.Message.Content == "" && len(r.Message.ToolCalls) == 0 {
+			if r.Message.ReplayFor(replayProvider, model.ModelID) == nil || !providerapi.HasReplayContent(r.Message.Replay) {
+				// Keep the stored record and skip an empty assistant request message.
+				continue
+			}
 		}
 		out = append(out, r.Message)
 	}

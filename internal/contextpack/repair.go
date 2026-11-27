@@ -1,92 +1,74 @@
 package contextpack
 
 import (
-	"fmt"
+	"encoding/json"
 	"strings"
 
 	"github.com/yyZe0122/yunmengze-agent/pkg/providerapi"
 )
 
-// RepairToolMessages fixes orphan tool protocol edges for provider views:
-//   - drops tool results with no matching prior assistant tool_call id
-//   - injects synthetic error tool results for calls missing a result before the
-//     next user/assistant boundary (Crush-style orphan repair)
-//
+// UnknownToolResult records a missing result from an interrupted tool batch.
+func UnknownToolResult(call providerapi.ToolCall) providerapi.Message {
+	name := strings.TrimSpace(call.Name)
+	if name == "" {
+		name = "unknown"
+	}
+	body, _ := json.Marshal(map[string]string{
+		"error":  "orphan_tool_call",
+		"status": "outcome_unknown",
+		"tool":   name,
+		"hint":   "Previous run ended before this tool result was recorded; external side effects are unknown. Verify actual state before retrying.",
+	})
+	return providerapi.Message{Role: providerapi.RoleTool, ToolCallID: call.ID, Content: string(body)}
+}
+
+// RepairToolMessages pairs each tool batch with its results in call order.
+// It drops unmatched results and fills missing results at the batch boundary.
 // Returns a new view without mutating the input messages or tool calls.
 func RepairToolMessages(messages []providerapi.Message) []providerapi.Message {
 	if len(messages) == 0 {
 		return messages
 	}
 	out := make([]providerapi.Message, 0, len(messages)+4)
-	pending := make(map[string]providerapi.ToolCall)
-	order := make([]string, 0)
+	var calls []providerapi.ToolCall
+	results := make(map[string]providerapi.Message)
 
-	flushMissing := func() {
-		for _, id := range order {
-			tc, ok := pending[id]
+	flush := func() {
+		for _, call := range calls {
+			id := strings.TrimSpace(call.ID)
+			result, ok := results[id]
 			if !ok {
 				continue
 			}
-			name := strings.TrimSpace(tc.Name)
-			if name == "" {
-				name = "unknown"
+			if result.Role == "" {
+				result = UnknownToolResult(call)
 			}
-			out = append(out, providerapi.Message{
-				Role:       providerapi.RoleTool,
-				ToolCallID: id,
-				Content:    fmt.Sprintf(`{"error":"orphan_tool_call","tool":%q,"hint":"No tool result was recorded; synthetic error injected for provider protocol integrity."}`, name),
-			})
-			delete(pending, id)
+			out = append(out, result)
+			delete(results, id)
 		}
-		order = order[:0]
+		calls = nil
 	}
 
 	for _, msg := range messages {
-		switch msg.Role {
-		case providerapi.RoleAssistant:
-			if len(msg.ToolCalls) == 0 {
-				flushMissing()
-				out = append(out, msg)
-				continue
-			}
-			// New assistant tool batch: prior pending calls never got results.
-			flushMissing()
-			cloned := msg
-			cloned.ToolCalls = append([]providerapi.ToolCall(nil), msg.ToolCalls...)
-			out = append(out, cloned)
-			for _, tc := range msg.ToolCalls {
-				id := strings.TrimSpace(tc.ID)
-				if id == "" {
-					continue
-				}
-				pending[id] = tc
-				order = append(order, id)
-			}
-		case providerapi.RoleTool:
+		if msg.Role == providerapi.RoleTool {
 			id := strings.TrimSpace(msg.ToolCallID)
-			if id == "" {
-				continue
+			if result, ok := results[id]; ok && result.Role == "" {
+				results[id] = msg
 			}
-			if _, ok := pending[id]; !ok {
-				// Orphan result — drop from provider view.
-				continue
-			}
-			delete(pending, id)
-			// Keep order compact.
-			for i, oid := range order {
-				if oid == id {
-					order = append(order[:i], order[i+1:]...)
-					break
+			continue
+		}
+		flush()
+		if msg.Role == providerapi.RoleAssistant && len(msg.ToolCalls) > 0 {
+			msg.ToolCalls = append([]providerapi.ToolCall(nil), msg.ToolCalls...)
+			calls = msg.ToolCalls
+			for _, call := range calls {
+				if id := strings.TrimSpace(call.ID); id != "" {
+					results[id] = providerapi.Message{}
 				}
 			}
-			out = append(out, msg)
-		case providerapi.RoleUser, providerapi.RoleSystem:
-			flushMissing()
-			out = append(out, msg)
-		default:
-			out = append(out, msg)
 		}
+		out = append(out, msg)
 	}
-	flushMissing()
+	flush()
 	return out
 }

@@ -107,14 +107,17 @@ func (p *Provider) decode(raw []byte, model string) (providerapi.CompletionRespo
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		return providerapi.CompletionResponse{}, providerhttp.Protocol(p.name, err)
 	}
-	result := providerapi.CompletionResponse{FinishReason: decoded.StopReason, Usage: usageFromAnthropic(decoded.Usage)}
+	result := providerapi.CompletionResponse{
+		FinishReason: decoded.StopReason, Outcome: completionOutcome(decoded.StopReason), Usage: usageFromAnthropic(decoded.Usage),
+	}
+	var blocks []json.RawMessage
 	for _, rawBlock := range decoded.Content {
-		var block struct {
-			Type, Text, Thinking, ID, Name string
-			Input                          json.RawMessage
-		}
+		var block responseBlock
 		if err := json.Unmarshal(rawBlock, &block); err != nil {
 			return result, providerhttp.Protocol(p.name, err)
+		}
+		if !block.hasContent() {
+			continue
 		}
 		switch block.Type {
 		case "text":
@@ -122,15 +125,32 @@ func (p *Provider) decode(raw []byte, model string) (providerapi.CompletionRespo
 		case "thinking":
 			result.Thinking += block.Thinking
 		case "tool_use":
-			if block.ID == "" || block.Name == "" || !json.Valid(block.Input) {
-				return result, providerhttp.Protocol(p.name, errors.New("invalid tool_use block"))
+			if strings.TrimSpace(block.ID) == "" || strings.TrimSpace(block.Name) == "" || !json.Valid(block.Input) {
+				if result.Outcome == providerapi.CompletionComplete {
+					return result, providerhttp.Protocol(p.name, errors.New("invalid tool_use block"))
+				}
+				continue
 			}
 			result.ToolCalls = append(result.ToolCalls, providerapi.ToolCall{ID: block.ID, Name: block.Name, Arguments: string(block.Input)})
 		}
+		blocks = append(blocks, rawBlock)
 	}
-	replay, _ := json.Marshal(decoded.Content)
-	result.Replay = &providerapi.Replay{Provider: p.name + "/anthropic", Model: model, Data: replay}
+	if len(blocks) > 0 {
+		replay, _ := json.Marshal(blocks)
+		result.Replay = &providerapi.Replay{Provider: p.name + "/anthropic", Model: model, Data: replay}
+	}
 	return result, nil
+}
+
+func completionOutcome(reason string) providerapi.CompletionOutcome {
+	switch reason {
+	case "end_turn", "tool_use", "stop_sequence":
+		return providerapi.CompletionComplete
+	case "max_tokens", "model_context_window_exceeded":
+		return providerapi.CompletionTruncated
+	default:
+		return providerapi.CompletionUnknown
+	}
 }
 
 func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionRequest, handler providerapi.StreamHandler) error {
@@ -150,14 +170,18 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return providerhttp.StatusError(p.name, response)
 	}
+	type streamBlock struct {
+		content map[string]json.RawMessage
+		input   string
+		stopped bool
+	}
 	var result messageResponse
-	var blocks []map[string]json.RawMessage
-	var inputs []string
+	var blocks []streamBlock
 	started := false
-	return providerhttp.SSE(response.Body, p.maxBodyBytes, func(_ string, raw []byte) (bool, error) {
+	err = providerhttp.SSE(response.Body, p.maxBodyBytes, func(_ string, raw []byte) (bool, error) {
 		var event struct {
 			Type         string
-			Index        int
+			Index        *int
 			Message      messageResponse
 			ContentBlock map[string]json.RawMessage `json:"content_block"`
 			Delta        struct {
@@ -165,27 +189,40 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 				PartialJSON                     string `json:"partial_json"`
 				StopReason                      string `json:"stop_reason"`
 			}
-			Usage anthropicUsage
+			Usage struct {
+				OutputTokens *int64 `json:"output_tokens"`
+			}
 			Error json.RawMessage
 		}
 		if err := json.Unmarshal(raw, &event); err != nil {
 			return false, providerhttp.Protocol(p.name, err)
 		}
 		switch event.Type {
+		case "content_block_start", "content_block_delta", "content_block_stop":
+			if result.StopReason != "" {
+				return false, providerhttp.Protocol(p.name, fmt.Errorf("%s after stop reason %q", event.Type, result.StopReason))
+			}
+			if event.Index == nil {
+				return false, providerhttp.Protocol(p.name, fmt.Errorf("%s is missing index", event.Type))
+			}
+		}
+		switch event.Type {
 		case "message_start":
+			if started {
+				return false, providerhttp.Protocol(p.name, errors.New("duplicate message_start"))
+			}
 			result = event.Message
 			started = true
 		case "content_block_start":
-			if event.ContentBlock == nil || event.Index != len(blocks) || len(blocks) >= 1024 {
+			if *event.Index != len(blocks) || event.ContentBlock == nil || len(blocks) >= 1024 {
 				return false, providerhttp.Protocol(p.name, errors.New("invalid content block index"))
 			}
-			blocks = append(blocks, event.ContentBlock)
-			inputs = append(inputs, "")
+			blocks = append(blocks, streamBlock{content: event.ContentBlock})
 		case "content_block_delta":
-			if event.Index < 0 || event.Index >= len(blocks) {
-				return false, providerhttp.Protocol(p.name, errors.New("unknown content block index"))
+			if *event.Index < 0 || *event.Index >= len(blocks) || blocks[*event.Index].stopped {
+				return false, providerhttp.Protocol(p.name, errors.New("delta for unknown or closed content block"))
 			}
-			block := blocks[event.Index]
+			block := &blocks[*event.Index]
 			field, delta, kind := "", "", providerapi.StreamEventType("")
 			switch event.Delta.Type {
 			case "text_delta":
@@ -195,12 +232,12 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 			case "signature_delta":
 				field, delta = "signature", event.Delta.Signature
 			case "input_json_delta":
-				inputs[event.Index] += event.Delta.PartialJSON
+				block.input += event.Delta.PartialJSON
 			}
 			if field != "" {
 				var old string
-				_ = json.Unmarshal(block[field], &old)
-				block[field], _ = json.Marshal(old + delta)
+				_ = json.Unmarshal(block.content[field], &old)
+				block.content[field], _ = json.Marshal(old + delta)
 			}
 			if kind != "" {
 				if delta != "" {
@@ -214,25 +251,43 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 				}
 			}
 		case "content_block_stop":
-			if event.Index < 0 || event.Index >= len(blocks) {
-				return false, providerhttp.Protocol(p.name, errors.New("unknown stopped content block"))
+			if *event.Index < 0 || *event.Index >= len(blocks) || blocks[*event.Index].stopped {
+				return false, providerhttp.Protocol(p.name, errors.New("stop for unknown or closed content block"))
 			}
-			if inputs[event.Index] != "" {
-				if !json.Valid([]byte(inputs[event.Index])) {
-					return false, providerhttp.Protocol(p.name, errors.New("invalid tool input JSON"))
-				}
-				blocks[event.Index]["input"] = json.RawMessage(inputs[event.Index])
-			}
+			blocks[*event.Index].stopped = true
 		case "message_delta":
-			result.StopReason = event.Delta.StopReason
-			result.Usage.OutputTokens = event.Usage.OutputTokens
+			if !started {
+				return false, providerhttp.Protocol(p.name, errors.New("message_delta before message_start"))
+			}
+			if reason := event.Delta.StopReason; reason != "" {
+				if result.StopReason != "" && result.StopReason != reason {
+					return false, providerhttp.Protocol(p.name, fmt.Errorf("conflicting stop reasons %q and %q", result.StopReason, reason))
+				}
+				result.StopReason = reason
+			}
+			if tokens := event.Usage.OutputTokens; tokens != nil {
+				result.Usage.OutputTokens = *tokens
+			}
 		case "message_stop":
 			if !started || result.StopReason == "" {
 				return false, providerhttp.Protocol(p.name, errors.New("incomplete message stream"))
 			}
 			result.Content = nil
-			for _, block := range blocks {
-				encoded, _ := json.Marshal(block)
+			outcome := completionOutcome(result.StopReason)
+			for index, block := range blocks {
+				if !block.stopped {
+					return false, providerhttp.Protocol(p.name, fmt.Errorf("content block %d was not stopped", index))
+				}
+				if input := block.input; input != "" {
+					if !json.Valid([]byte(input)) {
+						if outcome == providerapi.CompletionComplete {
+							return false, providerhttp.Protocol(p.name, errors.New("invalid tool input JSON"))
+						}
+						continue
+					}
+					block.content["input"] = json.RawMessage(input)
+				}
+				encoded, _ := json.Marshal(block.content)
 				result.Content = append(result.Content, encoded)
 			}
 			encoded, _ := json.Marshal(result)
@@ -248,6 +303,10 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 		}
 		return false, nil
 	})
+	if errors.Is(err, providerhttp.ErrStreamEOF) {
+		return providerhttp.Protocol(p.name, err)
+	}
+	return err
 }
 
 func (p *Provider) requestBody(request providerapi.CompletionRequest) ([]byte, error) {
@@ -293,12 +352,11 @@ func (p *Provider) requestBody(request providerapi.CompletionRequest) ([]byte, e
 			}
 			add("user", imageBlocks(message.Content, images))
 		case providerapi.RoleAssistant:
-			var blocks []json.RawMessage
-			if replay := message.ReplayFor(p.name+"/anthropic", request.Model); len(replay) > 0 {
-				if err := json.Unmarshal(replay, &blocks); err != nil {
-					return nil, err
-				}
-			} else {
+			blocks, err := replayBlocks(message.ReplayFor(p.name+"/anthropic", request.Model))
+			if err != nil {
+				return nil, err
+			}
+			if len(blocks) == 0 {
 				blocks = imageBlocks(message.Content, nil)
 				for _, call := range message.ToolCalls {
 					if call.ID == "" || call.Name == "" || !json.Valid([]byte(call.Arguments)) {
@@ -309,7 +367,7 @@ func (p *Provider) requestBody(request providerapi.CompletionRequest) ([]byte, e
 				}
 			}
 			if len(blocks) == 0 {
-				return nil, fmt.Errorf("assistant message %d is empty", index)
+				continue
 			}
 			add("assistant", blocks)
 		case providerapi.RoleTool:
@@ -437,6 +495,44 @@ type messageResponse struct {
 	Content    []json.RawMessage `json:"content"`
 	StopReason string            `json:"stop_reason"`
 	Usage      anthropicUsage    `json:"usage"`
+}
+
+type responseBlock struct {
+	Type, Text, Thinking, Signature, Data, ID, Name string
+	Input                                           json.RawMessage
+}
+
+func (b responseBlock) hasContent() bool {
+	switch b.Type {
+	case "":
+		return false
+	case "text":
+		return b.Text != ""
+	case "thinking":
+		return b.Thinking != "" || b.Signature != ""
+	case "redacted_thinking":
+		return b.Data != ""
+	default:
+		return true
+	}
+}
+
+func replayBlocks(raw json.RawMessage) ([]json.RawMessage, error) {
+	blocks, err := providerapi.ReplayBlocks(raw)
+	if err != nil {
+		return nil, err
+	}
+	valid := blocks[:0]
+	for _, rawBlock := range blocks {
+		var block responseBlock
+		if err := json.Unmarshal(rawBlock, &block); err != nil {
+			return nil, err
+		}
+		if block.hasContent() {
+			valid = append(valid, rawBlock)
+		}
+	}
+	return valid, nil
 }
 
 type anthropicUsage struct {

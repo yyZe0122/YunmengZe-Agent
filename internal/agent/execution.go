@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/yyZe0122/yunmengze-agent/internal/session"
 	"github.com/yyZe0122/yunmengze-agent/internal/tools"
 	"github.com/yyZe0122/yunmengze-agent/pkg/providerapi"
 )
@@ -66,7 +67,7 @@ func independent(call providerapi.ToolCall) bool {
 	}
 	return json.Unmarshal([]byte(call.Arguments), &args) == nil && args.Independent
 }
-func (e *Engine) executeTools(ctx context.Context, id string, registry *tools.Registry, env tools.Env, calls []providerapi.ToolCall, options RunOptions) error {
+func (e *Engine) executeTools(ctx context.Context, id, token string, registry *tools.Registry, env tools.Env, calls []providerapi.ToolCall, options RunOptions) error {
 	results := make([]tools.Result, len(calls))
 	run := func(index int) {
 		call := calls[index]
@@ -84,52 +85,50 @@ func (e *Engine) executeTools(ctx context.Context, id string, registry *tools.Re
 		}
 		options.emit(Event{Type: "tool_end", Tool: call.Name, Text: result.Text})
 	}
-	var saveErrors []error
-	save := func(index int) {
+	save := func(index int) error {
 		call, result := calls[index], results[index]
 		saveCtx, done := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer done()
-		_, err := e.store.Append(saveCtx, id, providerapi.Message{Role: providerapi.RoleTool, ToolCallID: call.ID, Content: result.Text, Images: result.Images, UserText: result.UserText}, providerapi.Usage{})
-		if err != nil {
-			saveErrors = append(saveErrors, err)
-		}
+		_, err := e.store.AppendWithLease(saveCtx, id, token, providerapi.Message{Role: providerapi.RoleTool, ToolCallID: call.ID, Content: result.Text, Images: result.Images, UserText: result.UserText}, providerapi.Usage{})
+		return err
 	}
+	var saveErrors []error
 	for i := 0; i < len(calls); {
-		if len(saveErrors) > 0 {
-			results[i] = tools.Result{Text: `{"error":"not executed because a previous tool result could not be saved"}`}
-			save(i)
-			i++
-			continue
-		}
-		if !independent(calls[i]) {
+		end := i + 1
+		switch {
+		case len(saveErrors) > 0:
+			results[i] = tools.Result{Text: `{"error":"not_executed","status":"not_executed","detail":"not executed because a previous tool result could not be saved"}`}
+		case !independent(calls[i]):
 			run(i)
-			save(i)
-			i++
-			continue
+		default:
+			for end < len(calls) && independent(calls[end]) {
+				end++
+			}
+			jobs := make(chan int)
+			var group sync.WaitGroup
+			for worker := 0; worker < min(2, end-i); worker++ {
+				group.Add(1)
+				go func() {
+					defer group.Done()
+					for index := range jobs {
+						run(index)
+					}
+				}()
+			}
+			for index := i; index < end; index++ {
+				jobs <- index
+			}
+			close(jobs)
+			group.Wait()
 		}
-		end := i
-		for end < len(calls) && independent(calls[end]) {
-			end++
-		}
-		jobs := make(chan int)
-		var group sync.WaitGroup
-		for worker := 0; worker < min(2, end-i); worker++ {
-			group.Add(1)
-			go func() {
-				defer group.Done()
-				for index := range jobs {
-					run(index)
+		// Save in call order before running more tools.
+		for index := i; index < end; index++ {
+			if err := save(index); err != nil {
+				saveErrors = append(saveErrors, err)
+				if errors.Is(err, session.ErrBusy) {
+					return errors.Join(saveErrors...)
 				}
-			}()
-		}
-		for index := i; index < end; index++ {
-			jobs <- index
-		}
-		close(jobs)
-		group.Wait()
-		// Preserve provider order within this parallel batch before running more tools.
-		for index := i; index < end; index++ {
-			save(index)
+			}
 		}
 		i = end
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -20,7 +21,7 @@ func (e *Engine) Compact(ctx context.Context, id, focus string) error {
 		return err
 	}
 	defer finish()
-	ctx, release, err := e.acquireSession(ctx, id)
+	ctx, token, release, err := e.acquireSession(ctx, id)
 	if err != nil {
 		return err
 	}
@@ -29,14 +30,17 @@ func (e *Engine) Compact(ctx context.Context, id, focus string) error {
 	if err != nil {
 		return err
 	}
+	if err = e.recoverToolResults(ctx, s, token); err != nil {
+		return err
+	}
 	records, err := e.store.Records(ctx, id, s.SummaryThrough)
 	if err != nil {
 		return err
 	}
-	_, err = e.compact(ctx, &s, records, focus, RunOptions{})
+	_, err = e.compact(ctx, &s, token, records, focus, RunOptions{})
 	return err
 }
-func (e *Engine) compact(ctx context.Context, s *session.Session, records []session.Record, focus string, options RunOptions) (bool, error) {
+func (e *Engine) compact(ctx context.Context, s *session.Session, token string, records []session.Record, focus string, options RunOptions) (bool, error) {
 	var messages []providerapi.Message
 	for _, r := range records {
 		messages = append(messages, r.Message)
@@ -46,8 +50,10 @@ func (e *Engine) compact(ctx context.Context, s *session.Session, records []sess
 		return false, err
 	}
 	if main.config.NativeCompaction && len(records) > 0 {
-		if changed, err := e.compactNative(ctx, s, records, main, focus, options); err == nil {
+		if changed, err := e.compactNative(ctx, s, token, records, main, focus, options); err == nil {
 			return changed, nil
+		} else if errors.Is(err, session.ErrBusy) {
+			return false, err
 		} else if ctx.Err() != nil {
 			return false, ctx.Err()
 		} else {
@@ -83,11 +89,14 @@ func (e *Engine) compact(ctx context.Context, s *session.Session, records []sess
 		return false, err
 	}
 	options.emit(Event{Type: "usage", Purpose: "compact", Usage: &result.Usage})
+	if result.Outcome != providerapi.CompletionComplete {
+		return false, fmt.Errorf("compaction response did not complete normally (finish reason %q)", result.FinishReason)
+	}
 	if strings.TrimSpace(result.Content) == "" {
 		return false, errors.New("empty compaction summary")
 	}
 	through := records[len(head)-1].ID
-	if err = e.store.SetSummary(ctx, s.ID, result.Content, through); err != nil {
+	if err = e.store.SetSummaryWithLease(ctx, s.ID, token, result.Content, through, nil); err != nil {
 		return false, err
 	}
 	s.SummaryReplay = nil
@@ -96,7 +105,7 @@ func (e *Engine) compact(ctx context.Context, s *session.Session, records []sess
 	return true, nil
 }
 
-func (e *Engine) compactNative(ctx context.Context, s *session.Session, records []session.Record, b binding, focus string, options RunOptions) (bool, error) {
+func (e *Engine) compactNative(ctx context.Context, s *session.Session, token string, records []session.Record, b binding, focus string, options RunOptions) (bool, error) {
 	compactor, ok := b.provider.(interface {
 		Compact(context.Context, providerapi.CompletionRequest, string) (*providerapi.Replay, providerapi.Usage, error)
 	})
@@ -106,7 +115,7 @@ func (e *Engine) compactNative(ctx context.Context, s *session.Session, records 
 	messages := e.messages(*s, records, "", b.config)[1:]
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	replay, usage, err := compactor.Compact(ctx, providerapi.CompletionRequest{Model: b.config.ModelID, Messages: messages}, focus)
+	replay, usage, err := compactor.Compact(ctx, providerapi.CompletionRequest{Model: b.config.ModelID, Messages: contextpack.RepairToolMessages(messages)}, focus)
 	if err != nil {
 		return false, err
 	}
@@ -114,7 +123,7 @@ func (e *Engine) compactNative(ctx context.Context, s *session.Session, records 
 	// Text is an explicitly lossy fallback only when switching adapter/model.
 	summary := tools.BoundText(s.Summary+"\n"+contextpack.ExtractiveSummary(messages, 10000), 12000)
 	through := records[len(records)-1].ID
-	if err = e.store.SetNativeSummary(ctx, s.ID, summary, through, replay); err != nil {
+	if err = e.store.SetSummaryWithLease(ctx, s.ID, token, summary, through, replay); err != nil {
 		return false, err
 	}
 	s.Summary, s.SummaryThrough, s.SummaryReplay = summary, through, replay

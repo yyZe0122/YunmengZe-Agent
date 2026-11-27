@@ -4,15 +4,20 @@ import (
 	"bufio"
 	"encoding/json"
 	"errors"
-	"github.com/yyZe0122/yunmengze-agent/pkg/providerapi"
 	"io"
 	"strings"
+
+	"github.com/yyZe0122/yunmengze-agent/pkg/providerapi"
 )
+
+// ErrStreamEOF marks a clean EOF before the handler accepted a terminal frame.
+var ErrStreamEOF = errors.New("provider stream ended before completion")
 
 // SSE reads bounded event frames, including multi-line data and a final frame
 // without an empty line. done distinguishes a protocol completion from EOF.
 func SSE(reader io.Reader, maximum int64, handle func(string, []byte) (bool, error)) error {
-	scanner := bufio.NewScanner(io.LimitReader(reader, maximum*4+1))
+	limited := &io.LimitedReader{R: reader, N: maximum*4 + 1}
+	scanner := bufio.NewScanner(limited)
 	scanner.Buffer(make([]byte, 4096), int(maximum))
 	var event string
 	var data strings.Builder
@@ -55,10 +60,13 @@ func SSE(reader io.Reader, maximum int64, handle func(string, []byte) (bool, err
 	if err := scanner.Err(); err != nil {
 		return err
 	}
+	if limited.N == 0 {
+		return errors.New("provider stream exceeds configured limit")
+	}
 	if done, err := dispatch(); done || err != nil {
 		return err
 	}
-	return io.ErrUnexpectedEOF
+	return ErrStreamEOF
 }
 
 func StreamError(provider string, raw json.RawMessage) error {

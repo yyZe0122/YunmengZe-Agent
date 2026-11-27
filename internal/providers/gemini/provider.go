@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -101,16 +100,35 @@ func (p *Provider) decode(raw []byte, model string) (providerapi.CompletionRespo
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		return providerapi.CompletionResponse{}, providerhttp.Protocol(p.name, err)
 	}
+	if len(decoded.Error) > 0 && string(decoded.Error) != "null" {
+		return providerapi.CompletionResponse{}, providerhttp.StreamError(p.name, decoded.Error)
+	}
+	result := providerapi.CompletionResponse{Usage: usageFromGemini(decoded.UsageMetadata)}
+	if reason := decoded.PromptFeedback.BlockReason; reason != "" {
+		result.FinishReason = reason
+		return result, nil
+	}
 	if len(decoded.Candidates) == 0 {
 		return providerapi.CompletionResponse{}, providerhttp.Protocol(p.name, errors.New("response has no candidates"))
 	}
 	candidate := decoded.Candidates[0]
-	result := providerapi.CompletionResponse{FinishReason: candidate.FinishReason, Usage: usageFromGemini(decoded.UsageMetadata)}
+	result.FinishReason = candidate.FinishReason
+	switch candidate.FinishReason {
+	case "STOP":
+		result.Outcome = providerapi.CompletionComplete
+	case "MAX_TOKENS":
+		result.Outcome = providerapi.CompletionTruncated
+	}
+	var parts []json.RawMessage
 	for index, rawPart := range candidate.Content.Parts {
+		if !providerapi.IsReplayBlock(rawPart) {
+			continue
+		}
 		var item part
 		if err := json.Unmarshal(rawPart, &item); err != nil {
 			return result, providerhttp.Protocol(p.name, err)
 		}
+		parts = append(parts, rawPart)
 		if item.Thought {
 			result.Thinking += item.Text
 		} else {
@@ -120,8 +138,11 @@ func (p *Provider) decode(raw []byte, model string) (providerapi.CompletionRespo
 			if len(call.Args) == 0 {
 				call.Args = json.RawMessage(`{}`)
 			}
-			if call.Name == "" || !json.Valid(call.Args) {
-				return result, providerhttp.Protocol(p.name, errors.New("invalid function call"))
+			if strings.TrimSpace(call.Name) == "" || (call.ID != "" && strings.TrimSpace(call.ID) == "") || !json.Valid(call.Args) {
+				if result.Outcome == providerapi.CompletionComplete {
+					return result, providerhttp.Protocol(p.name, errors.New("invalid function call"))
+				}
+				continue
 			}
 			id := call.ID
 			if id == "" {
@@ -130,8 +151,10 @@ func (p *Provider) decode(raw []byte, model string) (providerapi.CompletionRespo
 			result.ToolCalls = append(result.ToolCalls, providerapi.ToolCall{ID: id, Name: call.Name, Arguments: string(call.Args)})
 		}
 	}
-	replay, _ := json.Marshal(candidate.Content.Parts)
-	result.Replay = &providerapi.Replay{Provider: p.name + "/gemini", Model: model, Data: replay}
+	if len(parts) > 0 {
+		replay, _ := json.Marshal(parts)
+		result.Replay = &providerapi.Replay{Provider: p.name + "/gemini", Model: model, Data: replay}
+	}
 	return result, nil
 }
 
@@ -167,24 +190,39 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 		if err := json.Unmarshal(raw, &chunk); err != nil {
 			return false, providerhttp.Protocol(p.name, err)
 		}
-		if len(chunk.Error) > 0 {
+		if len(chunk.Error) > 0 && string(chunk.Error) != "null" {
 			return false, providerhttp.StreamError(p.name, chunk.Error)
 		}
-		if chunk.UsageMetadata.TotalTokenCount > 0 {
-			all.UsageMetadata = chunk.UsageMetadata
+		if previous := all.Candidates[0].FinishReason; previous != "" {
+			for _, candidate := range chunk.Candidates {
+				if reason := candidate.FinishReason; reason != "" && reason != previous {
+					return false, providerhttp.Protocol(p.name, fmt.Errorf("conflicting finish reasons %q and %q", previous, reason))
+				}
+			}
+			if len(chunk.Candidates) > 0 || chunk.PromptFeedback.BlockReason != "" {
+				return false, providerhttp.Protocol(p.name, fmt.Errorf("Gemini frame after finish reason %q", previous))
+			}
+		}
+		all.UsageMetadata.merge(chunk.UsageMetadata)
+		if chunk.PromptFeedback.BlockReason != "" {
+			all.PromptFeedback = chunk.PromptFeedback
+			return true, nil
 		}
 		if len(chunk.Candidates) == 0 {
 			return false, nil
 		}
 		candidate := chunk.Candidates[0]
-		if candidate.FinishReason != "" {
-			all.Candidates[0].FinishReason = candidate.FinishReason
+		if reason := candidate.FinishReason; reason != "" {
+			all.Candidates[0].FinishReason = reason
 		}
 		all.Candidates[0].Content.Parts = append(all.Candidates[0].Content.Parts, candidate.Content.Parts...)
 		for _, rawPart := range candidate.Content.Parts {
+			if !providerapi.IsReplayBlock(rawPart) {
+				continue
+			}
 			var item part
 			if err := json.Unmarshal(rawPart, &item); err != nil {
-				return false, err
+				return false, providerhttp.Protocol(p.name, err)
 			}
 			if item.Text != "" {
 				event := providerapi.StreamEvent{Type: providerapi.StreamDelta, ContentDelta: item.Text}
@@ -198,11 +236,11 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 		}
 		return false, nil
 	})
-	if err != nil && !(errors.Is(err, io.ErrUnexpectedEOF) && all.Candidates[0].FinishReason != "") {
+	if err != nil && !errors.Is(err, providerhttp.ErrStreamEOF) {
 		return err
 	}
-	if all.Candidates[0].FinishReason == "" {
-		return providerhttp.Protocol(p.name, errors.New("incomplete Gemini stream"))
+	if all.Candidates[0].FinishReason == "" && all.PromptFeedback.BlockReason == "" {
+		return providerhttp.Protocol(p.name, fmt.Errorf("incomplete Gemini stream: %w", err))
 	}
 	raw, _ := json.Marshal(all)
 	final, err := p.decode(raw, request.Model)
@@ -272,10 +310,12 @@ func (p *Provider) requestBody(request providerapi.CompletionRequest) ([]byte, e
 				wireIDsByID[call.ID] = call.ID
 				converted.Parts = append(converted.Parts, rawPart(part{FunctionCall: &functionCall{ID: call.ID, Name: call.Name, Args: json.RawMessage(call.Arguments)}}))
 			}
-			if replay := message.ReplayFor(p.name+"/gemini", request.Model); len(replay) > 0 {
-				if err := json.Unmarshal(replay, &converted.Parts); err != nil {
-					return nil, err
-				}
+			replay, err := providerapi.ReplayBlocks(message.ReplayFor(p.name+"/gemini", request.Model))
+			if err != nil {
+				return nil, err
+			}
+			if len(replay) > 0 {
+				converted.Parts = replay
 				callIndex := 0
 				for _, rawPart := range converted.Parts {
 					var native part
@@ -295,7 +335,7 @@ func (p *Provider) requestBody(request providerapi.CompletionRequest) ([]byte, e
 				}
 			}
 			if len(converted.Parts) == 0 {
-				return nil, fmt.Errorf("assistant message %d is empty", index)
+				continue
 			}
 			payload.Contents = append(payload.Contents, converted)
 		case providerapi.RoleTool:
@@ -448,9 +488,12 @@ type generateCandidate struct {
 	FinishReason string  `json:"finishReason"`
 }
 type generateResponse struct {
-	Candidates    []generateCandidate `json:"candidates"`
-	UsageMetadata geminiUsage         `json:"usageMetadata"`
-	Error         json.RawMessage     `json:"error,omitempty"`
+	Candidates     []generateCandidate `json:"candidates"`
+	UsageMetadata  geminiUsage         `json:"usageMetadata"`
+	Error          json.RawMessage     `json:"error,omitempty"`
+	PromptFeedback struct {
+		BlockReason string `json:"blockReason"`
+	} `json:"promptFeedback"`
 }
 
 type geminiUsage struct {
@@ -458,6 +501,21 @@ type geminiUsage struct {
 	CandidatesTokenCount    int64 `json:"candidatesTokenCount"`
 	TotalTokenCount         int64 `json:"totalTokenCount"`
 	CachedContentTokenCount int64 `json:"cachedContentTokenCount"`
+}
+
+func (u *geminiUsage) merge(next geminiUsage) {
+	if next.PromptTokenCount > 0 {
+		u.PromptTokenCount = next.PromptTokenCount
+	}
+	if next.CandidatesTokenCount > 0 {
+		u.CandidatesTokenCount = next.CandidatesTokenCount
+	}
+	if next.TotalTokenCount > 0 {
+		u.TotalTokenCount = next.TotalTokenCount
+	}
+	if next.CachedContentTokenCount > 0 {
+		u.CachedContentTokenCount = next.CachedContentTokenCount
+	}
 }
 
 func usageFromGemini(u geminiUsage) providerapi.Usage {

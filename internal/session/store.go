@@ -67,6 +67,59 @@ func NewID() string {
 func now() string { return time.Now().UTC().Format(time.RFC3339Nano) }
 
 const columns = `session_id,parent_id,kind,title,workspace,mode,model,summary,summary_through,created_at,updated_at,summary_replay`
+const leaseDuration = 2 * time.Minute
+
+// writeSession locks before checking the lease and taking the write timestamp.
+// A nil owner skips the lease check. An empty owner requires an inactive lease.
+func (s *Store) writeSession(ctx context.Context, id string, owner *string, write func(*sql.Conn, time.Time) error) error {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	cleanupCtx := context.WithoutCancel(ctx)
+	committed := false
+	defer func() {
+		if !committed {
+			// A context error can race with BEGIN, so also try after a failed BEGIN.
+			_, _ = conn.ExecContext(cleanupCtx, "ROLLBACK")
+		}
+	}()
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return err
+	}
+	var leaseOwner, leaseUntil string
+	if owner != nil {
+		err := conn.QueryRowContext(ctx, `SELECT lease_owner,lease_until FROM chat_sessions WHERE session_id=?`, id).Scan(&leaseOwner, &leaseUntil)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrBusy
+		}
+		if err != nil {
+			return err
+		}
+	}
+	stamp := time.Now().UTC()
+	if owner != nil && activeLeaseOwner(leaseOwner, leaseUntil, stamp) != *owner {
+		return ErrBusy
+	}
+	if err := write(conn, stamp); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, err = conn.ExecContext(cleanupCtx, "COMMIT")
+	committed = err == nil
+	return err
+}
+
+func activeLeaseOwner(owner, expiry string, stamp time.Time) string {
+	until, err := time.Parse(time.RFC3339Nano, expiry)
+	if err != nil || !stamp.Before(until) {
+		return ""
+	}
+	return owner
+}
 
 type scanner interface{ Scan(...any) error }
 
@@ -127,32 +180,29 @@ func (s *Store) Configure(ctx context.Context, id string, mode Mode, model strin
 	if err != nil {
 		return err
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE chat_sessions SET mode=?,model=?,updated_at=? WHERE session_id=? AND (lease_owner='' OR lease_until<?)`, normalized, model, now(), id, now())
-	if err != nil {
+	unowned := ""
+	return s.writeSession(ctx, id, &unowned, func(conn *sql.Conn, stamp time.Time) error {
+		_, err := conn.ExecContext(ctx, `UPDATE chat_sessions SET mode=?,model=?,updated_at=? WHERE session_id=?`, normalized, model, stamp.Format(time.RFC3339Nano), id)
 		return err
-	}
-	n, err := result.RowsAffected()
-	if err == nil && n == 0 {
-		return ErrBusy
-	}
-	return err
+	})
 }
 func (s *Store) Append(ctx context.Context, id string, message providerapi.Message, usage providerapi.Usage) (int64, error) {
+	return s.append(ctx, id, nil, message, usage)
+}
+
+func (s *Store) AppendWithLease(ctx context.Context, id, token string, message providerapi.Message, usage providerapi.Usage) (int64, error) {
+	if token == "" {
+		return 0, ErrBusy
+	}
+	return s.append(ctx, id, &token, message, usage)
+}
+
+func (s *Store) append(ctx context.Context, id string, token *string, message providerapi.Message, usage providerapi.Usage) (int64, error) {
 	raw, err := json.Marshal(message)
 	if err != nil {
 		return 0, err
 	}
 	u, err := json.Marshal(usage)
-	if err != nil {
-		return 0, err
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
-	stamp := now()
-	result, err := tx.ExecContext(ctx, `INSERT INTO chat_messages(session_id,message,usage,created_at) VALUES(?,?,?,?)`, id, string(raw), string(u), stamp)
 	if err != nil {
 		return 0, err
 	}
@@ -164,15 +214,21 @@ func (s *Store) Append(ctx context.Context, id string, message providerapi.Messa
 		}
 		title = string(r)
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE chat_sessions SET updated_at=?,title=CASE WHEN title='' THEN ? ELSE title END WHERE session_id=?`, stamp, title, id)
-	if err != nil {
-		return 0, err
-	}
-	recordID, err := result.LastInsertId()
-	if err != nil {
-		return 0, err
-	}
-	return recordID, tx.Commit()
+	var recordID int64
+	err = s.writeSession(ctx, id, token, func(conn *sql.Conn, stamp time.Time) error {
+		createdAt := stamp.Format(time.RFC3339Nano)
+		_, err := conn.ExecContext(ctx, `UPDATE chat_sessions SET updated_at=?,title=CASE WHEN title='' THEN ? ELSE title END WHERE session_id=?`, createdAt, title, id)
+		if err != nil {
+			return err
+		}
+		result, err := conn.ExecContext(ctx, `INSERT INTO chat_messages(session_id,message,usage,created_at) VALUES(?,?,?,?)`, id, string(raw), string(u), createdAt)
+		if err != nil {
+			return err
+		}
+		recordID, err = result.LastInsertId()
+		return err
+	})
+	return recordID, err
 }
 func (s *Store) Records(ctx context.Context, id string, after int64) ([]Record, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT message_id,message,usage,created_at FROM chat_messages WHERE session_id=? AND message_id>? ORDER BY message_id`, id, after)
@@ -197,6 +253,47 @@ func (s *Store) Records(ctx context.Context, id string, after int64) ([]Record, 
 	}
 	return out, rows.Err()
 }
+
+// PendingTailToolCalls scans backward to the first non-tool message, keeping
+// results scoped to that batch even if an older batch reused the same call IDs.
+func (s *Store) PendingTailToolCalls(ctx context.Context, id string, after int64) ([]providerapi.ToolCall, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT message_id,message FROM chat_messages WHERE session_id=? AND message_id>? ORDER BY message_id DESC`, id, after)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	seen := map[string]bool{}
+	for rows.Next() {
+		var messageID int64
+		var raw string
+		if err := rows.Scan(&messageID, &raw); err != nil {
+			return nil, err
+		}
+		var message providerapi.Message
+		if err := json.Unmarshal([]byte(raw), &message); err != nil {
+			return nil, fmt.Errorf("decode message %d: %w", messageID, err)
+		}
+		if message.Role == providerapi.RoleTool {
+			seen[strings.TrimSpace(message.ToolCallID)] = true
+			continue
+		}
+		if message.Role != providerapi.RoleAssistant {
+			return nil, nil
+		}
+		var pending []providerapi.ToolCall
+		for _, call := range message.ToolCalls {
+			callID := strings.TrimSpace(call.ID)
+			if callID == "" || seen[callID] {
+				continue
+			}
+			pending = append(pending, call)
+			seen[callID] = true
+		}
+		return pending, nil
+	}
+	return nil, rows.Err()
+}
+
 func (s *Store) SetSummary(ctx context.Context, id, summary string, through int64) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE chat_sessions SET summary=?,summary_through=?,summary_replay='' WHERE session_id=?`, summary, through, id)
 	return err
@@ -206,41 +303,44 @@ func (s *Store) SetSummary(ctx context.Context, id, summary string, through int6
 // process releases ownership through expiry; live turns renew every 30 seconds.
 func (s *Store) Acquire(ctx context.Context, id string) (string, error) {
 	token := NewID()
-	until := time.Now().UTC().Add(2 * time.Minute).Format(time.RFC3339Nano)
-	result, err := s.db.ExecContext(ctx, `UPDATE chat_sessions SET lease_owner=?,lease_until=? WHERE session_id=? AND (lease_owner='' OR lease_until<?)`, token, until, id, now())
+	unowned := ""
+	err := s.writeSession(ctx, id, &unowned, func(conn *sql.Conn, stamp time.Time) error {
+		_, err := conn.ExecContext(ctx, `UPDATE chat_sessions SET lease_owner=?,lease_until=? WHERE session_id=?`, token, stamp.Add(leaseDuration).Format(time.RFC3339Nano), id)
+		return err
+	})
 	if err != nil {
 		return "", err
-	}
-	n, err := result.RowsAffected()
-	if err != nil {
-		return "", err
-	}
-	if n == 0 {
-		return "", ErrBusy
 	}
 	return token, nil
 }
 func (s *Store) Renew(ctx context.Context, id, token string) error {
-	result, err := s.db.ExecContext(ctx, `UPDATE chat_sessions SET lease_until=? WHERE session_id=? AND lease_owner=?`, time.Now().UTC().Add(2*time.Minute).Format(time.RFC3339Nano), id, token)
-	if err != nil {
-		return err
-	}
-	n, err := result.RowsAffected()
-	if err == nil && n == 0 {
+	if token == "" {
 		return ErrBusy
 	}
-	return err
+	return s.writeSession(ctx, id, &token, func(conn *sql.Conn, stamp time.Time) error {
+		_, err := conn.ExecContext(ctx, `UPDATE chat_sessions SET lease_until=? WHERE session_id=?`, stamp.Add(leaseDuration).Format(time.RFC3339Nano), id)
+		return err
+	})
 }
 func (s *Store) Release(ctx context.Context, id, token string) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE chat_sessions SET lease_owner='',lease_until='' WHERE session_id=? AND lease_owner=?`, id, token)
 	return err
 }
 
-func (s *Store) SetNativeSummary(ctx context.Context, id, summary string, through int64, replay *providerapi.Replay) error {
-	raw, err := json.Marshal(replay)
-	if err != nil {
-		return err
+func (s *Store) SetSummaryWithLease(ctx context.Context, id, token, summary string, through int64, replay *providerapi.Replay) error {
+	if token == "" {
+		return ErrBusy
 	}
-	_, err = s.db.ExecContext(ctx, `UPDATE chat_sessions SET summary=?,summary_through=?,summary_replay=? WHERE session_id=?`, summary, through, string(raw), id)
-	return err
+	var raw []byte
+	if replay != nil {
+		var err error
+		raw, err = json.Marshal(replay)
+		if err != nil {
+			return err
+		}
+	}
+	return s.writeSession(ctx, id, &token, func(conn *sql.Conn, _ time.Time) error {
+		_, err := conn.ExecContext(ctx, `UPDATE chat_sessions SET summary=?,summary_through=?,summary_replay=? WHERE session_id=?`, summary, through, string(raw), id)
+		return err
+	})
 }

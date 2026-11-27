@@ -2,7 +2,6 @@
 package openai
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -114,20 +113,82 @@ func (p *Provider) Complete(ctx context.Context, request providerapi.CompletionR
 	if err := json.Unmarshal(payload, &decoded); err != nil {
 		return providerapi.CompletionResponse{}, p.protocol(errors.New("invalid JSON response"))
 	}
+	if len(decoded.Error) > 0 && string(decoded.Error) != "null" {
+		return providerapi.CompletionResponse{}, providerhttp.StreamError(p.name, decoded.Error)
+	}
 	if len(decoded.Choices) == 0 {
 		return providerapi.CompletionResponse{}, p.protocol(errors.New("response has no choices"))
 	}
-	choice := decoded.Choices[0]
-	result := providerapi.CompletionResponse{
-		Content: choice.Message.Content, Thinking: choice.Message.ReasoningContent, Replay: p.replay(request.Model, choice.Message.ReasoningContent), FinishReason: choice.FinishReason,
-		Usage: usageFrom(decoded.Usage),
+	choice, err := decoded.primaryChoice()
+	if err != nil {
+		return providerapi.CompletionResponse{}, p.protocol(err)
 	}
+	result := providerapi.CompletionResponse{Usage: usageFrom(decoded.Usage)}
+	if choice != nil {
+		result.Content, result.Thinking = choice.Message.Content, choice.Message.ReasoningContent
+		result.FinishReason = choice.FinishReason
+	}
+	var blockedFallback, refused bool
+	var incompleteReason string
+	for _, candidate := range decoded.Choices {
+		blockedFallback = blockedFallback || len(candidate.Message.ToolCalls) > 0 || candidate.Message.FunctionCall != nil
+		if incompleteReason == "" {
+			incompleteReason = candidate.incompleteFinishReason()
+		}
+		refused = refused || candidate.FinishReason == "refusal"
+		if candidate.Message.Refusal != nil {
+			refused = true
+			result.Content += *candidate.Message.Refusal
+		}
+	}
+	if refused {
+		result.FinishReason = "refusal"
+		return result, nil
+	}
+	if choice == nil {
+		return result, p.protocol(errors.New("response has no choice with index 0"))
+	}
+	result.Outcome = completionOutcome(choice.FinishReason, strings.TrimSpace(result.Content) != "" && !blockedFallback && incompleteReason == "")
+	if result.Outcome == providerapi.CompletionComplete && incompleteReason != "" {
+		result.FinishReason = incompleteReason
+		result.Outcome = completionOutcome(incompleteReason, false)
+		return result, nil
+	}
+	if choice.Message.FunctionCall != nil && result.Outcome == providerapi.CompletionComplete {
+		return result, p.protocol(errors.New("legacy function_call is unsupported"))
+	}
+	result.Replay = p.replay(request.Model, result.Thinking)
 	for _, call := range choice.Message.ToolCalls {
-		result.ToolCalls = append(result.ToolCalls, providerapi.ToolCall{
+		toolCall := providerapi.ToolCall{
 			ID: call.ID, Name: call.Function.Name, Arguments: call.Function.Arguments,
-		})
+		}
+		if !validToolCall(toolCall) {
+			if result.Outcome == providerapi.CompletionComplete {
+				return result, p.protocol(errors.New("invalid completed tool call"))
+			}
+			continue
+		}
+		result.ToolCalls = append(result.ToolCalls, toolCall)
 	}
 	return result, nil
+}
+
+func validToolCall(call providerapi.ToolCall) bool {
+	return strings.TrimSpace(call.ID) != "" && strings.TrimSpace(call.Name) != "" && json.Valid([]byte(call.Arguments))
+}
+
+func completionOutcome(reason string, textOnly bool) providerapi.CompletionOutcome {
+	switch reason {
+	case "stop", "tool_calls", "function_call":
+		return providerapi.CompletionComplete
+	case "length":
+		return providerapi.CompletionTruncated
+	case "":
+		if textOnly {
+			return providerapi.CompletionComplete
+		}
+	}
+	return providerapi.CompletionUnknown
 }
 
 func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionRequest, handler providerapi.StreamHandler) error {
@@ -139,65 +200,99 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 		return err
 	}
 	defer response.Body.Close()
-	reader := bufio.NewScanner(io.LimitReader(response.Body, p.maxBodyBytes+1))
-	bufferSize := int(min(p.maxBodyBytes, int64(64<<10)))
-	reader.Buffer(make([]byte, bufferSize), int(p.maxBodyBytes))
 	var toolCalls []providerapi.ToolCall
-	var finishReason, thinking string
+	var finishReason, incompleteReason, thinking string
+	var hasText, blockedFallback, legacyCall, refused bool
 	var usage providerapi.Usage
-	for reader.Scan() {
-		line := strings.TrimSpace(reader.Text())
-		if line == "" || strings.HasPrefix(line, ":") || !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if data == "[DONE]" {
-			if finishReason == "" {
-				return p.protocol(errors.New("stream completed without finish reason"))
+	handleFrame := func(eventName string, raw []byte) (bool, error) {
+		eventName = strings.TrimSpace(eventName)
+		if bytes.Equal(bytes.TrimSpace(raw), []byte("[DONE]")) && eventName != "error" {
+			if refused {
+				return true, handler(providerapi.StreamEvent{Type: providerapi.StreamComplete, FinishReason: "refusal", Usage: &usage})
 			}
-			for index := range toolCalls {
-				toolCall := toolCalls[index]
-				if strings.TrimSpace(toolCall.ID) == "" || strings.TrimSpace(toolCall.Name) == "" || !json.Valid([]byte(toolCall.Arguments)) {
-					return p.protocol(errors.New("invalid completed streaming tool call"))
-				}
-				if err := handler(providerapi.StreamEvent{Type: providerapi.StreamToolCall, ToolCall: &toolCall}); err != nil {
-					return err
-				}
+			outcome := completionOutcome(finishReason, hasText && !blockedFallback && incompleteReason == "")
+			if outcome == providerapi.CompletionComplete && incompleteReason != "" {
+				return true, handler(providerapi.StreamEvent{
+					Type: providerapi.StreamComplete, FinishReason: incompleteReason,
+					Outcome: completionOutcome(incompleteReason, false), Usage: &usage,
+				})
 			}
-			return handler(providerapi.StreamEvent{
-				Type: providerapi.StreamComplete, FinishReason: finishReason, Usage: &usage, Replay: p.replay(request.Model, thinking),
-			})
+			if finishReason == "" && outcome != providerapi.CompletionComplete {
+				return false, p.protocol(errors.New("stream completed without finish reason"))
+			}
+			if legacyCall && outcome == providerapi.CompletionComplete {
+				return false, p.protocol(errors.New("legacy function_call is unsupported"))
+			}
+			var completedCalls []providerapi.ToolCall
+			for _, toolCall := range toolCalls {
+				if !validToolCall(toolCall) {
+					if outcome == providerapi.CompletionComplete {
+						return false, p.protocol(errors.New("invalid completed streaming tool call"))
+					}
+					continue
+				}
+				completedCalls = append(completedCalls, toolCall)
+			}
+			return true, providerapi.EmitResponse(providerapi.CompletionResponse{
+				FinishReason: finishReason, Outcome: outcome, ToolCalls: completedCalls, Usage: usage, Replay: p.replay(request.Model, thinking),
+			}, handler)
 		}
-		var chunk streamResponse
-		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
-			return p.protocol(errors.New("invalid streaming JSON response"))
+		var chunk chatResponse
+		decodeErr := json.Unmarshal(raw, &chunk)
+		if decodeErr != nil && eventName != "error" {
+			return false, p.protocol(errors.New("invalid streaming JSON response"))
+		}
+		if len(chunk.Error) > 0 && string(chunk.Error) != "null" {
+			return false, providerhttp.StreamError(p.name, chunk.Error)
+		}
+		if eventName == "error" {
+			return false, providerhttp.StreamError(p.name, raw)
 		}
 		if next := usageFrom(chunk.Usage); next != (providerapi.Usage{}) {
 			usage = next
 		}
-		if len(chunk.Choices) == 0 {
-			continue
+		var delta choiceMessage
+		choice, err := chunk.primaryChoice()
+		if err != nil {
+			return false, p.protocol(err)
 		}
-		if finishReason != "" {
-			return p.protocol(errors.New("stream event after finish reason"))
+		if choice != nil {
+			if finishReason != "" {
+				return false, p.protocol(errors.New("stream event after finish reason"))
+			}
+			delta = choice.Delta
+			finishReason = choice.FinishReason
 		}
-		choice := chunk.Choices[0]
-		if choice.Delta.ReasoningContent != "" {
-			thinking += choice.Delta.ReasoningContent
+		var refusal string
+		for _, candidate := range chunk.Choices {
+			blockedFallback = blockedFallback || len(candidate.Delta.ToolCalls) > 0 || candidate.Delta.FunctionCall != nil
+			if incompleteReason == "" {
+				incompleteReason = candidate.incompleteFinishReason()
+			}
+			refused = refused || candidate.FinishReason == "refusal"
+			if candidate.Delta.Refusal != nil {
+				refused = true
+				refusal += *candidate.Delta.Refusal
+			}
+		}
+		legacyCall = legacyCall || delta.FunctionCall != nil
+		if delta.ReasoningContent != "" {
+			thinking += delta.ReasoningContent
 			if err := handler(providerapi.StreamEvent{
-				Type: providerapi.StreamThinking, ThinkingDelta: choice.Delta.ReasoningContent,
+				Type: providerapi.StreamThinking, ThinkingDelta: delta.ReasoningContent,
 			}); err != nil {
-				return err
+				return false, err
 			}
 		}
-		if choice.Delta.Content != "" {
-			if err := handler(providerapi.StreamEvent{Type: providerapi.StreamDelta, ContentDelta: choice.Delta.Content}); err != nil {
-				return err
+		hasText = hasText || strings.TrimSpace(delta.Content) != ""
+		if text := delta.Content + refusal; text != "" {
+			if err := handler(providerapi.StreamEvent{Type: providerapi.StreamDelta, ContentDelta: text}); err != nil {
+				return false, err
 			}
 		}
-		for _, call := range choice.Delta.ToolCalls {
+		for _, call := range delta.ToolCalls {
 			if call.Index < 0 || call.Index > 1024 {
-				return p.protocol(errors.New("invalid streaming tool call index"))
+				return false, p.protocol(errors.New("invalid streaming tool call index"))
 			}
 			for len(toolCalls) <= call.Index {
 				toolCalls = append(toolCalls, providerapi.ToolCall{})
@@ -205,26 +300,36 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 			current := &toolCalls[call.Index]
 			if call.ID != "" {
 				if current.ID != "" && current.ID != call.ID {
-					return p.protocol(errors.New("conflicting streaming tool call ID"))
+					return false, p.protocol(errors.New("conflicting streaming tool call ID"))
 				}
 				current.ID = call.ID
 			}
 			if call.Function.Name != "" {
 				if current.Name != "" && current.Name != call.Function.Name {
-					return p.protocol(errors.New("conflicting streaming tool call name"))
+					return false, p.protocol(errors.New("conflicting streaming tool call name"))
 				}
 				current.Name = call.Function.Name
 			}
 			current.Arguments += call.Function.Arguments
 		}
-		if choice.FinishReason != "" {
-			finishReason = choice.FinishReason
-		}
+		return false, nil
 	}
-	if err := reader.Err(); err != nil {
+	var frameErr error
+	err = providerhttp.SSE(io.LimitReader(response.Body, p.maxBodyBytes+1), p.maxBodyBytes, func(name string, raw []byte) (bool, error) {
+		var done bool
+		done, frameErr = handleFrame(name, raw)
+		return done, frameErr
+	})
+	if frameErr != nil {
+		return frameErr
+	}
+	if errors.Is(err, providerhttp.ErrStreamEOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return p.protocol(fmt.Errorf("stream ended before [DONE]: %w", err))
+	}
+	if err != nil {
 		return p.responseError(ctx, err)
 	}
-	return p.protocol(errors.New("stream ended before [DONE]"))
+	return nil
 }
 func (p *Provider) doCompletion(ctx context.Context, request providerapi.CompletionRequest, stream bool) (*http.Response, error) {
 	format := p.responseFormatFor(request.Model)
@@ -329,7 +434,7 @@ func (p *Provider) requestBodyWithFormat(request providerapi.CompletionRequest, 
 			converted.Content = parts
 		}
 		for _, call := range message.ToolCalls {
-			if strings.TrimSpace(call.ID) == "" || strings.TrimSpace(call.Name) == "" || !json.Valid([]byte(call.Arguments)) {
+			if !validToolCall(call) {
 				return nil, fmt.Errorf("assistant message %d has an invalid tool call", i)
 			}
 			converted.ToolCalls = append(converted.ToolCalls, chatToolCall{
@@ -585,41 +690,58 @@ type responseJSONSchema struct {
 }
 
 type chatResponse struct {
-	Choices []struct {
-		Message struct {
-			ReasoningContent string `json:"reasoning_content"`
-			Content          string `json:"content"`
-			ToolCalls        []struct {
-				Index    int    `json:"index"`
-				ID       string `json:"id"`
-				Function struct {
-					Name      string `json:"name"`
-					Arguments string `json:"arguments"`
-				} `json:"function"`
-			} `json:"tool_calls"`
-		} `json:"message"`
-		FinishReason string `json:"finish_reason"`
-	} `json:"choices"`
-	Usage tokenUsage `json:"usage"`
+	Error   json.RawMessage `json:"error"`
+	Choices []chatChoice    `json:"choices"`
+	Usage   tokenUsage      `json:"usage"`
 }
 
-type streamResponse struct {
-	Choices []struct {
-		Delta struct {
-			Content          string `json:"content"`
-			ReasoningContent string `json:"reasoning_content"`
-			ToolCalls        []struct {
-				Index    int    `json:"index"`
-				ID       string `json:"id"`
-				Function struct {
-					Name      string `json:"name"`
-					Arguments string `json:"arguments"`
-				} `json:"function"`
-			} `json:"tool_calls"`
-		} `json:"delta"`
-		FinishReason string `json:"finish_reason"`
-	} `json:"choices"`
-	Usage tokenUsage `json:"usage"`
+func (r chatResponse) primaryChoice() (*chatChoice, error) {
+	var primary *chatChoice
+	for i := range r.Choices {
+		choice := &r.Choices[i]
+		if choice.Index == nil {
+			if len(r.Choices) == 1 {
+				return choice, nil
+			}
+			return nil, errors.New("response with multiple choices has a missing index")
+		}
+		if *choice.Index == 0 {
+			if primary != nil {
+				return nil, errors.New("response has multiple choices with index 0")
+			}
+			primary = choice
+		}
+	}
+	if primary == nil && len(r.Choices) > 1 {
+		return nil, errors.New("response has no choice with index 0")
+	}
+	return primary, nil
+}
+
+type chatChoice struct {
+	Index        *int          `json:"index"`
+	Message      choiceMessage `json:"message"`
+	Delta        choiceMessage `json:"delta"`
+	FinishReason string        `json:"finish_reason"`
+}
+
+func (c chatChoice) incompleteFinishReason() string {
+	if c.FinishReason != "" && completionOutcome(c.FinishReason, false) != providerapi.CompletionComplete {
+		return c.FinishReason
+	}
+	return ""
+}
+
+type choiceMessage struct {
+	ReasoningContent string           `json:"reasoning_content"`
+	Content          string           `json:"content"`
+	Refusal          *string          `json:"refusal"`
+	FunctionCall     *json.RawMessage `json:"function_call"`
+	ToolCalls        []struct {
+		Index    int          `json:"index"`
+		ID       string       `json:"id"`
+		Function chatFunction `json:"function"`
+	} `json:"tool_calls"`
 }
 
 type tokenUsage struct {

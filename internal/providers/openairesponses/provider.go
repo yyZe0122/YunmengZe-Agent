@@ -89,55 +89,114 @@ func (p *Provider) Complete(ctx context.Context, request providerapi.CompletionR
 	if err != nil {
 		return providerapi.CompletionResponse{}, providerhttp.Protocol(p.name, err)
 	}
-	return p.decode(raw, request.Model)
+	return p.decode(raw, request.Model, "", nil)
 }
 
-func (p *Provider) decode(raw []byte, model string) (providerapi.CompletionResponse, error) {
+func (p *Provider) decode(raw []byte, model, eventStatus string, streamed *streamedResponse) (providerapi.CompletionResponse, error) {
 	var decoded responsesResponse
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		return providerapi.CompletionResponse{}, providerhttp.Protocol(p.name, err)
+	}
+	if eventStatus != "" {
+		if decoded.Status != "" && decoded.Status != eventStatus {
+			return providerapi.CompletionResponse{}, providerhttp.Protocol(p.name, fmt.Errorf("response status %q differs from event status %q", decoded.Status, eventStatus))
+		}
+		decoded.Status = eventStatus
 	}
 	if decoded.Status == "failed" {
 		return providerapi.CompletionResponse{}, providerhttp.StreamError(p.name, decoded.Error)
 	}
 	result := providerapi.CompletionResponse{FinishReason: decoded.Status, Usage: usageFromResponses(decoded.Usage)}
-	if decoded.IncompleteDetails.Reason == "max_output_tokens" {
-		result.FinishReason = "length"
+	switch decoded.Status {
+	case "completed":
+		result.Outcome = providerapi.CompletionComplete
+	case "incomplete":
+		if reason := decoded.IncompleteDetails.Reason; reason != "" {
+			result.FinishReason = reason
+		}
+		if result.FinishReason == "max_output_tokens" {
+			result.Outcome = providerapi.CompletionTruncated
+		}
 	}
-	for _, rawItem := range decoded.Output {
+	var refused, invalidCall bool
+	var incompleteItemReason, remainingRefusal string
+	if streamed != nil {
+		refused = len(streamed.refusals) > 0
+		incompleteItemReason = streamed.incompleteItemReason
+	}
+	for outputIndex, rawItem := range decoded.Output {
 		var item struct {
-			Type      string `json:"type"`
-			ID        string `json:"id"`
-			CallID    string `json:"call_id"`
-			Name      string `json:"name"`
-			Arguments string `json:"arguments"`
-			Content   []struct {
-				Type    string `json:"type"`
-				Text    string `json:"text"`
-				Refusal string `json:"refusal"`
-			} `json:"content"`
-			Summary []struct {
+			Type      string                `json:"type"`
+			CallID    string                `json:"call_id"`
+			Name      string                `json:"name"`
+			Arguments string                `json:"arguments"`
+			Status    string                `json:"status"`
+			Content   []responseContentPart `json:"content"`
+			Summary   []struct {
 				Text string `json:"text"`
 			} `json:"summary"`
 		}
 		if err := json.Unmarshal(rawItem, &item); err != nil {
 			return result, providerhttp.Protocol(p.name, err)
 		}
+		incomplete := item.Status != "" && item.Status != "completed"
+		if incomplete && incompleteItemReason == "" && (item.Type == "message" || item.Type == "function_call") {
+			incompleteItemReason = item.Type + " status " + item.Status
+		}
 		switch item.Type {
 		case "message":
-			for _, part := range item.Content {
-				result.Content += part.Text + part.Refusal
+			for contentIndex, part := range item.Content {
+				result.Content += part.Text
+				refused = refused || part.Type == "refusal" || part.Refusal != ""
+				if streamed == nil {
+					result.Content += part.Refusal
+				} else {
+					seen := streamed.refusals[responsePartPosition{outputIndex, contentIndex}]
+					remainingRefusal += refusalSuffix(seen, part.Refusal)
+				}
 			}
 		case "reasoning":
 			for _, part := range item.Summary {
 				result.Thinking += part.Text
 			}
 		case "function_call":
-			if item.CallID == "" || item.Name == "" || !json.Valid([]byte(item.Arguments)) {
-				return result, providerhttp.Protocol(p.name, errors.New("invalid function_call"))
+			if incomplete {
+				continue
+			}
+			if strings.TrimSpace(item.CallID) == "" || strings.TrimSpace(item.Name) == "" || !json.Valid([]byte(item.Arguments)) {
+				invalidCall = true
+				continue
 			}
 			result.ToolCalls = append(result.ToolCalls, providerapi.ToolCall{ID: item.CallID, Name: item.Name, Arguments: item.Arguments})
 		}
+	}
+	if streamed != nil {
+		if !strings.HasPrefix(result.Content, streamed.text) {
+			if !refused {
+				return result, providerhttp.Protocol(p.name, errors.New("stream text differs from final response"))
+			}
+			result.Content = ""
+		}
+		result.Content = strings.TrimPrefix(result.Content, streamed.text) + remainingRefusal
+		if strings.HasPrefix(result.Thinking, streamed.thinking) {
+			result.Thinking = strings.TrimPrefix(result.Thinking, streamed.thinking)
+		} else {
+			result.Thinking = ""
+		}
+	}
+	if refused {
+		result.FinishReason, result.Outcome, result.ToolCalls = "refusal", providerapi.CompletionUnknown, nil
+		return result, nil
+	}
+	if incompleteItemReason != "" {
+		if result.Outcome == providerapi.CompletionComplete {
+			result.FinishReason, result.Outcome = incompleteItemReason, providerapi.CompletionUnknown
+		}
+		result.ToolCalls = nil
+		return result, nil
+	}
+	if invalidCall && result.Outcome == providerapi.CompletionComplete {
+		return result, providerhttp.Protocol(p.name, errors.New("invalid function_call"))
 	}
 	data, _ := json.Marshal(decoded.Output)
 	result.Replay = &providerapi.Replay{Provider: p.name + "/openai-responses", Model: model, Data: data}
@@ -161,49 +220,73 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return providerhttp.StatusError(p.name, response)
 	}
-	var text, thinking string
-	return providerhttp.SSE(response.Body, p.maxBodyBytes, func(_ string, raw []byte) (bool, error) {
+	streamed := streamedResponse{refusals: make(map[responsePartPosition]string)}
+	err = providerhttp.SSE(response.Body, p.maxBodyBytes, func(_ string, raw []byte) (bool, error) {
 		var event struct {
-			Type     string          `json:"type"`
-			Delta    string          `json:"delta"`
+			Type         string              `json:"type"`
+			Delta        string              `json:"delta"`
+			Refusal      string              `json:"refusal"`
+			OutputIndex  int                 `json:"output_index"`
+			ContentIndex int                 `json:"content_index"`
+			Part         responseContentPart `json:"part"`
+			Item         struct {
+				Type    string                `json:"type"`
+				Status  string                `json:"status"`
+				Content []responseContentPart `json:"content"`
+			} `json:"item"`
 			Response json.RawMessage `json:"response"`
 			Error    json.RawMessage `json:"error"`
-			Message  string          `json:"message"`
 		}
 		if err := json.Unmarshal(raw, &event); err != nil {
 			return false, providerhttp.Protocol(p.name, err)
 		}
+		position := responsePartPosition{event.OutputIndex, event.ContentIndex}
 		switch event.Type {
-		case "response.output_text.delta", "response.refusal.delta":
+		case "response.output_text.delta":
 			if event.Delta != "" {
-				text += event.Delta
+				streamed.text += event.Delta
 				return false, handler(providerapi.StreamEvent{Type: providerapi.StreamDelta, ContentDelta: event.Delta})
+			}
+		case "response.refusal.delta":
+			return false, streamed.emitRefusal(position, event.Delta, handler)
+		case "response.refusal.done":
+			return false, streamed.emitRefusal(position, refusalSuffix(streamed.refusals[position], event.Refusal), handler)
+		case "response.content_part.done":
+			if event.Part.Type == "refusal" {
+				return false, streamed.emitRefusal(position, refusalSuffix(streamed.refusals[position], event.Part.Refusal), handler)
+			}
+		case "response.output_item.added", "response.output_item.done":
+			item := event.Item
+			done := event.Type == "response.output_item.done"
+			// A newly added call can still be in progress.
+			if status := item.Status; streamed.incompleteItemReason == "" &&
+				(item.Type == "function_call" || (done && item.Type == "message")) &&
+				status != "" && status != "completed" && (done || status != "in_progress") {
+				streamed.incompleteItemReason = item.Type + " status " + status
+			}
+			if done && item.Type == "message" {
+				for index, part := range item.Content {
+					if part.Type == "refusal" {
+						position := responsePartPosition{event.OutputIndex, index}
+						if err := streamed.emitRefusal(position, refusalSuffix(streamed.refusals[position], part.Refusal), handler); err != nil {
+							return false, err
+						}
+					}
+				}
 			}
 		case "response.reasoning_summary_text.delta":
 			if event.Delta != "" {
-				thinking += event.Delta
+				streamed.thinking += event.Delta
 				return false, handler(providerapi.StreamEvent{Type: providerapi.StreamThinking, ThinkingDelta: event.Delta})
 			}
 		case "response.completed", "response.incomplete":
-			result, err := p.decode(event.Response, request.Model)
+			result, err := p.decode(event.Response, request.Model, strings.TrimPrefix(event.Type, "response."), &streamed)
 			if err != nil {
 				return false, err
 			}
-			if text != "" && !strings.HasPrefix(result.Content, text) {
-				return false, providerhttp.Protocol(p.name, errors.New("stream text differs from final response"))
-			}
-			result.Content = strings.TrimPrefix(result.Content, text)
-			if strings.HasPrefix(result.Thinking, thinking) {
-				result.Thinking = strings.TrimPrefix(result.Thinking, thinking)
-			} else {
-				result.Thinking = ""
-			}
 			return true, providerapi.EmitResponse(result, handler)
 		case "response.failed":
-			_, err := p.decode(event.Response, request.Model)
-			if err == nil {
-				err = providerhttp.Protocol(p.name, errors.New("response failed"))
-			}
+			_, err := p.decode(event.Response, request.Model, "failed", nil)
 			return false, err
 		case "error":
 			if len(event.Error) == 0 {
@@ -213,6 +296,41 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 		}
 		return false, nil
 	})
+	if errors.Is(err, providerhttp.ErrStreamEOF) {
+		return providerhttp.Protocol(p.name, err)
+	}
+	return err
+}
+
+type responseContentPart struct {
+	Type    string `json:"type"`
+	Text    string `json:"text"`
+	Refusal string `json:"refusal"`
+}
+
+type responsePartPosition struct {
+	output, content int
+}
+
+type streamedResponse struct {
+	text, thinking       string
+	refusals             map[responsePartPosition]string
+	incompleteItemReason string
+}
+
+func (s *streamedResponse) emitRefusal(position responsePartPosition, delta string, handler providerapi.StreamHandler) error {
+	s.refusals[position] += delta
+	if delta == "" {
+		return nil
+	}
+	return handler(providerapi.StreamEvent{Type: providerapi.StreamDelta, ContentDelta: delta})
+}
+
+func refusalSuffix(seen, full string) string {
+	if strings.HasPrefix(seen, full) {
+		return ""
+	}
+	return strings.TrimPrefix(full, seen)
 }
 
 func (p *Provider) requestBody(request providerapi.CompletionRequest) ([]byte, error) {

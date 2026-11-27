@@ -3,6 +3,7 @@ package providers
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/yyZe0122/yunmengze-agent/pkg/providerapi"
@@ -35,6 +36,9 @@ func (b VisionBackend) Complete(ctx context.Context, prompt string, images []pro
 	})
 	if err != nil {
 		return VisionResult{}, err
+	}
+	if resp.Outcome != providerapi.CompletionComplete {
+		return VisionResult{}, fmt.Errorf("vision model did not complete normally (finish reason %q)", resp.FinishReason)
 	}
 	if strings.TrimSpace(resp.Content) == "" {
 		return VisionResult{}, errors.New("vision model returned no image description")
