@@ -12,7 +12,7 @@
 
 `ymz config validate` 使用同一套启动快照规则。主模型和已启用功能依赖通过时返回成功，其他模型的不可用原因写入 stderr；这只确认本地配置解析，不验证远端认证或模型能力，也不逐个创建适配器。未使用模型的缺失凭证可以保留，但 JSON 结构错误、未知字段、非法角色名或角色引用格式错误仍会拒绝加载。
 
-运行配置统一由 `LoadSnapshot` 加载。离线 `ymz models` 使用 [ListModelRefs](../../internal/providerconfig/load.go)，无需解析密钥；当前只列主模型和 provider 的显式模型目录，角色单独引用的透传模型未纳入该列表。启动快照和 TUI 则包含这些角色模型；差异记录在[优化待办](../backlog/current.md)。
+运行配置统一由 `LoadSnapshot` 加载。离线 `ymz models` 使用 [ListModelRefs](../../internal/providerconfig/load.go) 列出主模型、角色模型和 provider 目录模型，无需解析密钥。角色模型包括仅由角色引用的透传模型。
 
 ## 顶层与 provider
 

@@ -1,6 +1,6 @@
 # Contributing
 
-Read [AGENTS.md](AGENTS.md) and the [architecture guide](docs/wiki/architecture.md) before changing the runtime. CLI and TUI call the local Engine directly; features are composed through concrete services and small interfaces at their call sites.
+Read this guide and the [architecture guide](docs/wiki/architecture.md) before changing the runtime. CLI and TUI call the local Engine directly. Features are composed through concrete services and small interfaces at their call sites.
 
 ## Development
 
