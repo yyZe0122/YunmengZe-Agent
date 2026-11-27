@@ -11,8 +11,7 @@
       "models": {
         "deepseek-chat": {
           "name": "DeepSeek Chat",
-          "maxTokens": 4096,
-          "supportsImages": false
+          "maxTokens": 4096
         }
       }
     }
@@ -22,9 +21,6 @@
       "enabled": true
     },
     "skills": {
-      "enabled": true
-    },
-    "vision": {
       "enabled": true
     },
     "task": {

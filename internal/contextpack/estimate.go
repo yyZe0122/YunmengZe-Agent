@@ -67,8 +67,6 @@ func EstimateMessage(msg providerapi.Message) int64 {
 	if msg.Replay != nil {
 		n = max(n, PerMessageOverhead+EstimateText(string(msg.Replay.Data)))
 	}
-	// Image token cost varies by model/resolution; this is a packing reserve, not billing.
-	n += int64(len(msg.Images)) * 4096
 	return n
 }
 

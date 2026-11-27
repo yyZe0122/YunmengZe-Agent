@@ -128,7 +128,6 @@ func clearOldToolResults(messages []providerapi.Message, protect, reclaimMin int
 		}
 		cleared := messages[i]
 		cleared.Content = fmt.Sprintf(toolClearPlaceholderFmt, id)
-		cleared.Images = nil
 		est := EstimateMessage(messages[i])
 		tools = append(tools, idxEst{i: i, est: est, reclaim: max(0, est-EstimateMessage(cleared)), placeholder: cleared.Content})
 	}
@@ -157,7 +156,6 @@ func clearOldToolResults(messages []providerapi.Message, protect, reclaimMin int
 			continue
 		}
 		messages[t.i].Content = t.placeholder
-		messages[t.i].Images = nil
 		cleared++
 	}
 	return cleared

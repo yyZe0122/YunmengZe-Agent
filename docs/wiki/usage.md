@@ -78,7 +78,7 @@ run 的任务可使用技能或模板，如 `ymz run "/review 当前修改"`，�
 | --- | --- |
 | `session` | `id`：本次会话 |
 | `delta`、`thinking`、`info` | `text`：正文、思考或运行信息 |
-| `usage` | `usage` 包含 token 与可选缓存用量。辅助调用包含 `purpose`（compact、vision_analyze） |
+| `usage` | `usage` 包含 token 与可选缓存用量。自动压缩的 `purpose` 为 `compact` |
 | `assistant_end` | 当前 assistant 响应已保存，不表示任务结束 |
 | `tool_start`、`tool_progress`、`tool_end` | `tool` 为工具名，`text` 为 JSON 参数或结果 / 错误观察 |
 | `task_start`、`task_end` | `task_id`、`text`：子任务开始与结果状态 |

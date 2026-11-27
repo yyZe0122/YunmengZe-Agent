@@ -11,6 +11,32 @@ import (
 	"github.com/yyZe0122/yunmengze-agent/pkg/providerapi"
 )
 
+func TestRecordsDecodeLegacyImageMessage(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	db, err := sqlite.Open(ctx, filepath.Join(dir, "core.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store := New(db.SQL())
+	s, err := store.Create(ctx, Session{Workspace: dir, Model: "test/model"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const message = `{"role":"tool","content":"previous result","tool_call_id":"call-1","images":[{"mime":"image/png","base64":"AA"}]}`
+	if _, err := db.SQL().ExecContext(ctx, `INSERT INTO chat_messages(session_id,message,created_at) VALUES(?,?,?)`, s.ID, message, s.CreatedAt); err != nil {
+		t.Fatal(err)
+	}
+	records, err := store.Records(ctx, s.ID, 0)
+	if err != nil || len(records) != 1 {
+		t.Fatalf("read legacy message: got %d records, error = %v", len(records), err)
+	}
+	if got := records[0].Message; got.Role != providerapi.RoleTool || got.Content != "previous result" || got.ToolCallID != "call-1" {
+		t.Fatalf("legacy message = %+v", got)
+	}
+}
+
 func TestLeaseOwnerComparesRFC3339NanoInstants(t *testing.T) {
 	const early = "2026-11-27T00:00:00.1Z"
 	const nextNanosecond = "2026-11-27T00:00:00.100000001Z"

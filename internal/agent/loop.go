@@ -51,10 +51,7 @@ func (e *Engine) Run(ctx context.Context, id, input string, options RunOptions) 
 	for _, diagnostic := range diagnostics {
 		options.emit(Event{Type: "info", Text: "Skill skipped: " + diagnostic.Error()})
 	}
-	registry, err := e.registry(s, options, catalog)
-	if err != nil {
-		return "", err
-	}
+	registry := e.registry(s, options, catalog)
 	input, err = e.expand(input, catalog)
 	if err != nil {
 		return "", err

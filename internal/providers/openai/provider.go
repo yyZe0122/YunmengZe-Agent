@@ -388,14 +388,7 @@ func (p *Provider) requestBodyWithFormat(request providerapi.CompletionRequest, 
 	if strings.TrimSpace(request.Model) == "" || len(request.Messages) == 0 {
 		return nil, errors.New("model and at least one message are required")
 	}
-	lastUser := -1
-	for i, message := range request.Messages {
-		if message.Role == providerapi.RoleUser {
-			lastUser = i
-		}
-	}
 	messages := make([]chatMessage, 0, len(request.Messages))
-	var pendingImages []providerapi.ImagePart
 	for i, message := range request.Messages {
 		if message.Role != providerapi.RoleSystem && message.Role != providerapi.RoleUser &&
 			message.Role != providerapi.RoleAssistant && message.Role != providerapi.RoleTool {
@@ -412,26 +405,8 @@ func (p *Provider) requestBodyWithFormat(request providerapi.CompletionRequest, 
 			return nil, fmt.Errorf("non-assistant message %d cannot contain tool calls", i)
 		}
 		converted := chatMessage{Role: string(message.Role), Content: message.Content, ToolCallID: message.ToolCallID}
-		images := append([]providerapi.ImagePart(nil), message.Images...)
-		if i == lastUser {
-			images = append(images, request.Images...)
-		}
-		if message.Role == providerapi.RoleTool {
-			pendingImages = append(pendingImages, images...)
-			images = nil
-		}
 		if replay := message.ReplayFor(p.name+"/openai-chat", request.Model); len(replay) > 0 {
 			_ = json.Unmarshal(replay, &converted.ReasoningContent)
-		}
-		if len(images) > 0 && message.Role == providerapi.RoleUser {
-			parts := []chatContentPart{{Type: "text", Text: message.Content}}
-			for _, img := range images {
-				parts = append(parts, chatContentPart{
-					Type:     "image_url",
-					ImageURL: &chatImageURL{URL: "data:" + strings.TrimSpace(img.MIME) + ";base64," + img.Base64},
-				})
-			}
-			converted.Content = parts
 		}
 		for _, call := range message.ToolCalls {
 			if !validToolCall(call) {
@@ -444,14 +419,6 @@ func (p *Provider) requestBodyWithFormat(request providerapi.CompletionRequest, 
 			})
 		}
 		messages = append(messages, converted)
-		if len(pendingImages) > 0 && (i+1 == len(request.Messages) || request.Messages[i+1].Role != providerapi.RoleTool) {
-			parts := []chatContentPart{{Type: "text", Text: "Images returned by the preceding tool results:"}}
-			for _, img := range pendingImages {
-				parts = append(parts, chatContentPart{Type: "image_url", ImageURL: &chatImageURL{URL: "data:" + img.MIME + ";base64," + img.Base64}})
-			}
-			messages = append(messages, chatMessage{Role: "user", Content: parts})
-			pendingImages = nil
-		}
 	}
 	payload := chatRequest{
 		Model: request.Model, Messages: messages, Stream: stream,
@@ -640,19 +607,9 @@ type chatRequest struct {
 type chatMessage struct {
 	ReasoningContent string         `json:"reasoning_content,omitempty"`
 	Role             string         `json:"role"`
-	Content          any            `json:"content"`
+	Content          string         `json:"content"`
 	ToolCallID       string         `json:"tool_call_id,omitempty"`
 	ToolCalls        []chatToolCall `json:"tool_calls,omitempty"`
-}
-
-type chatContentPart struct {
-	Type     string        `json:"type"`
-	Text     string        `json:"text,omitempty"`
-	ImageURL *chatImageURL `json:"image_url,omitempty"`
-}
-
-type chatImageURL struct {
-	URL string `json:"url"`
 }
 
 type chatTool struct {

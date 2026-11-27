@@ -23,11 +23,9 @@ type Env struct {
 	Progress  func(string)
 }
 
-// Result carries image observations separately from bounded textual output.
+// Result carries a tool's text without JSON encoding it again.
 type Result struct {
-	Text   string
-	Images []providerapi.ImagePart
-	Usage  *providerapi.Usage
+	Text string
 }
 type Handler func(context.Context, Env, json.RawMessage) (any, error)
 type Tool struct {

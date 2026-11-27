@@ -12,7 +12,6 @@ type ChatConfig struct {
 	Commands      map[string]ChatCommandConfig `json:"commands,omitempty"`
 	Web           *ChatWebConfig               `json:"web,omitempty"`
 	Skills        *ChatFeatureConfig           `json:"skills,omitempty"`
-	Vision        *ChatFeatureConfig           `json:"vision,omitempty"`
 	Task          *ChatFeatureConfig           `json:"task,omitempty"`
 }
 type ChatFeatureConfig struct {
@@ -43,7 +42,6 @@ func featureEnabled(c *ChatFeatureConfig) bool {
 	return c == nil || c.Enabled == nil || *c.Enabled
 }
 func (c ChatConfig) SkillsEnabled() bool { return featureEnabled(c.Skills) }
-func (c ChatConfig) VisionEnabled() bool { return featureEnabled(c.Vision) }
 func (c ChatConfig) TaskEnabled() bool   { return featureEnabled(c.Task) }
 func (c ChatConfig) WebEnabled() bool {
 	return c.Web == nil || c.Web.Enabled == nil || *c.Web.Enabled

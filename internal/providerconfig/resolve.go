@@ -146,13 +146,9 @@ func resolveProvider(path, providerID, modelID string, provider Provider) (Resol
 	if modelConfig.NativeCompaction && protocol != ProtocolOpenAIResponses {
 		return Resolved{}, fmt.Errorf("model %q nativeCompaction requires openai-responses", modelID)
 	}
-	images, known := modelcatalog.ImageCapability(wireID)
-	if modelConfig.SupportsImages != nil {
-		images, known = *modelConfig.SupportsImages, true
-	}
 	return Resolved{
-		NativeCompaction: modelConfig.NativeCompaction, SupportsImages: images, ImageCapabilityKnown: known,
-		Source: path, SelectionRef: providerID + "/" + modelID,
+		NativeCompaction: modelConfig.NativeCompaction,
+		Source:           path, SelectionRef: providerID + "/" + modelID,
 		ProviderID: providerID, Protocol: protocol, ModelID: wireID,
 		BaseURL: baseURL, APIKey: provider.Options.APIKey,
 		CompletionPath:  strings.TrimSpace(provider.Options.CompletionPath),

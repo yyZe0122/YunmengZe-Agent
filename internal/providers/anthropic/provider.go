@@ -324,12 +324,6 @@ func (p *Provider) requestBody(request providerapi.CompletionRequest) ([]byte, e
 		}
 	}
 	payload := messageRequest{Model: request.Model, MaxTokens: maxTokens, Temperature: request.Temperature}
-	lastUser := -1
-	for i, m := range request.Messages {
-		if m.Role == providerapi.RoleUser {
-			lastUser = i
-		}
-	}
 	add := func(role string, blocks []json.RawMessage) {
 		n := len(payload.Messages)
 		if n > 0 && payload.Messages[n-1].Role == role {
@@ -338,7 +332,7 @@ func (p *Provider) requestBody(request providerapi.CompletionRequest) ([]byte, e
 			payload.Messages = append(payload.Messages, anthropicMessage{Role: role, Content: blocks})
 		}
 	}
-	for index, message := range request.Messages {
+	for _, message := range request.Messages {
 		switch message.Role {
 		case providerapi.RoleSystem:
 			if payload.System != "" {
@@ -346,18 +340,14 @@ func (p *Provider) requestBody(request providerapi.CompletionRequest) ([]byte, e
 			}
 			payload.System += message.Content
 		case providerapi.RoleUser:
-			images := append([]providerapi.ImagePart(nil), message.Images...)
-			if index == lastUser {
-				images = append(images, request.Images...)
-			}
-			add("user", imageBlocks(message.Content, images))
+			add("user", textBlocks(message.Content))
 		case providerapi.RoleAssistant:
 			blocks, err := replayBlocks(message.ReplayFor(p.name+"/anthropic", request.Model))
 			if err != nil {
 				return nil, err
 			}
 			if len(blocks) == 0 {
-				blocks = imageBlocks(message.Content, nil)
+				blocks = textBlocks(message.Content)
 				for _, call := range message.ToolCalls {
 					if call.ID == "" || call.Name == "" || !json.Valid([]byte(call.Arguments)) {
 						return nil, errors.New("invalid assistant tool call")
@@ -374,11 +364,7 @@ func (p *Provider) requestBody(request providerapi.CompletionRequest) ([]byte, e
 			if message.ToolCallID == "" {
 				return nil, errors.New("tool result requires call ID")
 			}
-			var output any = message.Content
-			if len(message.Images) > 0 {
-				output = imageBlocks(message.Content, message.Images)
-			}
-			raw, _ := json.Marshal(contentBlock{Type: "tool_result", ToolUseID: message.ToolCallID, Content: output})
+			raw, _ := json.Marshal(contentBlock{Type: "tool_result", ToolUseID: message.ToolCallID, Content: &message.Content})
 			add("user", []json.RawMessage{raw})
 		default:
 			return nil, fmt.Errorf("invalid role %q", message.Role)
@@ -466,14 +452,7 @@ type contentBlock struct {
 	Name      string          `json:"name,omitempty"`
 	Input     json.RawMessage `json:"input,omitempty"`
 	ToolUseID string          `json:"tool_use_id,omitempty"`
-	Content   any             `json:"content,omitempty"`
-	Source    *imageSource    `json:"source,omitempty"`
-}
-
-type imageSource struct {
-	Type      string `json:"type"`
-	MediaType string `json:"media_type"`
-	Data      string `json:"data"`
+	Content   *string         `json:"content,omitempty"`
 }
 
 type anthropicTool struct {
@@ -552,15 +531,10 @@ func usageFromAnthropic(u anthropicUsage) providerapi.Usage {
 	}
 }
 
-func imageBlocks(text string, images []providerapi.ImagePart) []json.RawMessage {
-	var blocks []json.RawMessage
-	if text != "" {
-		raw, _ := json.Marshal(contentBlock{Type: "text", Text: text})
-		blocks = append(blocks, raw)
+func textBlocks(text string) []json.RawMessage {
+	if text == "" {
+		return nil
 	}
-	for _, img := range images {
-		raw, _ := json.Marshal(contentBlock{Type: "image", Source: &imageSource{Type: "base64", MediaType: img.MIME, Data: img.Base64}})
-		blocks = append(blocks, raw)
-	}
-	return blocks
+	raw, _ := json.Marshal(contentBlock{Type: "text", Text: text})
+	return []json.RawMessage{raw}
 }

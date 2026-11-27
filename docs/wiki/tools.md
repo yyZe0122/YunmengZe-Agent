@@ -1,10 +1,10 @@
 # 工具
 
-全部模型工具经 [Registry.Execute](../../internal/tools/registry.go) 执行，列表过滤和执行入口都检查模式。每次调用外层超时 10 分钟；文本结果最多 64000 字节；普通 JSON 超限时保留首尾并包裹 `truncated: true`。图片作为独立内容块，不混入文本截断。必填、未知字段和 null 在执行前校验。
+模型工具的列表过滤和执行入口都检查模式。每次调用的外层超时为 10 分钟。文本结果最多 64000 字节，普通 JSON 超限时保留首尾并包裹 `truncated: true`。必填、未知字段和 null 在执行前校验。见 [Registry.Execute](../../internal/tools/registry.go)。
 
 可选能力按[配置开关](configuration.md)注册，禁用后执行入口也无法找到对应工具。RootOnly 元数据同时控制列表与执行入口，阻止子会话创建下一层任务。
 
-下表括号内为可选参数，其余为 schema 必填字段；图像 path / url 由处理器要求二选一。「两者」指 plan 和 agent。
+下表括号内为可选参数，其余为 schema 必填字段。「两者」指 plan 和 agent。
 
 ## 文件、命令与网页
 
@@ -26,7 +26,7 @@ shell 在 Windows 优先用 pwsh，回退 powershell.exe；其他系统用 sh。
 
 HTTP 读取超限会返回明确错误，搜索响应必须完整。web_extract 允许提取已读取的网页前缀，响应超限或正文被裁剪时返回 `truncated: true`；这是提取结果的一部分，与 Registry 对最终工具输出的限额分别生效。
 
-源码：[文件](../../internal/tools/files.go)、[shell](../../internal/tools/shell.go)、[网页](../../internal/tools/web.go)、[搜索后端](../../internal/tools/web_helpers.go)、[网页与图片共用的 HTTP 请求](../../internal/tools/http.go)。
+源码见[文件](../../internal/tools/files.go)、[shell](../../internal/tools/shell.go)、[网页](../../internal/tools/web.go)、[搜索后端](../../internal/tools/web_helpers.go)和 [HTTP 请求](../../internal/tools/http.go)。
 
 ## 技能、问答与子任务
 
@@ -41,17 +41,14 @@ task 的 kind 可选 general / explore / web；关闭 web 后 schema 不提供 w
 
 源码见[装配入口](../../internal/agent/features.go)、[技能](../../internal/agent/feature_skills.go)和[子会话](../../internal/agent/feature_task.go)。
 
-## MCP 与图片
+## MCP
 
 | 工具 | 参数 | 模式 / 注册条件 | 用途 |
 | --- | --- | --- | --- |
 | `mcp_<服务名>` | （`tool`、`arguments`） | agent；MCP 启用且配置对应服务 | 省略 tool 列出远端工具，否则调用工具；arguments 默认 `{}` |
-| `vision_analyze` | `path` / `url` 二选一；（`prompt`） | 两者；vision 启用，当前模型能力在调用时检查 | 本地和 URL 图像最多 16 MiB，超限报错，不发送截断图片 |
 
 MCP 在首次调用时连接，同一会话 / 服务复用连接；初始化限时 15 秒，调用失败后关闭失效连接；stdio 调用超时或取消会关闭管道、终止进程树并等待回收，Engine 退出时统一关闭。子任务结束后保留连接，便于 task_id 续接时继续使用服务端状态。连接缓存锁只保护缓存读写，启动、握手和关闭在锁外执行。stdio 在会话工作区启动并应用配置的 env，远端支持 HTTP / SSE。Plan 不请求 MCP 工具列表。
 
 stdio 消息和远端 JSON 响应最多 8 MiB；SSE 单行最多 4 MiB，单个事件的 data 行累计最多 8 MiB。响应按请求 ID 匹配，成功结果与远端错误必须明确区分；缺少结果、null 结果或错误与结果同时出现时返回协议错误。旧式 SSE 断流后，等待事件响应的调用优先接收已排队的匹配结果，否则立即返回断流原因；关闭连接会中断阻塞读取，不自动重连。
 
-未配置 vision 时，支持图片的当前模型直接接收图片；不支持或能力未知时在工具调用中返回配置提示。配置独立 vision 时默认提示为 `Describe the image.`，分析文字返回主模型；独立模型已知不支持图片时，在运行装配阶段报错。Plan 中启用的搜索和图像工具仍可能联网。web 开关只控制内置网页工具和 web 子任务；不会阻止图像 URL、shell 或 MCP 自身联网。
-
-源码：[MCP 复用](../../internal/agent/mcp.go)、[MCP stdio](../../internal/mcp/stdio.go)、[MCP 远端](../../internal/mcp/remote.go)、[图像工具](../../internal/tools/images.go)、[图像后端](../../internal/providers/vision.go)。
+源码见 [MCP 复用](../../internal/agent/mcp.go)、[MCP stdio](../../internal/mcp/stdio.go)和 [MCP 远端](../../internal/mcp/remote.go)。

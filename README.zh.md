@@ -1,6 +1,6 @@
 # 云梦泽 Agent
 
-用 Go 编写的终端编程 Agent。通过交互式界面或命令行，理解项目、编辑文件并执行命令。
+用 Go 编写的纯文本终端编程 Agent。通过交互式界面或命令行，理解项目、编辑文件并执行命令。
 
 [English](README.md) · [使用文档](docs/wiki/README.md) · [下载发布包](https://github.com/yyZe0122/YunmengZe-Agent/releases) · [参与贡献](CONTRIBUTING.md)
 
@@ -10,10 +10,10 @@
 - **两种执行模式**：使用 `plan` 阅读和规划，使用 `agent` 修改文件、运行命令。
 - **自由选择模型**：支持 OpenAI 兼容 Chat Completions、Responses、Anthropic Messages 和 Gemini，也可连接兼容协议的本地服务。
 - **本地保存会话**：会话与上下文摘要存入 SQLite，支持长工具任务的上下文压缩。
-- **可选功能**：加载文件技能和 MCP 服务、最多并行执行两个独立子任务、搜索网页，并使用当前模型或单独配置的图像模型识图；每项能力均可通过配置关闭。
+- **可选功能**包括文件技能、MCP 服务、子任务和网页搜索，均可通过配置单独关闭。最多并行执行两个独立子任务。
 - **单个可执行文件**：`ymz` 支持 Windows、Linux 和 macOS，无需单独启动后台服务。
 
-会话数据保存在本地；模型调用以及启用的网页、图像和 MCP 工具会访问所配置的服务。
+会话数据保存在本地。模型调用以及启用的网页和 MCP 工具会访问所配置的服务。
 
 ## 安装
 
@@ -105,11 +105,10 @@ ymz run --json "总结当前工作区的修改"
 | 文件技能 | `chat.skills.enabled` |
 | 子任务 | `chat.task.enabled` |
 | 网页搜索、提取及 web 子任务 | `chat.web.enabled` |
-| 图像分析 | `chat.vision.enabled` |
 | MCP 集成 | `mcp.enabled` |
 | 自动上下文压缩 | `chat.compaction.enabled` |
 
-关闭自动压缩后仍可使用 `/compact` 手动压缩。关闭网页工具不会限制 shell、MCP 服务或图片 URL 联网。
+关闭自动压缩后仍可使用 `/compact` 手动压缩。
 
 只有主模型或已启用功能的凭证引用缺失才阻止启动；其他受影响模型标为不可用，选择时显示原因。配置、已解析凭证和解析错误均在启动时固定，修改后需重启。模型角色、默认值和启用依赖见[配置文档](docs/wiki/configuration.md)。
 

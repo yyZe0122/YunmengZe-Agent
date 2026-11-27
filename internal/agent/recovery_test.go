@@ -688,7 +688,7 @@ func newTestEngine(t *testing.T, b binding) (*Engine, session.Session) {
 		ConfigDir: dir, Workspace: dir, Main: "test/model",
 		providers: map[string]binding{"test/model": b},
 		Config: providerconfig.ChatConfig{
-			MaxIterations: 2, Compaction: disabled, Skills: disabled, Task: disabled, Vision: disabled,
+			MaxIterations: 2, Compaction: disabled, Skills: disabled, Task: disabled,
 			Web: &providerconfig.ChatWebConfig{Enabled: &off},
 		},
 	}

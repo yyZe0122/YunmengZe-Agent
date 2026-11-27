@@ -22,7 +22,7 @@
 | `model` | 新会话默认模型 `provider/model` |
 | `provider` | 按 ID 命名的连接与模型目录 |
 | `models` | 可选模型角色，见下表 |
-| `chat` | 压缩、技能、子任务、图像、模板和网页设置 |
+| `chat` | 压缩、技能、子任务、模板和网页设置 |
 | `mcp` | MCP 总开关与服务配置 |
 
 模型引用只按第一个 `/` 分隔：`router/vendor/model` 对应 provider `router`、模型 key `vendor/model`。provider 模型目录为空时透传模型段；非空时必须命中目录。
@@ -46,7 +46,6 @@
 | `maxTokens`、`limit.output` | 非负输出上限；maxTokens 为 0 才采用别名，均为 0 则取目录上限、16384 和窗口四分之一的最小值；目录无输出上限时用 4096 |
 | `contextWindow`、`limit.context` | 非负上下文窗口；contextWindow 为 0 才采用别名，均为 0 则查模型目录 |
 | `reasoningEffort` | 仅 Chat / Responses；取值由服务支持情况决定 |
-| `supportsImages` | 可选布尔值，覆盖图像输入能力；省略时仅采用精确模型 ID / 一致的精确模型段元数据 |
 | `nativeCompaction` | 默认 false；仅 Responses，确认服务支持 `/responses/compact` 后设 true |
 
 目录查询使用实际模型 ID，未命中时窗口回退为 32768 tokens；应按服务限制显式填写。窗口用于本地估算，不发送给 API。输出上限必须小于窗口；未知模型的默认值是保守预算，不代表服务实际能力。参数映射和结构化输出限制见[协议说明](provider-protocols.md)。
@@ -60,9 +59,8 @@
 | `subagent` | general / explore 子会话 | 父会话模型 |
 | `compact` | 通用摘要压缩 | 当前会话模型 |
 | `web` | web 子会话 | subagent → 父会话模型 |
-| `vision` | 独立图像分析 | 当前会话模型原生接收图片；能力未知或不支持时提示配置 |
 
-启动时解析已启用功能对应的角色凭证和模型设置。subagent 受 task 控制，web 同时受 task / web 控制，vision 受 vision 控制，compact 受自动 compaction 控制。省略角色时按表中的默认模型回退。关闭自动压缩后仍可手动压缩。需要通用摘要时，配置的 compact 模型不可用会报错。
+启动时解析已启用功能对应的角色凭证和模型设置。subagent 受 task 控制，web 需要 task 和 web 均启用，compact 受自动 compaction 控制。省略角色时按表中的默认模型回退。关闭自动压缩后仍可手动压缩。需要通用摘要时，配置的 compact 模型不可用会报错。
 
 `web` 角色不改变搜索后端。续接子会话保留其模型；CLI / TUI 模型选择规则见[使用说明](usage.md)。
 
@@ -76,15 +74,14 @@
 | `compaction.enabled` | `true` | 自动压缩和超限重试；不关闭基础打包与手动压缩 |
 | `skills.enabled` | `true` | 技能发现、工具、补全和 slash 展开；不关闭规则与 chat.commands |
 | `task.enabled` | `true` | 子任务工具和委派提示 |
-| `vision.enabled` | `true` | 图像工具与独立 vision 模型 |
-| `web.enabled` | `true` | 内置网页工具及 web 子任务入口；不限制 shell、MCP 或图片 URL 联网 |
+| `web.enabled` | `true` | 内置网页工具、web 子任务入口及搜索后端初始化 |
 | `commands.<name>.description` | 空 | 模板说明 |
 | `commands.<name>.template` | 必填 | 非空，最多 8000 字符；见[模板规则](skills.md) |
 | `web.search` | `ddg` | `ddg`、`searxng`、`tavily` |
 | `web.searxng_url` | 空 | searxng 必填 HTTP(S) 基址，无 userinfo；末尾追加 `/search`，勿带尾斜杠或查询参数 |
 | `web.tavily_key` | 空 | tavily 必填密钥 |
 
-关闭可选能力会跳过对应装配与工具注册。已有会话与迁移历史继续保留。`vision.enabled=true` 启用图像工具。示例中的 `deepseek-chat` 显式设置 `supportsImages=false`。需要识图时配置支持图片的当前模型或 `models.vision`。
+关闭可选能力会跳过对应装配与工具注册。已有会话与迁移历史继续保留。
 
 ## MCP
 

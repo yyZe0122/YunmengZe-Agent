@@ -27,11 +27,10 @@ type Message struct {
 	Content string `json:"content"`
 	// Thinking is optional model reasoning/scratchpad (not sent back as user-visible
 	// content unless the UI chooses to show it). Provider-neutral; may be empty.
-	Thinking   string      `json:"thinking,omitempty"`
-	ToolCallID string      `json:"tool_call_id,omitempty"`
-	ToolCalls  []ToolCall  `json:"tool_calls,omitempty"`
-	Images     []ImagePart `json:"images,omitempty"`
-	Replay     *Replay     `json:"replay,omitempty"`
+	Thinking   string     `json:"thinking,omitempty"`
+	ToolCallID string     `json:"tool_call_id,omitempty"`
+	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
+	Replay     *Replay    `json:"replay,omitempty"`
 }
 
 // Replay keeps provider-native assistant blocks intact, including opaque reasoning
@@ -121,11 +120,6 @@ type ToolDefinition struct {
 	InputSchema json.RawMessage `json:"input_schema"`
 }
 
-type ImagePart struct {
-	MIME   string `json:"mime"`
-	Base64 string `json:"base64"`
-}
-
 type CompletionRequest struct {
 	Model           string           `json:"model"`
 	Messages        []Message        `json:"messages"`
@@ -134,8 +128,6 @@ type CompletionRequest struct {
 	MaxOutputTokens int64            `json:"max_output_tokens,omitempty"`
 	Temperature     *float64         `json:"temperature,omitempty"`
 	ReasoningEffort string           `json:"reasoning_effort,omitempty"`
-	// Images supplements the last user message for standalone image analysis.
-	Images []ImagePart `json:"images,omitempty"`
 }
 
 type TokenCount int64

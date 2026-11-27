@@ -70,7 +70,6 @@ func (e *Engine) compact(ctx context.Context, s *session.Session, token string, 
 	}
 	for i := range head {
 		head[i].Replay = nil
-		head[i].Images = nil
 	}
 	raw, err := json.Marshal(head)
 	if err != nil {

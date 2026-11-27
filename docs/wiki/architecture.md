@@ -10,7 +10,7 @@
 | [internal/tui](../../internal/tui/) | 输入、选择器、问答、消息呈现；不自行执行工具或连接数据库 |
 | [internal/agent](../../internal/agent/) | 装配、模型循环、可选功能、子会话与压缩 |
 | [internal/session](../../internal/session/store.go) | 会话、消息、摘要与租约 |
-| [internal/tools](../../internal/tools/) | 工具注册、模式检查、文件、shell、web、图片 |
+| [internal/tools](../../internal/tools/) | 工具注册、模式检查、文件、shell、web |
 | [internal/providers](../../internal/providers/)、[pkg/providerapi](../../pkg/providerapi/) | 协议适配、统一消息、流事件、用量和错误 |
 | [internal/providerconfig](../../internal/providerconfig/) | 配置、密钥、角色、规则和模板 |
 | [internal/contextpack](../../internal/contextpack/) | token 估算、工具配对、上下文裁剪 |
@@ -32,7 +32,6 @@ Engine 的会话 Store 为私有成员，CLI / TUI 通过 Engine 管理会话。
 | 技能 | [feature_skills.go](../../internal/agent/feature_skills.go)；每次运行复用一次发现结果 | 不扫描目录、注册工具、提供补全或展开技能 |
 | 子任务 | [feature_task.go](../../internal/agent/feature_task.go)；并行规则仍属于 Agent | 不注册 task，不注入委派提示 |
 | Web | [feature_web.go](../../internal/agent/feature_web.go)；工具只接收自身 WebConfig | 不注册搜索 / 提取，也不创建或恢复 web 子任务 |
-| 图像 | [feature_vision.go](../../internal/agent/feature_vision.go)；Agent 转换 provider 结果为工具结果 | 不注册图像工具，不依赖独立 vision 模型 |
 | MCP | [mcp.go](../../internal/agent/mcp.go)；按会话 / 服务缓存连接，由 Engine 统一关闭 | 不注册工具、不解析专用依赖或连接服务 |
 | 自动压缩 | [compact.go](../../internal/agent/compact.go)与主循环 | 不自动摘要或超限重试；手动压缩和基础打包仍可用 |
 
@@ -42,14 +41,13 @@ Engine 的会话 Store 为私有成员，CLI / TUI 通过 Engine 管理会话。
 | --- | --- | --- |
 | 技能 | feature_skills、主循环目录与前缀、slash 展开和补全、skills 配置；[feature_skills.go](../../internal/agent/feature_skills.go)中的配置模板需与技能分开处理 | 运行规则、chat.commands、文件工具 |
 | 子任务 | feature_task、执行器独立批次调度、委派提示、subagent / web 角色依赖、子任务事件呈现 | 根会话运行与现有子会话数据 |
-| Web | feature_web、tools 中搜索 / 提取实现、web 配置、task 的 web kind | 图片仍需使用共用 HTTP 请求，shell / MCP 联网不受此开关控制 |
-| 图像 | feature_vision、tools 图片入口、providers 图像调用、vision 配置和角色依赖 | Provider 的历史消息解析、已保存图片与原始协议状态 |
+| Web | feature_web、tools 中搜索 / 提取实现、web 配置、task 的 web kind | shell 和 MCP 各自的联网能力 |
 | MCP | agent/mcp、Engine 连接字段与关闭逻辑、internal/mcp、MCP 配置和引用值解析 | 本地工具注册与执行 |
 | 自动压缩 | 主循环触发条件、超限重试、对应配置和角色依赖判断 | 基础上下文打包；手动压缩仍需要 compact 实现和摘要存储 |
 
 必要主干也有职责边界，但不能删除后仍保持完整 Agent 功能：CLI / TUI 负责交互，Agent 负责用例编排，session 负责会话持久化，providers 负责模型通信，tools 负责执行。替换这些实现时必须保留调用方实际使用的契约；不为“可拆卸”引入动态模块系统或为每个类型预建接口。待实施的解耦步骤见[当前审核与优化待办](../backlog/current.md)。
 
-tools 使用 Vision 接口，由 Agent 连接模型后端。providers 不依赖 tools，tools 不依赖 providerconfig。session 负责会话 SQL，使用 Engine 打开的数据库。Agent 负责跨能力依赖的装配。web 子任务需要同时启用 task 和 web，独立 vision 需要配置 provider。网页与图片使用同一套有界 HTTP 请求实现。源码见 [HTTP 请求](../../internal/tools/http.go)。
+providers 不依赖 tools，tools 不依赖 providerconfig。session 负责会话 SQL，使用 Engine 打开的数据库。Agent 负责跨能力依赖的装配。web 子任务需要同时启用 task 和 web。网页搜索和提取使用有界 HTTP 请求。源码见 [HTTP 请求](../../internal/tools/http.go)。
 
 内部依赖在构造和装配时确定。必要校验保留在用户参数、配置、文件、进程和网络响应入口。配置开关见[配置说明](configuration.md)。
 
@@ -59,17 +57,15 @@ tools 使用 Vision 接口，由 Agent 连接模型后端。providers 不依赖 
 
 串行工具完成后立即入库，再开始下一个。连续独立 task 在本批次内并行，批次结束后按调用顺序保存。保存失败时停止派发后续调用，租约仍有效时尝试补写 `not_executed`，并返回保存错误。外部操作有独立的执行结果，恢复时缺少记录的结果标为 `outcome_unknown`。处理完工具调用和排队纠偏后完成本轮。
 
-独立识图只接收完整终态。收到拒绝、截断或其他非完整终态时返回带结束原因的错误。
-
 模式只有 agent / plan。Agent 按 OS 账户权限直接执行，无审批门；plan 在工具列表和执行入口都限制写入能力，仍保存会话、摘要并可联网。具体可用工具见[工具表](tools.md)，权限边界见 [SECURITY.md](../../SECURITY.md)。
 
 [子会话](../../internal/agent/feature_task.go)通过 task 执行，共享 Engine 和工作目录，但不继承父会话完整消息；父会话只接收结果。explore 固定 plan，其余继承父模式；所有子会话都是叶子。同一模型批次中连续且显式标为 independent 的 task 使用两个 worker 调度；普通工具和依赖任务串行。独立性由主模型判断，要求目标独立且修改文件不重叠；内置文件写入串行并保留哈希冲突检查，共享目录并不提供 shell / 编辑器事务隔离。主 Agent 负责整合。模型回退规则见[配置](configuration.md)。
 
 ## 上下文与压缩
 
-发给模型的顺序是系统前缀 → 已有摘要 → 摘要锚点之后的消息。运行开始读取规则、发现已启用的技能，并固定本轮系统前缀。工具定义按名称排序，消息从数据库按 ID 增量读取。本地 token 估算含原始协议状态与图片预算，只用于控制上下文。
+发给模型的顺序是系统前缀 → 已有摘要 → 摘要锚点之后的消息。运行开始读取规则、发现已启用的技能，并固定本轮系统前缀。工具定义按名称排序，消息从数据库按 ID 增量读取。本地 token 估算包含原始协议状态，只用于控制上下文。
 
-[上下文打包](../../internal/contextpack/pack.go)按原调用顺序配对工具结果，截短大段正文，按正文与图片的实际可回收估算清理较早工具输出，并在超预算时移除最早完整轮次。裁轮时按被移除内容递减估算量，确定范围后一次整理消息切片；保留系统前缀、前置原生压缩窗口和至少最后一轮，仍超限则报错。正文截断按提示文字预留预算，提示中的省略字符数对应实际删除数量。只改变模型视图，不删数据库消息。
+上下文打包按原调用顺序配对工具结果，截短大段正文，按可节省的正文 token 估算清理较早工具输出，并在超预算时移除最早完整轮次。裁轮时按被移除内容递减估算量，确定范围后一次整理消息切片。保留系统前缀、前置原生压缩窗口和至少最后一轮，仍超限则报错。正文截断按提示文字预留预算，提示中的省略字符数对应实际删除数量。只改变模型视图，不删数据库消息。见[上下文打包](../../internal/contextpack/pack.go)。
 
 构建请求时，无正文和工具调用的历史 assistant 消息仅在当前 provider、协议和实际模型有可用回放块时发送。切换模型后的无效回放和 Anthropic 旧记录中的空文本块都按此规则跳过。
 
@@ -85,4 +81,4 @@ Responses 模型显式开启 nativeCompaction 时优先使用原生压缩，请�
 
 取消会尝试为已保存工具批次补齐取消观察，终止 shell / 正在调用的 MCP stdio 进程树，等待请求取消回调及租约续期退出后释放租约。主循环与手动压缩都在[租约](../../internal/agent/lease.go)内补齐未归档尾批次缺失的工具结果。补写记录提示外部副作用未知，重试前需核查实际状态。Engine 退出时取消并等待全部运行、关闭复用的 MCP 连接，再关闭数据库。租约参数和持久化规则见[数据库](database.md)。
 
-TUI 将子 task 事件与主回复分开显示，问题按队列处理，流式重绘最多每 50 毫秒合并一次。主调用、子任务、图像和自动压缩通过事件上报 token 用量。手动 `/compact` 当前不回传用量事件。显示的用量以服务返回为准。源码见[执行与重试](../../internal/agent/execution.go)和 [MCP 生命周期](../../internal/agent/mcp.go)。
+TUI 将子 task 事件与主回复分开显示，问题按队列处理，流式重绘最多每 50 毫秒合并一次。主调用、子任务和自动压缩通过事件上报 token 用量。手动 `/compact` 当前不回传用量事件。显示的用量以服务返回为准。源码见[执行与重试](../../internal/agent/execution.go)和 [MCP 生命周期](../../internal/agent/mcp.go)。

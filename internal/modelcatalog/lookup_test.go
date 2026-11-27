@@ -53,7 +53,7 @@ func TestLookupAmbiguousDatedPrefix(t *testing.T) {
 	c, err := parse([]byte(`{
   "deepseek/deepseek-v4-flash": {"id":"deepseek/deepseek-v4-flash","limit":{"context":1,"output":1}},
   "deepseek/deepseek-v4-flash-0731": {"id":"deepseek/deepseek-v4-flash-0731","limit":{"context":2,"output":2}},
-  "deepseek/deepseek-v4-flash-vision-exp": {"id":"deepseek/deepseek-v4-flash-vision-exp","limit":{"context":3,"output":3}}
+  "deepseek/deepseek-v4-flash-preview": {"id":"deepseek/deepseek-v4-flash-preview","limit":{"context":3,"output":3}}
 }`))
 	if err != nil {
 		t.Fatal(err)

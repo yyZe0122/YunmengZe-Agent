@@ -65,7 +65,7 @@ irm https://raw.githubusercontent.com/yyZe0122/YunmengZe-Agent/main/packaging/sc
 
 若已克隆仓库，也可在仓库根目录运行 `sh packaging/scripts/install-user.sh` 或 `./packaging/scripts/install.ps1`。安装器下载并校验 SHA-256，创建缺失的配置和 env，保留已有文件。再次运行会安装当前选定版本，可用于更新。
 
-更新后运行 `ymz config validate`。如果旧配置包含当前版本已移除的字段或角色，按报错从生效的配置文件中移除这些项。见[配置示例](../../configs/agent.json.example)。
+升级前，从生效的 `agent.local.json` 或 `agent.json` 中删除旧版 `chat.vision`、`models.vision` 和 `provider.<id>.models.<key>.supportsImages`。更新后运行 `ymz config validate` 检查配置，并按报错处理其他已移除的字段或角色。见[配置示例](../../configs/agent.json.example)。
 
 | 设置 | Unix | Windows |
 | --- | --- | --- |
@@ -88,6 +88,6 @@ irm https://raw.githubusercontent.com/yyZe0122/YunmengZe-Agent/main/packaging/sc
 2. 默认模型为 `deepseek1/deepseek-chat`。在生成的 env 中填写 `DEEPSEEK1_API_KEY`，或按[配置说明](configuration.md)更换 provider。缺少密钥时首次启动会报错，模板已生成。
 3. 执行 `ymz config validate` 检查本地配置与已启用功能的依赖，再运行 `ymz --mode plan`。该命令不验证远端认证。脚本使用 `ymz run "任务"`；TUI 需要交互式终端。
 
-技能、子任务、网页、图像和 MCP 默认开启，关闭对应开关会保留已有会话。启动时检查主模型及已启用功能所需的凭证。修改配置或密钥后需重启。MCP stdio 在启用并调用时需要对应服务程序。见[配置说明](configuration.md)。
+技能、子任务、网页和 MCP 默认开启，关闭对应开关会保留已有会话。启动时检查主模型及已启用功能所需的凭证。修改配置或密钥后需重启。MCP stdio 在启用并调用时需要对应服务程序。见[配置说明](configuration.md)。
 
 源码：[CLI](../../cmd/ymz/main.go)、[配置初始化](../../internal/providerconfig/ensure.go)。

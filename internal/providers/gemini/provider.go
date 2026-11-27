@@ -262,12 +262,6 @@ func (p *Provider) requestBody(request providerapi.CompletionRequest) ([]byte, e
 	payload := generateRequest{}
 	toolNamesByID := make(map[string]string)
 	wireIDsByID := make(map[string]string)
-	lastUser := -1
-	for i, message := range request.Messages {
-		if message.Role == providerapi.RoleUser {
-			lastUser = i
-		}
-	}
 	for index, message := range request.Messages {
 		switch message.Role {
 		case providerapi.RoleSystem:
@@ -285,14 +279,6 @@ func (p *Provider) requestBody(request providerapi.CompletionRequest) ([]byte, e
 				return nil, fmt.Errorf("user message %d cannot contain tool calls", index)
 			}
 			parts := []json.RawMessage{rawPart(part{Text: message.Content})}
-			for _, img := range message.Images {
-				parts = append(parts, rawPart(part{InlineData: &inlineData{MIMEType: img.MIME, Data: img.Base64}}))
-			}
-			if index == lastUser {
-				for _, img := range request.Images {
-					parts = append(parts, rawPart(part{InlineData: &inlineData{MIMEType: strings.TrimSpace(img.MIME), Data: img.Base64}}))
-				}
-			}
 			payload.Contents = append(payload.Contents, content{Role: "user", Parts: parts})
 		case providerapi.RoleAssistant:
 			if message.ToolCallID != "" {
@@ -353,15 +339,12 @@ func (p *Provider) requestBody(request providerapi.CompletionRequest) ([]byte, e
 				encoded, _ := json.Marshal(map[string]string{"output": message.Content})
 				response = encoded
 			}
-			parts := []json.RawMessage{rawPart(part{FunctionResponse: &functionResponse{ID: wireIDsByID[message.ToolCallID], Name: name, Response: response}})}
-			for _, img := range message.Images {
-				parts = append(parts, rawPart(part{InlineData: &inlineData{MIMEType: img.MIME, Data: img.Base64}}))
-			}
+			result := rawPart(part{FunctionResponse: &functionResponse{ID: wireIDsByID[message.ToolCallID], Name: name, Response: response}})
 			n := len(payload.Contents)
 			if n > 0 && payload.Contents[n-1].Role == "user" {
-				payload.Contents[n-1].Parts = append(payload.Contents[n-1].Parts, parts...)
+				payload.Contents[n-1].Parts = append(payload.Contents[n-1].Parts, result)
 			} else {
-				payload.Contents = append(payload.Contents, content{Role: "user", Parts: parts})
+				payload.Contents = append(payload.Contents, content{Role: "user", Parts: []json.RawMessage{result}})
 			}
 		default:
 			return nil, fmt.Errorf("message %d has invalid role", index)
@@ -444,14 +427,8 @@ type part struct {
 	Thought          bool              `json:"thought,omitempty"`
 	ThoughtSignature string            `json:"thoughtSignature,omitempty"`
 	Text             string            `json:"text,omitempty"`
-	InlineData       *inlineData       `json:"inlineData,omitempty"`
 	FunctionCall     *functionCall     `json:"functionCall,omitempty"`
 	FunctionResponse *functionResponse `json:"functionResponse,omitempty"`
-}
-
-type inlineData struct {
-	MIMEType string `json:"mimeType"`
-	Data     string `json:"data"`
 }
 
 type functionCall struct {

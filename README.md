@@ -1,6 +1,6 @@
 # YunmengZe Agent
 
-A coding agent for your terminal, written in Go. Explore a codebase, edit files and run commands through an interactive UI or a scriptable CLI.
+A text-based coding agent for your terminal, written in Go. Explore a codebase, edit files and run commands through an interactive UI or a scriptable CLI.
 
 [简体中文](README.zh.md) · [Documentation](docs/wiki/README.md) · [Releases](https://github.com/yyZe0122/YunmengZe-Agent/releases) · [Contributing](CONTRIBUTING.md)
 
@@ -10,10 +10,10 @@ A coding agent for your terminal, written in Go. Explore a codebase, edit files 
 - **Two execution modes** — inspect and plan with `plan`, or let `agent` edit files and execute commands.
 - **Your choice of model** — connect OpenAI-compatible Chat Completions, Responses, Anthropic Messages or Gemini services, including compatible local endpoints.
 - **Local conversation storage** — SQLite stores sessions and context summaries. Context compaction handles long tool runs.
-- **Optional capabilities** — load file-based skills and MCP servers, run up to two independent child tasks, search the web and inspect images with the current or a separately configured vision model. Each capability can be disabled in configuration.
+- **Optional capabilities** — load file-based skills and MCP servers, run up to two independent child tasks and search the web. Each capability can be disabled in configuration.
 - **One executable** — `ymz` runs on Windows, Linux and macOS; no separate service is needed.
 
-Conversation storage is local. Model calls and enabled web, image and MCP tools use the services you configure.
+Conversation storage is local. Model calls and enabled web and MCP tools use the services you configure.
 
 ## Installation
 
@@ -105,11 +105,10 @@ The following switches default to `true`, including when omitted. Set a switch t
 | File skills | `chat.skills.enabled` |
 | Child tasks | `chat.task.enabled` |
 | Web search, extraction and web child tasks | `chat.web.enabled` |
-| Image analysis | `chat.vision.enabled` |
 | MCP integrations | `mcp.enabled` |
 | Automatic context compaction | `chat.compaction.enabled` |
 
-Manual `/compact` remains available when automatic compaction is off. Disabling web tools does not restrict networking by shell commands, MCP servers or image URLs.
+Manual `/compact` remains available when automatic compaction is off.
 
 Missing credential references block startup only for the main model or enabled capabilities. Other affected models appear unavailable and report the reason when selected. Configuration, resolved credentials and resolution errors are fixed at startup; restart after changing them. See [configuration](docs/wiki/configuration.md) for model roles, defaults and enabled-feature dependencies.
 

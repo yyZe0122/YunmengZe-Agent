@@ -22,7 +22,7 @@ type File struct {
 	Schema string `json:"$schema,omitempty"`
 	Model  string `json:"model"`
 	// Models maps optional role → provider/model . Unset role falls back to Model.
-	// Allowed keys: subagent, compact, web, vision. Unknown keys are rejected.
+	// Allowed keys: subagent, compact, web. Unknown keys are rejected.
 	Models   map[string]string   `json:"models,omitempty"`
 	Provider map[string]Provider `json:"provider"`
 	// Chat configures optional features of the local loop.
@@ -37,7 +37,6 @@ const (
 	RoleSubagent = "subagent"
 	RoleCompact  = "compact"
 	RoleWeb      = "web"
-	RoleVision   = "vision"
 )
 
 // AllowedModelRoles are keys permitted under top-level "models" (excluding main).
@@ -45,7 +44,6 @@ var AllowedModelRoles = map[string]struct{}{
 	RoleSubagent: {},
 	RoleCompact:  {},
 	RoleWeb:      {},
-	RoleVision:   {},
 }
 
 func allowedModelRoleList() string {
@@ -118,7 +116,6 @@ type Model struct {
 	// Limit is the OpenCode-style alias for context/output; explicit fields win when set.
 	Limit           *ModelLimit `json:"limit,omitempty"`
 	ReasoningEffort string      `json:"reasoningEffort,omitempty"`
-	SupportsImages  *bool       `json:"supportsImages,omitempty"`
 }
 
 // ModelLimit is OpenCode provider.models.*.limit.
@@ -128,10 +125,8 @@ type ModelLimit struct {
 }
 
 type Resolved struct {
-	NativeCompaction     bool
-	SupportsImages       bool
-	ImageCapabilityKnown bool
-	Source               string
+	NativeCompaction bool
+	Source           string
 	// SelectionRef is the full selection string providerID/modelID (modelID may contain '/').
 	SelectionRef string
 	ProviderID   string

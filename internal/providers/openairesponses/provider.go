@@ -344,27 +344,13 @@ func (p *Provider) requestBody(request providerapi.CompletionRequest) ([]byte, e
 	if effort := strings.TrimSpace(request.ReasoningEffort); effort != "" {
 		payload.Reasoning = &reasoningConfig{Effort: effort}
 	}
-	lastUser := -1
-	for i, m := range request.Messages {
-		if m.Role == providerapi.RoleUser {
-			lastUser = i
-		}
-	}
 	for index, message := range request.Messages {
 		switch message.Role {
 		case providerapi.RoleSystem, providerapi.RoleUser:
 			if message.ToolCallID != "" || len(message.ToolCalls) > 0 {
 				return nil, fmt.Errorf("message %d cannot contain tool calls", index)
 			}
-			images := message.Images
-			if index == lastUser {
-				images = append(append([]providerapi.ImagePart(nil), images...), request.Images...)
-			}
-			var content any = message.Content
-			if len(images) > 0 {
-				content = imageContent(message.Content, images)
-			}
-			payload.Input = append(payload.Input, inputItem{Role: string(message.Role), Content: content})
+			payload.Input = append(payload.Input, inputItem{Role: string(message.Role), Content: &message.Content})
 		case providerapi.RoleAssistant:
 			if raw := message.ReplayFor(p.name+"/openai-responses", request.Model); raw != nil {
 				var items []json.RawMessage
@@ -380,7 +366,7 @@ func (p *Provider) requestBody(request providerapi.CompletionRequest) ([]byte, e
 				return nil, fmt.Errorf("assistant message %d cannot contain a tool call ID", index)
 			}
 			if message.Content != "" {
-				payload.Input = append(payload.Input, inputItem{Role: "assistant", Content: message.Content})
+				payload.Input = append(payload.Input, inputItem{Role: "assistant", Content: &message.Content})
 			}
 			for _, call := range message.ToolCalls {
 				if strings.TrimSpace(call.ID) == "" || strings.TrimSpace(call.Name) == "" || !json.Valid([]byte(call.Arguments)) {
@@ -395,11 +381,7 @@ func (p *Provider) requestBody(request providerapi.CompletionRequest) ([]byte, e
 			if strings.TrimSpace(message.ToolCallID) == "" || len(message.ToolCalls) > 0 {
 				return nil, fmt.Errorf("tool message %d requires a tool call ID and cannot contain tool calls", index)
 			}
-			var output any = message.Content
-			if len(message.Images) > 0 {
-				output = imageContent(message.Content, message.Images)
-			}
-			payload.Input = append(payload.Input, inputItem{Type: "function_call_output", CallID: message.ToolCallID, Output: output})
+			payload.Input = append(payload.Input, inputItem{Type: "function_call_output", CallID: message.ToolCallID, Output: &message.Content})
 		default:
 			return nil, fmt.Errorf("message %d has invalid role", index)
 		}
@@ -476,13 +458,13 @@ type reasoningConfig struct {
 }
 
 type inputItem struct {
-	Type      string `json:"type,omitempty"`
-	Role      string `json:"role,omitempty"`
-	Content   any    `json:"content,omitempty"`
-	CallID    string `json:"call_id,omitempty"`
-	Name      string `json:"name,omitempty"`
-	Arguments string `json:"arguments,omitempty"`
-	Output    any    `json:"output,omitempty"`
+	Type      string  `json:"type,omitempty"`
+	Role      string  `json:"role,omitempty"`
+	Content   *string `json:"content,omitempty"`
+	CallID    string  `json:"call_id,omitempty"`
+	Name      string  `json:"name,omitempty"`
+	Arguments string  `json:"arguments,omitempty"`
+	Output    *string `json:"output,omitempty"`
 }
 
 type responseTool struct {
@@ -513,14 +495,6 @@ type responsesResponse struct {
 	IncompleteDetails struct {
 		Reason string `json:"reason"`
 	} `json:"incomplete_details"`
-}
-
-func imageContent(text string, images []providerapi.ImagePart) []any {
-	out := []any{map[string]string{"type": "input_text", "text": text}}
-	for _, img := range images {
-		out = append(out, map[string]string{"type": "input_image", "image_url": "data:" + img.MIME + ";base64," + img.Base64})
-	}
-	return out
 }
 
 type responsesUsage struct {

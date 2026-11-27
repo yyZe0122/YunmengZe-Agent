@@ -12,7 +12,7 @@ import (
 )
 
 // Optional capabilities are assembled explicitly; the file/shell registry remains the core.
-func (e *Engine) registry(s session.Session, options RunOptions, catalog *skillcatalog.Catalog) (*tools.Registry, error) {
+func (e *Engine) registry(s session.Session, options RunOptions, catalog *skillcatalog.Catalog) *tools.Registry {
 	r := tools.New()
 	e.registerWeb(r)
 	e.registerSkills(r, catalog)
@@ -31,8 +31,5 @@ func (e *Engine) registry(s session.Session, options RunOptions, catalog *skillc
 	}
 	e.registerTask(r, s, options)
 	e.registerMCP(r)
-	if err := e.registerVision(r, s); err != nil {
-		return nil, err
-	}
-	return r, nil
+	return r
 }

@@ -621,14 +621,6 @@ func TestSnapshotModelRolesAndValidation(t *testing.T) {
 	if _, err := LoadSnapshot(root); err == nil {
 		t.Fatal("expected models.main rejection")
 	}
-	write(`{"vision": "deepseek/deepseek-chat"}`)
-	snapshot, err = LoadSnapshot(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if snapshot.Roles[RoleVision] != "deepseek/deepseek-chat" {
-		t.Fatalf("vision role = %v", snapshot.Roles)
-	}
 	write(`{"tts": "deepseek/deepseek-chat"}`)
 	if _, err := LoadSnapshot(root); err == nil {
 		t.Fatal("expected unknown role rejection")

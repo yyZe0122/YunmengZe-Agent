@@ -3,7 +3,6 @@ package modelcatalog
 import (
 	"bytes"
 	"encoding/json"
-	"slices"
 	"sync/atomic"
 )
 
@@ -29,9 +28,6 @@ type Limits struct {
 }
 
 type catalogModel struct {
-	Modalities struct {
-		Input []string `json:"input"`
-	} `json:"modalities"`
 	ID    string `json:"id"`
 	Limit struct {
 		Context int64 `json:"context"`
@@ -40,11 +36,10 @@ type catalogModel struct {
 }
 
 type entry struct {
-	imageKnown, images bool
-	id                 string
-	segment            string
-	folded             string
-	limits             Limits
+	id      string
+	segment string
+	folded  string
+	limits  Limits
 }
 
 type catalog struct {
@@ -101,8 +96,7 @@ func parse(raw []byte) (*catalog, error) {
 		}
 		seg := lastSegment(id)
 		e := entry{
-			id:         id,
-			imageKnown: len(m.Modalities.Input) > 0, images: slices.Contains(m.Modalities.Input, "image"),
+			id:      id,
 			segment: seg,
 			folded:  fold(seg),
 			limits:  Limits{Context: m.Limit.Context, Output: m.Limit.Output},
@@ -187,22 +181,4 @@ func fold(s string) string {
 		}
 	}
 	return string(b)
-}
-
-// ImageCapability uses exact identifiers only; fuzzy limit matching cannot prove modalities.
-func ImageCapability(model string) (supported, known bool) {
-	e, ok := current().byID[trimLower(model)]
-	if !ok {
-		matches := current().bySegment[trimLower(model)]
-		if len(matches) == 0 {
-			return false, false
-		}
-		e = matches[0]
-		for _, candidate := range matches[1:] {
-			if candidate.imageKnown != e.imageKnown || candidate.images != e.images {
-				return false, false
-			}
-		}
-	}
-	return e.images, e.imageKnown
 }

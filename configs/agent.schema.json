@@ -22,9 +22,6 @@
         },
         "web": {
           "type": "string"
-        },
-        "vision": {
-          "type": "string"
         }
       }
     },
@@ -125,10 +122,6 @@
                 "reasoningEffort": {
                   "type": "string"
                 },
-                "supportsImages": {
-                  "type": "boolean",
-                  "description": "Explicit image-input capability; otherwise use exact catalog metadata."
-                },
                 "nativeCompaction": {
                   "type": "boolean",
                   "default": false,
@@ -193,7 +186,7 @@
             "enabled": {
               "type": "boolean",
               "default": true,
-              "description": "Enable built-in web tools and web child tasks. Disabling skips search-backend dependencies but does not restrict OS, MCP or image URL networking."
+              "description": "Enable built-in web tools, web child tasks and setup of the configured search backend."
             },
             "search": {
               "enum": [
@@ -218,17 +211,6 @@
               "type": "boolean",
               "default": true,
               "description": "Enable skill discovery, tools, completion and slash expansion. Rules and chat.commands remain available when disabled."
-            }
-          }
-        },
-        "vision": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "enabled": {
-              "type": "boolean",
-              "default": true,
-              "description": "Enable image tools and the optional models.vision dependency; actual image support depends on the selected model."
             }
           }
         },

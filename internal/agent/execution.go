@@ -80,16 +80,13 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 			result = tools.Result{Text: string(raw)}
 		}
 		results[index] = result
-		if result.Usage != nil {
-			options.emit(Event{Type: "usage", Purpose: call.Name, Usage: result.Usage})
-		}
 		options.emit(Event{Type: "tool_end", Tool: call.Name, Text: result.Text})
 	}
 	save := func(index int) error {
 		call, result := calls[index], results[index]
 		saveCtx, done := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer done()
-		_, err := e.store.AppendWithLease(saveCtx, id, token, providerapi.Message{Role: providerapi.RoleTool, ToolCallID: call.ID, Content: result.Text, Images: result.Images}, providerapi.Usage{})
+		_, err := e.store.AppendWithLease(saveCtx, id, token, providerapi.Message{Role: providerapi.RoleTool, ToolCallID: call.ID, Content: result.Text}, providerapi.Usage{})
 		return err
 	}
 	var saveErrors []error
