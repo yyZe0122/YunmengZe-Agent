@@ -18,7 +18,6 @@ import (
 	"github.com/yyZe0122/yunmengze-agent/internal/modelcatalog"
 	"github.com/yyZe0122/yunmengze-agent/internal/providerconfig"
 	"github.com/yyZe0122/yunmengze-agent/internal/session"
-	"github.com/yyZe0122/yunmengze-agent/internal/store/sqlite"
 	"github.com/yyZe0122/yunmengze-agent/internal/tui"
 	"github.com/yyZe0122/yunmengze-agent/internal/version"
 )
@@ -47,9 +46,9 @@ const usage = `ymz — local coding agent
   ymz [--mode agent|plan] [--model provider/model] [--session ID|--continue]
   ymz run [same flags] [--json] "objective"
   ymz sessions
+  ymz sessions check
   ymz models [refresh]
   ymz config validate
-  ymz db check
   ymz paths
   ymz version
 
@@ -81,7 +80,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 	}
 	switch command {
 	case "paths":
-		return json.NewEncoder(out).Encode(map[string]string{"config": dir, "database": filepath.Join(dir, "core.db"), "workspace": cwd})
+		return json.NewEncoder(out).Encode(map[string]string{"config": dir, "sessions": filepath.Join(dir, "sessions"), "workspace": cwd})
 	case "config":
 		if len(args) != 1 || args[0] != "validate" {
 			return errors.New("usage: ymz config validate")
@@ -116,25 +115,28 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 		}
 		return json.NewEncoder(out).Encode(items)
 	case "sessions", "db":
-		if command == "db" && (len(args) != 1 || args[0] != "check") {
-			return errors.New("usage: ymz db check")
+		if command == "db" {
+			if len(args) != 1 || args[0] != "check" {
+				return errors.New("usage: ymz db check")
+			}
+			fmt.Fprintln(errOut, `warning: "ymz db check" is deprecated; use "ymz sessions check"`)
 		}
-		if command == "sessions" && len(args) != 0 {
-			return errors.New("usage: ymz sessions")
+		if len(args) > 1 || len(args) == 1 && args[0] != "check" {
+			return errors.New("usage: ymz sessions [check]")
 		}
-		db, err := sqlite.Open(ctx, filepath.Join(dir, "core.db"))
+		store, err := session.Open(filepath.Join(dir, "sessions"))
 		if err != nil {
 			return err
 		}
-		defer db.Close()
-		if command == "db" {
-			if err = db.Health(ctx); err != nil {
+		defer store.Close()
+		if len(args) == 1 {
+			if err = store.Check(ctx); err != nil {
 				return err
 			}
-			fmt.Fprintln(out, "database OK")
-			return nil
+			_, err := fmt.Fprintln(out, "sessions OK")
+			return err
 		}
-		items, err := session.New(db.SQL()).List(ctx, cwd)
+		items, err := store.List(ctx, cwd)
 		if err != nil {
 			return err
 		}
@@ -167,7 +169,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 	if command == "tui" && flags.NArg() != 0 {
 		return errors.New("use ymz run for a command-line objective")
 	}
-	engine, err := agent.Open(ctx, dir, cwd)
+	engine, err := agent.Open(ctx, dir, cwd, agent.OpenOptions{})
 	if err != nil {
 		return err
 	}

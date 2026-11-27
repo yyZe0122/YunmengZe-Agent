@@ -11,29 +11,28 @@ import (
 	"github.com/yyZe0122/yunmengze-agent/internal/providerconfig"
 	"github.com/yyZe0122/yunmengze-agent/internal/providers"
 	"github.com/yyZe0122/yunmengze-agent/internal/session"
-	"github.com/yyZe0122/yunmengze-agent/internal/store/sqlite"
 	"github.com/yyZe0122/yunmengze-agent/pkg/providerapi"
 )
 
 type Engine struct {
-	snapshot   *providerconfig.Snapshot
-	life       context.Context
-	cancel     context.CancelFunc
-	runs       sync.WaitGroup
-	closed     bool
-	mcpMu      sync.Mutex
-	mcpClients map[string]mcpConnection
-	store      *session.Store
-	Config     providerconfig.ChatConfig
-	ConfigDir  string
-	Workspace  string
-	Main       string
-	Roles      map[string]string
-	Models     []providerconfig.ModelRef
-	db         *sqlite.DB
-	mcp        providerconfig.MCPConfig
-	mu         sync.Mutex
-	providers  map[string]binding
+	snapshot         *providerconfig.Snapshot
+	life             context.Context
+	cancel           context.CancelFunc
+	runs             sync.WaitGroup
+	closed           bool
+	mcpMu            sync.Mutex
+	mcpClients       map[string]mcpConnection
+	store            *session.Store
+	Config           providerconfig.ChatConfig
+	ConfigDir        string
+	Workspace        string
+	Main             string
+	Roles            map[string]string
+	Models           []providerconfig.ModelRef
+	appendToolResult func(context.Context, string, string, providerapi.Message, providerapi.Usage) (int64, error)
+	mcp              providerconfig.MCPConfig
+	mu               sync.Mutex
+	providers        map[string]binding
 }
 type binding struct {
 	provider providerapi.Provider
@@ -59,13 +58,17 @@ type RunOptions struct {
 	Inbox <-chan string
 }
 
+type OpenOptions struct {
+	Ephemeral bool
+}
+
 func (o RunOptions) emit(e Event) {
 	if o.Emit != nil {
 		o.Emit(e)
 	}
 }
 
-func Open(ctx context.Context, configDir, workspace string) (*Engine, error) {
+func Open(ctx context.Context, configDir, workspace string, options OpenOptions) (*Engine, error) {
 	dir, err := filepath.Abs(configDir)
 	if err != nil {
 		return nil, err
@@ -94,12 +97,15 @@ func Open(ctx context.Context, configDir, workspace string) (*Engine, error) {
 	if _, err = e.resolve(main); err != nil {
 		return nil, err
 	}
-	db, err := sqlite.Open(ctx, filepath.Join(dir, "core.db"))
-	if err != nil {
-		return nil, err
+	if options.Ephemeral {
+		e.store = session.NewMemory()
+	} else {
+		e.store, err = session.Open(filepath.Join(dir, "sessions"))
+		if err != nil {
+			return nil, err
+		}
 	}
-	e.db = db
-	e.store = session.New(db.SQL())
+	e.appendToolResult = e.store.AppendWithLease
 	opened = true
 	return e, nil
 }
@@ -117,7 +123,7 @@ func (e *Engine) Close() error {
 		client.cancel()
 		_ = client.session.Close()
 	}
-	return e.db.Close()
+	return e.store.Close()
 }
 func (e *Engine) resolve(ref string) (binding, error) {
 	if ref == "" {

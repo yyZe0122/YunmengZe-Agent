@@ -9,7 +9,7 @@ A text-based coding agent for your terminal, written in Go. Explore a codebase, 
 - **Terminal workflow** — switch models, resume conversations, steer an active turn and answer questions without leaving the terminal.
 - **Two execution modes** — inspect and plan with `plan`, or let `agent` edit files and execute commands.
 - **Your choice of model** — connect OpenAI-compatible Chat Completions, Responses, Anthropic Messages or Gemini services, including compatible local endpoints.
-- **Local conversation storage** — SQLite stores sessions and context summaries. Context compaction handles long tool runs.
+- **Local conversation storage** — Files hold session history and context summaries. Context compaction handles long tool runs.
 - **Optional capabilities** — load file-based skills and MCP servers, run up to two independent child tasks and search the web. Each capability can be disabled in configuration.
 - **One executable** — `ymz` runs on Windows, Linux and macOS; no separate service is needed.
 
@@ -94,7 +94,7 @@ Use `ymz models` to list the configured main model, role models and provider cat
 
 ## Configuration
 
-`YMZ_HOME` changes the configuration directory, which also holds `core.db`. `agent.local.json` takes precedence over `agent.json`; the two files are not merged. Start from the [configuration example](configs/agent.json.example) to use another provider or model.
+`YMZ_HOME` changes the configuration directory, which holds transcripts under `sessions/`. Use `ymz sessions check` to verify them. `agent.local.json` takes precedence over `agent.json`; the two files are not merged. Start from the [configuration example](configs/agent.json.example) to use another provider or model.
 
 Put long-term preferences and work habits in the global `<config>/AGENTS.md` or the project-specific `<workspace>/.yunmengze/AGENTS.md`. See [runtime rules](docs/wiki/skills.md#运行规则).
 
@@ -129,7 +129,7 @@ Double-click `docs/wiki/index.html` to read the wiki offline, or run `start-wiki
 
 - [Getting started](docs/wiki/installation.md) and [configuration](docs/wiki/configuration.md)
 - [Tools](docs/wiki/tools.md), [rules and skills](docs/wiki/skills.md)
-- [Architecture](docs/wiki/architecture.md), [provider adapters](docs/wiki/provider-protocols.md) and [database](docs/wiki/database.md)
+- [Architecture](docs/wiki/architecture.md), [provider adapters](docs/wiki/provider-protocols.md) and [session storage](docs/wiki/database.md)
 - [Contributing](CONTRIBUTING.md) and [release process](docs/release.md)
 
 CLI and TUI share one in-process Engine. Optional capabilities use explicit composition and startup switches; source removal also requires updating their configuration, prompts and UI entries. See the [module boundaries](docs/wiki/architecture.md#模块边界与可选能力) and [current review and optimization plan](docs/backlog/current.md).

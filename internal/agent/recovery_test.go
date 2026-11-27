@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -14,10 +15,35 @@ import (
 
 	"github.com/yyZe0122/yunmengze-agent/internal/providerconfig"
 	"github.com/yyZe0122/yunmengze-agent/internal/session"
-	"github.com/yyZe0122/yunmengze-agent/internal/store/sqlite"
 	"github.com/yyZe0122/yunmengze-agent/internal/tools"
 	"github.com/yyZe0122/yunmengze-agent/pkg/providerapi"
 )
+
+func TestOpenEphemeralUsesMemorySessions(t *testing.T) {
+	dir := t.TempDir()
+	const config = `{"model":"test/model","provider":{"test":{"protocol":"openai-chat",
+		"options":{"baseURL":"http://127.0.0.1"},"models":{"model":{}}}}}`
+	if err := os.WriteFile(filepath.Join(dir, providerconfig.Filename), []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	engine, err := Open(ctx, dir, dir, OpenOptions{Ephemeral: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+	item, err := engine.NewSession(ctx, session.Agent, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendTestMessage(t, engine, item.ID, providerapi.Message{Role: providerapi.RoleUser, Content: "memory only"})
+	if records := sessionRecords(t, engine, item.ID); len(records) != 1 || records[0].Message.Content != "memory only" {
+		t.Fatalf("ephemeral records = %+v", records)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "sessions")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ephemeral session opened file storage: %v", err)
+	}
+}
 
 func TestRunRecoversTailBeforeUserInputAndResumesPartialRecovery(t *testing.T) {
 	engine, s := newTestEngine(t, testBinding(providerapi.CompletionResponse{
@@ -31,7 +57,7 @@ func TestRunRecoversTailBeforeUserInputAndResumesPartialRecovery(t *testing.T) {
 		Role: providerapi.RoleAssistant, ToolCalls: []providerapi.ToolCall{questionCall("first"), questionCall("recorded"), questionCall("last")},
 	})
 	appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleTool, ToolCallID: "recorded", Content: "completed result"})
-	rejectResultInsert(t, engine, "last")
+	restore := failToolResultSave(engine, "last")
 
 	opts := RunOptions{Emit: func(event Event) {
 		if event.Type == "tool_start" {
@@ -47,9 +73,7 @@ func TestRunRecoversTailBeforeUserInputAndResumesPartialRecovery(t *testing.T) {
 	}
 	assertUnknownToolResult(t, records[6].Message, questionCall("first"))
 
-	if _, err := engine.db.SQL().ExecContext(t.Context(), "DROP TRIGGER reject_tool_result"); err != nil {
-		t.Fatal(err)
-	}
+	restore()
 	if answer, err := engine.Run(t.Context(), s.ID, "resume", opts); err != nil || answer != "continued" {
 		t.Fatalf("Run = %q, %v", answer, err)
 	}
@@ -110,9 +134,7 @@ func TestCompactIgnoresArchivedToolBatch(t *testing.T) {
 	through := appendTestMessage(t, engine, s.ID, providerapi.Message{
 		Role: providerapi.RoleAssistant, ToolCalls: []providerapi.ToolCall{questionCall("archived")},
 	})
-	if err := engine.store.SetSummary(t.Context(), s.ID, "older summary", through); err != nil {
-		t.Fatal(err)
-	}
+	setTestSummary(t, engine, s.ID, "older summary", through)
 	if err := engine.Compact(t.Context(), s.ID, ""); err != nil {
 		t.Fatal(err)
 	}
@@ -133,9 +155,7 @@ func TestCompactKeepsPriorSummaryWhenModelDoesNotComplete(t *testing.T) {
 			b.config.ContextWindow, b.config.MaxTokens = 4096, 1024
 			engine, s := newTestEngine(t, b)
 			through := appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleUser, Content: "summarized input"})
-			if err := engine.store.SetSummary(t.Context(), s.ID, "prior summary", through); err != nil {
-				t.Fatal(err)
-			}
+			setTestSummary(t, engine, s.ID, "prior summary", through)
 			appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleUser, Content: "to summarize"})
 			appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleAssistant, Content: "earlier answer"})
 			appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleUser, Content: strings.Repeat("long request ", 1000)})
@@ -214,14 +234,15 @@ func TestExecuteToolsMarksSkippedCallsNotExecuted(t *testing.T) {
 		{ID: "skipped", Name: "count", Arguments: `{}`},
 	}
 	appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleAssistant, ToolCalls: calls})
-	rejectResultInsert(t, engine, "ran")
+	restore := failToolResultSave(engine, "ran")
 	registry := tools.New()
 	executed := 0
 	registry.Register(tools.Tool{Name: "count", Schema: tools.Schema(`{}`), Handler: func(context.Context, tools.Env, json.RawMessage) (any, error) {
 		executed++
 		return "ok", nil
 	}})
-	ctx, token, release, err := engine.acquireSession(t.Context(), s.ID)
+	ctx := t.Context()
+	token, release, err := engine.acquireSession(ctx, s.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,9 +260,7 @@ func TestExecuteToolsMarksSkippedCallsNotExecuted(t *testing.T) {
 		t.Fatalf("skipped = %+v", skipped)
 	}
 
-	if _, err := engine.db.SQL().ExecContext(t.Context(), "DROP TRIGGER reject_tool_result"); err != nil {
-		t.Fatal(err)
-	}
+	restore()
 	if _, err := engine.Run(t.Context(), s.ID, "resume", RunOptions{Emit: func(event Event) {
 		if event.Type == "tool_start" {
 			t.Errorf("unexpected tool dispatch: %+v", event)
@@ -283,7 +302,7 @@ func TestGeminiRecoverySendsSameNameResultsInOriginalCallOrder(t *testing.T) {
 		}
 	})
 	engine, s := newTestEngine(t, b)
-	rejectResultInsert(t, engine, "gemini-call-0")
+	restore := failToolResultSave(engine, "gemini-call-0")
 	var questions []string
 	options := RunOptions{Ask: func(_ context.Context, q Question) (string, error) {
 		questions = append(questions, q.Question)
@@ -292,9 +311,7 @@ func TestGeminiRecoverySendsSameNameResultsInOriginalCallOrder(t *testing.T) {
 	if _, err := engine.Run(t.Context(), s.ID, "start", options); err == nil || !strings.Contains(err.Error(), "test result save failure") {
 		t.Fatalf("first Run error = %v", err)
 	}
-	if _, err := engine.db.SQL().ExecContext(t.Context(), "DROP TRIGGER reject_tool_result"); err != nil {
-		t.Fatal(err)
-	}
+	restore()
 	if last, err := engine.Run(t.Context(), s.ID, "resume", options); err != nil || last != "continued" || requests.Load() != 2 {
 		t.Fatalf("resumed Run = %q, %v, requests = %d", last, err, requests.Load())
 	}
@@ -303,7 +320,7 @@ func TestGeminiRecoverySendsSameNameResultsInOriginalCallOrder(t *testing.T) {
 	}
 	records := sessionRecords(t, engine, s.ID)
 	if len(records) != 6 || records[2].Message.ToolCallID != "gemini-call-1" || toolResultBody(t, records[2].Message)["status"] != "not_executed" {
-		t.Fatalf("database did not keep original result first: %+v", records)
+		t.Fatalf("stored messages did not keep original result first: %+v", records)
 	}
 	assertUnknownToolResult(t, records[3].Message, records[1].Message.ToolCalls[0])
 	var wire struct {
@@ -353,7 +370,7 @@ func TestEngineRejectsStaleLeaseWrites(t *testing.T) {
 	through := appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleAssistant, ToolCalls: calls})
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	ctx, oldToken, release, err := engine.acquireSession(ctx, s.ID)
+	oldToken, release, err := engine.acquireSession(ctx, s.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -363,7 +380,7 @@ func TestEngineRejectsStaleLeaseWrites(t *testing.T) {
 	registry := tools.New()
 	registry.Register(tools.Tool{Name: "count", Schema: tools.Schema(`{}`), Handler: func(context.Context, tools.Env, json.RawMessage) (any, error) {
 		executed++
-		if _, err := engine.db.SQL().ExecContext(t.Context(), `UPDATE chat_sessions SET lease_until='2000-01-01T00:00:00Z' WHERE session_id=?`, s.ID); err != nil {
+		if err := engine.store.Release(t.Context(), s.ID, oldToken); err != nil {
 			t.Fatal(err)
 		}
 		var err error
@@ -391,6 +408,7 @@ func TestEngineRejectsStaleLeaseWrites(t *testing.T) {
 	if records := sessionRecords(t, engine, s.ID); len(records) != 1 {
 		t.Fatalf("stale lease wrote messages: %+v", records)
 	}
+	release()
 	if err := engine.recoverToolResults(t.Context(), s, newToken); err != nil {
 		t.Fatal(err)
 	}
@@ -676,7 +694,7 @@ func testBinding(response providerapi.CompletionResponse) binding {
 func newTestEngine(t *testing.T, b binding) (*Engine, session.Session) {
 	t.Helper()
 	dir := t.TempDir()
-	db, err := sqlite.Open(t.Context(), filepath.Join(dir, "core.db"))
+	store, err := session.Open(filepath.Join(dir, "sessions"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -684,7 +702,7 @@ func newTestEngine(t *testing.T, b binding) (*Engine, session.Session) {
 	off := false
 	disabled := &providerconfig.ChatFeatureConfig{Enabled: &off}
 	engine := &Engine{
-		life: life, cancel: cancel, db: db, store: session.New(db.SQL()),
+		life: life, cancel: cancel, store: store, appendToolResult: store.AppendWithLease,
 		ConfigDir: dir, Workspace: dir, Main: "test/model",
 		providers: map[string]binding{"test/model": b},
 		Config: providerconfig.ChatConfig{
@@ -706,11 +724,28 @@ func newTestEngine(t *testing.T, b binding) (*Engine, session.Session) {
 
 func appendTestMessage(t *testing.T, engine *Engine, id string, message providerapi.Message) int64 {
 	t.Helper()
-	recordID, err := engine.store.Append(t.Context(), id, message, providerapi.Usage{})
+	token, release, err := engine.acquireSession(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	recordID, err := engine.store.AppendWithLease(t.Context(), id, token, message, providerapi.Usage{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return recordID
+}
+
+func setTestSummary(t *testing.T, engine *Engine, id, summary string, through int64) {
+	t.Helper()
+	token, release, err := engine.acquireSession(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if err := engine.store.SetSummaryWithLease(t.Context(), id, token, summary, through, nil); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func sessionRecords(t *testing.T, engine *Engine, id string) []session.Record {
@@ -726,15 +761,15 @@ func questionCall(id string) providerapi.ToolCall {
 	return providerapi.ToolCall{ID: id, Name: "ask_user", Arguments: questionArgs}
 }
 
-func rejectResultInsert(t *testing.T, engine *Engine, callID string) {
-	t.Helper()
-	rejectID := strings.ReplaceAll(callID, "'", "''")
-	_, err := engine.db.SQL().ExecContext(t.Context(), `CREATE TEMP TRIGGER reject_tool_result BEFORE INSERT ON chat_messages
-		WHEN json_extract(NEW.message, '$.tool_call_id') = '`+rejectID+`'
-		BEGIN SELECT RAISE(FAIL, 'test result save failure'); END`)
-	if err != nil {
-		t.Fatal(err)
+func failToolResultSave(engine *Engine, callID string) func() {
+	appendResult := engine.appendToolResult
+	engine.appendToolResult = func(ctx context.Context, id, token string, message providerapi.Message, usage providerapi.Usage) (int64, error) {
+		if message.ToolCallID == callID {
+			return 0, errors.New("test result save failure")
+		}
+		return appendResult(ctx, id, token, message, usage)
 	}
+	return func() { engine.appendToolResult = appendResult }
 }
 
 func toolResultBody(t *testing.T, message providerapi.Message) map[string]string {

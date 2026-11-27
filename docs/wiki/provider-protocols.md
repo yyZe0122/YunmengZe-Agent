@@ -69,7 +69,7 @@ Responses 的终态事件与响应状态冲突时会报协议错误。`incomplet
 
 统一消息分别保存正文、可展示思考、工具调用和协议原始回传块。Responses 保留 reasoning 的 encrypted_content 与完整 output。Anthropic 保留 thinking、redacted_thinking 和 signature。Gemini 保留原始非空对象 part，包括 thoughtSignature 和未映射的扩展字段。Chat 保留兼容服务的 reasoning_content。回传要求 provider、协议和实际模型均匹配。无正文和工具调用的历史 assistant 记录只有当前模型可回放时才发送。Anthropic 只含空文本块的旧记录也会跳过。Gemini 按用量字段更新 token 计数，尾帧中省略的字段沿用前值。
 
-Responses 使用 `store=false`。模型项显式设 `nativeCompaction=true` 时，按原调用顺序配对工具结果后请求对应的 `/responses/compact`，把完整返回窗口作为下一次输入。收到租约错误或操作取消时结束，其余原生压缩错误回退通用摘要。切换 provider 或模型时使用本地抽取的文字摘要，可能损失细节，完整原始对话仍在数据库。原生压缩默认关闭，支持情况取决于服务端。
+Responses 使用 `store=false`。模型项显式设 `nativeCompaction=true` 时，按原调用顺序配对工具结果后请求对应的 `/responses/compact`，把完整返回窗口作为下一次输入。失去会话锁所有权或操作取消时结束，其余原生压缩错误回退通用摘要。切换 provider 或模型时使用本地抽取的文字摘要，可能损失细节，完整原始对话仍在会话日志。原生压缩默认关闭，支持情况取决于服务端。
 
 仅在尚未向前端交付任何事件时重试可恢复错误，最多额外两次；等待遵循 Retry-After，超过 30 秒则返回错误供用户后续处理。已输出的中断响应保存为部分文本，不重放已执行的工具。流必须收到协议终态才算完成；错误保留有界的服务诊断。
 

@@ -8,15 +8,15 @@
 | --- | --- |
 | `ymz` / `ymz tui` | 打开终端界面 |
 | `ymz run [参数] "任务"` | 执行一次用户轮次后退出 |
-| `ymz sessions` | JSON 列出启动目录的主会话，最近优先，最多 200 条 |
+| `ymz sessions` | JSON 数组列出启动目录的主会话，最近优先，最多 200 条 |
 | `ymz models [refresh]` | JSON 列出主模型、角色模型及 provider 目录模型，去重后按 ID 排序；refresh 先刷新模型元数据缓存 |
-| `ymz config validate` | 补齐缺失模板，校验主模型与已启用功能依赖，报告其他模型不可用原因；不打开数据库或请求远端 |
-| `ymz db check` | 打开数据库、应用迁移，再执行 SQLite quick_check |
-| `ymz paths` | JSON 输出 config、database、workspace 路径 |
+| `ymz config validate` | 补齐缺失模板，校验主模型与已启用功能依赖，报告其他模型不可用原因，检查在本地完成 |
+| `ymz sessions check` | 只读检查日志和缓存完整性，成功时输出 `sessions OK` |
+| `ymz paths` | JSON 输出 config、sessions、workspace 路径 |
 | `ymz version` | 版本、提交、构建日期 |
 | `ymz help` / `ymz --help` / `ymz -h` | 帮助 |
 
-`sessions` 也会应用数据库迁移；它与 `db check` 使用短生命周期数据库连接，不依赖模型凭证。`config validate` 不验证远端凭证、模型能力或逐个实例化适配器；主模型和已启用功能依赖通过时返回成功，其他不可用模型的原因写入 stderr。
+会话列表和完整性检查为只读操作，无需模型凭证。会话目录缺失或为空时，列表输出 `[]`，检查通过。`ymz db check` 是检查命令的旧别名，弃用提示写入 stderr。`config validate` 不验证远端凭证、模型能力或逐个实例化适配器；主模型和已启用功能依赖通过时返回成功，其他不可用模型的原因写入 stderr。
 
 以下参数供默认 TUI、tui 和 run 使用，必须放在任务文本前；`--session` 与 `--continue` 互斥。
 
@@ -86,4 +86,4 @@ run 的任务可使用技能或模板，如 `ymz run "/review 当前修改"`，�
 
 子任务事件带 `task_id`；CLI 普通正文只输出主回复，JSON 保留全部事件。TUI 汇总本轮含辅助调用的 token，金额仅在服务提供时可用。TUI 另使用 `steer` 事件接收纠偏消息。准备阶段出错可能没有 session / done；不同协议的增量行为见[Provider 协议](provider-protocols.md)。
 
-运行期间 stdout 或诊断输出写入失败会取消本轮，沿用工具观察保存和租约释放流程，最终返回首次写入错误。输出通道失效时不能保证交付 done 事件。
+运行期间 stdout 或诊断输出写入失败会取消本轮，沿用工具观察保存和会话锁释放流程，最终返回首次写入错误。输出通道失效时不能保证交付 done 事件。

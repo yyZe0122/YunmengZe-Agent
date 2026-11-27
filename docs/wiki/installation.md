@@ -30,7 +30,7 @@ ymz version
 
 后续更新执行 `brew update`，再执行 `brew upgrade --cask yyZe0122/tap/ymz`；卸载程序执行 `brew uninstall --cask yyZe0122/tap/ymz`。Linux 可使用下方用户安装器或直接下载发布包。
 
-两个包管理器均安装发布的 `ymz`，不需要本地 Go；配置与会话位于 `$YMZ_HOME` 或 `~/.yunmengze`。清单：[Scoop](https://github.com/yyZe0122/scoop-bucket/blob/main/ymz.json)、[Homebrew](https://github.com/yyZe0122/homebrew-tap/blob/main/Casks/ymz.rb)。
+两个包管理器均安装发布的 `ymz`，不需要本地 Go；配置目录为 `$YMZ_HOME` 或 `~/.yunmengze`，会话保存在其 `sessions/` 子目录。清单：[Scoop](https://github.com/yyZe0122/scoop-bucket/blob/main/ymz.json)、[Homebrew](https://github.com/yyZe0122/homebrew-tap/blob/main/Casks/ymz.rb)。
 
 ## 从源码构建
 
@@ -43,7 +43,7 @@ ymz version
 | 构建并安装 | `make install` | `./scripts/dev.ps1 -Action install` |
 | 卸载程序 | `make uninstall` | `./scripts/dev.ps1 -Action uninstall` |
 
-源码安装只提示 PATH。Unix 默认安装到 `~/.local/bin`，支持 `PREFIX` / `BINDIR`；Windows 支持 `-InstallDir` / `YMZ_INSTALL_DIR`，默认目录见下表。卸载保留配置与会话。
+源码安装只提示 PATH。Unix 默认安装到 `~/.local/bin`，支持 `PREFIX` / `BINDIR`；Windows 支持 `-InstallDir` / `YMZ_INSTALL_DIR`，默认目录见下表。卸载保留配置和 `sessions/`。
 
 源码：[Makefile](../../Makefile)、[dev.ps1](../../scripts/dev.ps1)。
 
@@ -64,6 +64,8 @@ irm https://raw.githubusercontent.com/yyZe0122/YunmengZe-Agent/main/packaging/sc
 ```
 
 若已克隆仓库，也可在仓库根目录运行 `sh packaging/scripts/install-user.sh` 或 `./packaging/scripts/install.ps1`。安装器下载并校验 SHA-256，创建缺失的配置和 env，保留已有文件。再次运行会安装当前选定版本，可用于更新。
+
+新版将新会话保存到 `sessions/`。升级前请备份整个配置目录。旧 `core.db` 可用对应旧版程序读取。
 
 升级前，从生效的 `agent.local.json` 或 `agent.json` 中删除旧版 `chat.vision`、`models.vision` 和 `provider.<id>.models.<key>.supportsImages`。更新后运行 `ymz config validate` 检查配置，并按报错处理其他已移除的字段或角色。见[配置示例](../../configs/agent.json.example)。
 

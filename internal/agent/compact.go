@@ -21,7 +21,7 @@ func (e *Engine) Compact(ctx context.Context, id, focus string) error {
 		return err
 	}
 	defer finish()
-	ctx, token, release, err := e.acquireSession(ctx, id)
+	token, release, err := e.acquireSession(ctx, id)
 	if err != nil {
 		return err
 	}

@@ -13,6 +13,7 @@ __pycache__/
 # Runtime state
 /data/*
 !/data/.gitkeep
+sessions/
 *.db
 *.db-shm
 *.db-wal

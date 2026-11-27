@@ -99,4 +99,4 @@ Plain vX.Y.Z tags publish as stable GitHub releases; tags with a prerelease suff
 - Workflow retries use the code and notes at the original tag. Code changes need a new version. No force-tag or tag-deletion option is provided.
 - Release and package uploads are not one transaction. A failure may leave partial remote results; inspect the job and release before retrying. GitHub release immutability or other repository policies may prevent replacing published assets.
 
-Keep personal plans, unpublished notes, temporary files and backups under .cache/. Existing local helpers there are not the supported publishing entry point. Never commit tokens or real configs. Root env, agent.json, .yunmengze/, databases and sidecars are ignored; sanitized config examples remain under configs/.
+Keep personal plans, unpublished notes, temporary files and backups under .cache/. Existing local helpers there are not the supported publishing entry point. Never commit tokens or real configs. Root env, agent.json, .yunmengze/, sessions/ and legacy database files are ignored. Keep sanitized config examples under configs/.

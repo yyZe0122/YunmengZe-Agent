@@ -18,21 +18,21 @@ Validate external input, configuration, files, process results and service respo
 
 These commands are references. Coding agents must run or add tests only when the user explicitly requests them. The CI workflow runs its configured checks on pushes and pull requests.
 
-After dependency changes, keep `go.mod` and `go.sum` consistent. Append new database migrations; never rewrite released SQL. Do not commit credentials, user configs, databases, logs or build output.
+After dependency changes, keep `go.mod` and `go.sum` consistent. Keep credentials, user configs, session files, logs and build output out of Git.
 
-Keep personal release plans, notes and backups under the ignored `.cache/` directory. Root `env`, `agent.json`, `.yunmengze/` and database sidecars are ignored; share sanitized examples under `configs/` instead. Before committing, use `git diff --cached --check` and `git ls-files --cached --ignored --exclude-standard` to catch whitespace errors and tracked local files. Ignore rules do not remove files already tracked by Git.
+Keep personal release plans, notes and backups under the ignored `.cache/` directory. Root `env`, `agent.json`, `.yunmengze/`, `sessions/` and legacy database files are ignored. Share sanitized examples under `configs/`. Before committing, use `git diff --cached --check` and `git ls-files --cached --ignored --exclude-standard` to catch whitespace errors and tracked local files. Ignore rules do not remove files already tracked by Git.
 
 A tool must declare its plan availability and execute through `tools.Registry.Execute`. Apply mode restrictions to child sessions and external integrations as well as the advertised tool list. Preserve cancellation, timeouts and the limits documented for each tool.
 
 ## Module boundaries
 
-Keep optional capability wiring in the corresponding `internal/agent/feature_*.go` file. MCP connection ownership remains in `internal/agent/mcp.go`. CLI and TUI use Engine session operations, and the session package owns transcript SQL. Providers return provider-neutral messages and results independently of tools. Tools receive their own configuration values.
+Keep optional capability wiring in the corresponding `internal/agent/feature_*.go` file. MCP connection ownership remains in `internal/agent/mcp.go`. CLI and TUI use Engine session operations, and the session package owns transcript files, format validation and turn locks. Providers return provider-neutral messages and results independently of tools. Tools receive their own configuration values.
 
-When replacing or removing a capability, update its implementation, composition calls, configuration, prompts and frontend entries together. Disabled capabilities must skip their initialization and tool registration; disabling skills also skips directory discovery and expansion. Keep existing data and migration history. These are explicit compile-time dependencies and startup configuration switches; keep the [architecture](docs/wiki/architecture.md) and [configuration reference](docs/wiki/configuration.md) aligned with the resulting boundaries.
+When replacing or removing a capability, update its implementation, composition calls, configuration, prompts and frontend entries together. Disabled capabilities must skip their initialization and tool registration; disabling skills also skips directory discovery and expansion. Preserve existing conversation data when changing optional capabilities. These are explicit compile-time dependencies and startup configuration switches; keep the [architecture](docs/wiki/architecture.md) and [configuration reference](docs/wiki/configuration.md) aligned with the resulting boundaries.
 
 Keep cross-capability decisions in Agent composition. For example, a web child task needs both task and web. Do not make one optional package import another optional package's storage or UI. Core conversation, provider and tool contracts must remain usable when an optional capability is disabled. Source removal must account for the wiring listed in the architecture guide. Do not introduce a plugin runtime, service locator or interface for every concrete type.
 
-Before removing code, inspect production calls, registration, embedded resources and existing assertions. Remove obsolete paths and their exclusive tests together. Keep assertions for current behavior, including protocol conversion, cancellation, tool pairing and persisted legacy data. Update their existing fixtures or entry points when the implementation changes. A helper used by tests or a released migration is not automatically dead code. Keep cleanup separate from behavior fixes and record unimplemented findings in the current backlog.
+Before removing code, inspect production calls, registration, embedded resources and existing assertions. Remove obsolete paths and their exclusive tests together. Keep assertions for current behavior, including protocol conversion, cancellation, tool pairing and persisted message replay. Update their existing fixtures or entry points when the implementation changes. Before removing a helper used in tests, verify how the fixtures exercise current behavior. Keep cleanup separate from behavior fixes and record unimplemented findings in the current backlog.
 
 ## Documentation
 

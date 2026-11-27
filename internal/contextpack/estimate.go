@@ -1,5 +1,5 @@
 // Package contextpack estimates tokens and packs provider message views
-// without mutating durable SQLite transcripts.
+// without mutating durable transcripts.
 package contextpack
 
 import (

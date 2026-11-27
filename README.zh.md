@@ -9,7 +9,7 @@
 - **终端交互**：切换模型、恢复会话、运行中补充要求，并直接回答 Agent 的澄清问题。
 - **两种执行模式**：使用 `plan` 阅读和规划，使用 `agent` 修改文件、运行命令。
 - **自由选择模型**：支持 OpenAI 兼容 Chat Completions、Responses、Anthropic Messages 和 Gemini，也可连接兼容协议的本地服务。
-- **本地保存会话**：会话与上下文摘要存入 SQLite，支持长工具任务的上下文压缩。
+- **本地保存会话**：以文件保存对话与上下文摘要，支持长工具任务的上下文压缩。
 - **可选功能**包括文件技能、MCP 服务、子任务和网页搜索，均可通过配置单独关闭。最多并行执行两个独立子任务。
 - **单个可执行文件**：`ymz` 支持 Windows、Linux 和 macOS，无需单独启动后台服务。
 
@@ -94,7 +94,7 @@ ymz run --json "总结当前工作区的修改"
 
 ## 配置
 
-通过 `YMZ_HOME` 可以更换配置目录，`core.db` 也保存在该目录。`agent.local.json` 优先于 `agent.json`，两者不合并。其他 provider 和模型可参照[配置示例](configs/agent.json.example)填写。
+通过 `YMZ_HOME` 可以更换配置目录。对话保存在其中的 `sessions/`，可用 `ymz sessions check` 检查文件完整性。`agent.local.json` 优先于 `agent.json`，两者不合并。其他 provider 和模型可参照[配置示例](configs/agent.json.example)填写。
 
 长期偏好和工作习惯写入全局 `<config>/AGENTS.md`，项目专用规则写入 `<workspace>/.yunmengze/AGENTS.md`。见[运行规则](docs/wiki/skills.md#运行规则)。
 
@@ -129,7 +129,7 @@ TUI 空闲时按 **Tab** 切换模式，**Ctrl+L** 选择模型，**Ctrl+S** 恢
 
 - [安装与启动](docs/wiki/installation.md)、[配置](docs/wiki/configuration.md)
 - [工具](docs/wiki/tools.md)、[规则与技能](docs/wiki/skills.md)
-- [架构](docs/wiki/architecture.md)、[Provider 适配](docs/wiki/provider-protocols.md)、[数据库](docs/wiki/database.md)
+- [架构](docs/wiki/architecture.md)、[Provider 适配](docs/wiki/provider-protocols.md)、[会话存储](docs/wiki/database.md)
 - [贡献指南](CONTRIBUTING.md)、[发布流程](docs/release.md)
 
 CLI 和 TUI 共用进程内的 Engine。可选能力通过显式装配和启动开关组合；从源码移除能力还需调整对应配置、提示和界面入口。具体见[模块边界](docs/wiki/architecture.md#模块边界与可选能力)与[当前审核及优化方案](docs/backlog/current.md)。

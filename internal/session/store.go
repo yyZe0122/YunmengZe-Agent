@@ -1,16 +1,18 @@
-// Package session persists conversations in the single core.db.
+// Package session stores conversations and coordinates exclusive turns.
 package session
 
 import (
 	"context"
 	"crypto/rand"
-	"database/sql"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/yyZe0122/yunmengze-agent/pkg/providerapi"
 )
@@ -29,7 +31,7 @@ func ParseMode(s string) (Mode, error) {
 	case "plan":
 		return Plan, nil
 	}
-	return "", fmt.Errorf("mode must be plan or agent")
+	return "", errors.New("mode must be plan or agent")
 }
 
 type Session struct {
@@ -46,301 +48,379 @@ type Session struct {
 	CreatedAt      string              `json:"created_at"`
 	UpdatedAt      string              `json:"updated_at"`
 }
+
 type Record struct {
 	ID        int64               `json:"id"`
 	Message   providerapi.Message `json:"message"`
 	Usage     providerapi.Usage   `json:"usage"`
 	CreatedAt string              `json:"created_at"`
 }
-type Store struct{ db *sql.DB }
+
+type Store struct {
+	dir    string
+	mu     sync.RWMutex
+	turns  map[string]turn
+	memory map[string]*memorySession
+	closed bool
+}
+
+type turn struct {
+	token string
+	lock  *os.File
+}
 
 var ErrBusy = errors.New("session is already running")
 
-func New(db *sql.DB) *Store { return &Store{db: db} }
+const listLimit = 200
+
+// Open opens a file store. Only Create needs to create the storage directory.
+func Open(dir string) (*Store, error) {
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(dir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	if err == nil && !info.IsDir() {
+		return nil, fmt.Errorf("session store %q is not a directory", dir)
+	}
+	return &Store{dir: dir, turns: make(map[string]turn)}, nil
+}
+
 func NewID() string {
 	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		panic(err)
-	}
+	rand.Read(b[:])
 	return hex.EncodeToString(b[:])
 }
+
 func now() string { return time.Now().UTC().Format(time.RFC3339Nano) }
 
-const columns = `session_id,parent_id,kind,title,workspace,mode,model,summary,summary_through,created_at,updated_at,summary_replay`
-const leaseDuration = 2 * time.Minute
-
-// writeSession locks before checking the lease and taking the write timestamp.
-// A nil owner skips the lease check. An empty owner requires an inactive lease.
-func (s *Store) writeSession(ctx context.Context, id string, owner *string, write func(*sql.Conn, time.Time) error) error {
-	conn, err := s.db.Conn(ctx)
-	if err != nil {
-		return err
+func (s *Store) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = true
+	clear(s.memory)
+	var err error
+	for id, held := range s.turns {
+		err = errors.Join(err, s.release(id, held))
 	}
-	defer conn.Close()
-	cleanupCtx := context.WithoutCancel(ctx)
-	committed := false
-	defer func() {
-		if !committed {
-			// A context error can race with BEGIN, so also try after a failed BEGIN.
-			_, _ = conn.ExecContext(cleanupCtx, "ROLLBACK")
-		}
-	}()
-	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
-		return err
-	}
-	var leaseOwner, leaseUntil string
-	if owner != nil {
-		err := conn.QueryRowContext(ctx, `SELECT lease_owner,lease_until FROM chat_sessions WHERE session_id=?`, id).Scan(&leaseOwner, &leaseUntil)
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrBusy
-		}
-		if err != nil {
-			return err
-		}
-	}
-	stamp := time.Now().UTC()
-	if owner != nil && activeLeaseOwner(leaseOwner, leaseUntil, stamp) != *owner {
-		return ErrBusy
-	}
-	if err := write(conn, stamp); err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	_, err = conn.ExecContext(cleanupCtx, "COMMIT")
-	committed = err == nil
 	return err
 }
 
-func activeLeaseOwner(owner, expiry string, stamp time.Time) string {
-	until, err := time.Parse(time.RFC3339Nano, expiry)
-	if err != nil || !stamp.Before(until) {
-		return ""
+// readLock keeps in-memory snapshots stable. File readers use a bounded view of
+// the log so they can proceed while a turn is running or a cache is replaced.
+func (s *Store) readLock(ctx context.Context) (func(), error) {
+	s.mu.RLock()
+	if err := s.ready(ctx); err != nil {
+		s.mu.RUnlock()
+		return nil, err
 	}
-	return owner
+	if s.memory == nil {
+		s.mu.RUnlock()
+		return func() {}, nil
+	}
+	return s.mu.RUnlock, nil
 }
 
-type scanner interface{ Scan(...any) error }
-
-func scan(row scanner) (Session, error) {
-	var s Session
-	var replay string
-	err := row.Scan(&s.ID, &s.ParentID, &s.Kind, &s.Title, &s.Workspace, &s.Mode, &s.Model, &s.Summary, &s.SummaryThrough, &s.CreatedAt, &s.UpdatedAt, &replay)
-	if err == nil && replay != "" {
-		err = json.Unmarshal([]byte(replay), &s.SummaryReplay)
+func (s *Store) ready(ctx context.Context) error {
+	if s.closed {
+		return os.ErrClosed
 	}
-	return s, err
+	return ctx.Err()
 }
+
 func (s *Store) Create(ctx context.Context, item Session) (Session, error) {
-	var err error
-	item.Mode, err = ParseMode(string(item.Mode))
+	mode, err := ParseMode(string(item.Mode))
 	if err != nil {
 		return item, err
 	}
-	if item.Workspace == "" {
-		return item, errors.New("session workspace is required")
+	if item.Workspace == "" || !utf8.ValidString(item.Workspace) {
+		return item, errors.New("a valid session workspace is required")
 	}
-	item.ID = NewID()
-	item.CreatedAt = now()
+	item.Mode = mode
+	item.ID, item.CreatedAt = NewID(), now()
 	item.UpdatedAt = item.CreatedAt
+	item.Summary, item.SummaryThrough, item.SummaryReplay = "", 0, nil
 	if item.Kind == "" {
 		item.Kind = "general"
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO chat_sessions(session_id,parent_id,kind,title,workspace,mode,model,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)`, item.ID, item.ParentID, item.Kind, item.Title, item.Workspace, item.Mode, item.Model, item.CreatedAt, item.UpdatedAt)
-	return item, err
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ready(ctx); err != nil {
+		return item, err
+	}
+	if s.memory != nil {
+		if err := newCreateEvent(item).validatePayload(); err != nil {
+			return item, err
+		}
+		s.memory[item.ID] = &memorySession{item: item}
+		return item, nil
+	}
+	return item, s.createFile(ctx, item)
 }
+
 func (s *Store) Get(ctx context.Context, id string) (Session, error) {
-	return scan(s.db.QueryRowContext(ctx, `SELECT `+columns+` FROM chat_sessions WHERE session_id=?`, id))
+	unlock, err := s.readLock(ctx)
+	if err != nil {
+		return Session{}, err
+	}
+	defer unlock()
+	if s.memory != nil {
+		item, err := s.getMemory(id)
+		if err != nil {
+			return Session{}, err
+		}
+		return cloneSession(item.item), nil
+	}
+	log, meta, err := s.fileView(ctx, id)
+	if err != nil {
+		return Session{}, err
+	}
+	defer log.Close()
+	return log.session(meta)
 }
+
 func (s *Store) List(ctx context.Context, workspace string) ([]Session, error) {
-	query := `SELECT ` + columns + ` FROM chat_sessions WHERE parent_id=''`
-	var args []any
-	if workspace != "" {
-		query += ` AND workspace=?`
-		args = append(args, workspace)
-	}
-	rows, err := s.db.QueryContext(ctx, query+` ORDER BY updated_at DESC,session_id LIMIT 200`, args...)
+	unlock, err := s.readLock(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []Session
-	for rows.Next() {
-		item, err := scan(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, item)
+	defer unlock()
+	if s.memory != nil {
+		return s.listMemory(workspace), nil
 	}
-	return out, rows.Err()
+	return s.listFiles(ctx, workspace)
 }
-func (s *Store) Configure(ctx context.Context, id string, mode Mode, model string) error {
-	normalized, err := ParseMode(string(mode))
+
+func sessionOrder(aTime, aID, bTime, bID string) int {
+	// Removing Z lets whole seconds sort before fractions of the same second.
+	if byTime := strings.Compare(strings.TrimSuffix(bTime, "Z"), strings.TrimSuffix(aTime, "Z")); byTime != 0 {
+		return byTime
+	}
+	return strings.Compare(aID, bID)
+}
+
+func (s *Store) Configure(ctx context.Context, id string, mode Mode, model string) (err error) {
+	mode, err = ParseMode(string(mode))
 	if err != nil {
 		return err
 	}
-	unowned := ""
-	return s.writeSession(ctx, id, &unowned, func(conn *sql.Conn, stamp time.Time) error {
-		_, err := conn.ExecContext(ctx, `UPDATE chat_sessions SET mode=?,model=?,updated_at=? WHERE session_id=?`, normalized, model, stamp.Format(time.RFC3339Nano), id)
+	token, err := s.Acquire(ctx, id)
+	if err != nil {
 		return err
-	})
-}
-func (s *Store) Append(ctx context.Context, id string, message providerapi.Message, usage providerapi.Usage) (int64, error) {
-	return s.append(ctx, id, nil, message, usage)
-}
-
-func (s *Store) AppendWithLease(ctx context.Context, id, token string, message providerapi.Message, usage providerapi.Usage) (int64, error) {
-	if token == "" {
-		return 0, ErrBusy
 	}
-	return s.append(ctx, id, &token, message, usage)
-}
-
-func (s *Store) append(ctx context.Context, id string, token *string, message providerapi.Message, usage providerapi.Usage) (int64, error) {
-	raw, err := json.Marshal(message)
-	if err != nil {
-		return 0, err
-	}
-	u, err := json.Marshal(usage)
-	if err != nil {
-		return 0, err
-	}
-	title := ""
-	if message.Role == providerapi.RoleUser {
-		r := []rune(message.Content)
-		if len(r) > 80 {
-			r = r[:80]
-		}
-		title = string(r)
-	}
-	var recordID int64
-	err = s.writeSession(ctx, id, token, func(conn *sql.Conn, stamp time.Time) error {
-		createdAt := stamp.Format(time.RFC3339Nano)
-		_, err := conn.ExecContext(ctx, `UPDATE chat_sessions SET updated_at=?,title=CASE WHEN title='' THEN ? ELSE title END WHERE session_id=?`, createdAt, title, id)
-		if err != nil {
-			return err
-		}
-		result, err := conn.ExecContext(ctx, `INSERT INTO chat_messages(session_id,message,usage,created_at) VALUES(?,?,?,?)`, id, string(raw), string(u), createdAt)
-		if err != nil {
-			return err
-		}
-		recordID, err = result.LastInsertId()
-		return err
-	})
-	return recordID, err
-}
-func (s *Store) Records(ctx context.Context, id string, after int64) ([]Record, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT message_id,message,usage,created_at FROM chat_messages WHERE session_id=? AND message_id>? ORDER BY message_id`, id, after)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Record
-	for rows.Next() {
-		var r Record
-		var m, u string
-		if err := rows.Scan(&r.ID, &m, &u, &r.CreatedAt); err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal([]byte(m), &r.Message); err != nil {
-			return nil, fmt.Errorf("decode message %d: %w", r.ID, err)
-		}
-		if err := json.Unmarshal([]byte(u), &r.Usage); err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
-}
-
-// PendingTailToolCalls scans backward to the first non-tool message, keeping
-// results scoped to that batch even if an older batch reused the same call IDs.
-func (s *Store) PendingTailToolCalls(ctx context.Context, id string, after int64) ([]providerapi.ToolCall, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT message_id,message FROM chat_messages WHERE session_id=? AND message_id>? ORDER BY message_id DESC`, id, after)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	seen := map[string]bool{}
-	for rows.Next() {
-		var messageID int64
-		var raw string
-		if err := rows.Scan(&messageID, &raw); err != nil {
-			return nil, err
-		}
-		var message providerapi.Message
-		if err := json.Unmarshal([]byte(raw), &message); err != nil {
-			return nil, fmt.Errorf("decode message %d: %w", messageID, err)
-		}
-		if message.Role == providerapi.RoleTool {
-			seen[strings.TrimSpace(message.ToolCallID)] = true
-			continue
-		}
-		if message.Role != providerapi.RoleAssistant {
-			return nil, nil
-		}
-		var pending []providerapi.ToolCall
-		for _, call := range message.ToolCalls {
-			callID := strings.TrimSpace(call.ID)
-			if callID == "" || seen[callID] {
-				continue
-			}
-			pending = append(pending, call)
-			seen[callID] = true
-		}
-		return pending, nil
-	}
-	return nil, rows.Err()
-}
-
-func (s *Store) SetSummary(ctx context.Context, id, summary string, through int64) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE chat_sessions SET summary=?,summary_through=?,summary_replay='' WHERE session_id=?`, summary, through, id)
+	defer func() { err = errors.Join(err, s.Release(ctx, id, token)) }()
+	_, err = s.write(ctx, id, token, logEvent{Configure: &configuration{Mode: mode, Model: model}})
 	return err
 }
 
-// Acquire prevents two ymz processes from interleaving a conversation. A crashed
-// process releases ownership through expiry; live turns renew every 30 seconds.
-func (s *Store) Acquire(ctx context.Context, id string) (string, error) {
-	token := NewID()
-	unowned := ""
-	err := s.writeSession(ctx, id, &unowned, func(conn *sql.Conn, stamp time.Time) error {
-		_, err := conn.ExecContext(ctx, `UPDATE chat_sessions SET lease_owner=?,lease_until=? WHERE session_id=?`, token, stamp.Add(leaseDuration).Format(time.RFC3339Nano), id)
-		return err
-	})
+// Acquire holds the turn lock until Release or Close. The OS also releases a
+// file lock when its owner exits.
+func (s *Store) Acquire(ctx context.Context, id string) (_ string, err error) {
+	var lock *os.File
+	if s.memory == nil {
+		s.mu.RLock()
+		err = s.ready(ctx)
+		s.mu.RUnlock()
+		if err != nil {
+			return "", err
+		}
+		// Take the turn lock before holding mu and touching the log.
+		lock, err = lockFile(filepath.Join(s.sessionDir(id), lockName))
+		if err != nil {
+			return "", err
+		}
+		defer func() {
+			if err != nil {
+				err = errors.Join(err, unlockFile(lock))
+			}
+		}()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ready(ctx); err != nil {
+		return "", err
+	}
+	if _, held := s.turns[id]; held {
+		return "", ErrBusy
+	}
+	if s.memory != nil {
+		_, err = s.getMemory(id)
+	} else {
+		err = s.repairFileTail(id)
+	}
 	if err != nil {
 		return "", err
 	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	token := NewID()
+	s.turns[id] = turn{token: token, lock: lock}
 	return token, nil
 }
-func (s *Store) Renew(ctx context.Context, id, token string) error {
-	if token == "" {
-		return ErrBusy
+
+// Release is safe to call after cancellation and ignores stale tokens.
+func (s *Store) Release(_ context.Context, id, token string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if held, ok := s.turns[id]; ok && held.token == token {
+		return s.release(id, held)
 	}
-	return s.writeSession(ctx, id, &token, func(conn *sql.Conn, stamp time.Time) error {
-		_, err := conn.ExecContext(ctx, `UPDATE chat_sessions SET lease_until=? WHERE session_id=?`, stamp.Add(leaseDuration).Format(time.RFC3339Nano), id)
-		return err
-	})
+	return nil
 }
-func (s *Store) Release(ctx context.Context, id, token string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE chat_sessions SET lease_owner='',lease_until='' WHERE session_id=? AND lease_owner=?`, id, token)
-	return err
+
+func (s *Store) release(id string, held turn) error {
+	delete(s.turns, id)
+	if held.lock != nil {
+		return unlockFile(held.lock)
+	}
+	return nil
+}
+
+func (s *Store) AppendWithLease(ctx context.Context, id, token string, message providerapi.Message, usage providerapi.Usage) (int64, error) {
+	return s.write(ctx, id, token, logEvent{Message: &logMessage{Message: message, Usage: usage}})
 }
 
 func (s *Store) SetSummaryWithLease(ctx context.Context, id, token, summary string, through int64, replay *providerapi.Replay) error {
-	if token == "" {
-		return ErrBusy
+	_, err := s.write(ctx, id, token, logEvent{Summary: &logSummary{Text: summary, Through: through, Replay: replay}})
+	return err
+}
+
+func (s *Store) write(ctx context.Context, id, token string, event logEvent) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if held, ok := s.turns[id]; !ok || held.token != token {
+		return 0, ErrBusy
 	}
-	var raw []byte
-	if replay != nil {
-		var err error
-		raw, err = json.Marshal(replay)
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if s.memory != nil {
+		return s.memory[id].write(event)
+	}
+	return s.writeFile(ctx, id, event)
+}
+
+func (s *Store) Records(ctx context.Context, id string, after int64) ([]Record, error) {
+	unlock, err := s.readLock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if s.memory != nil {
+		item, err := s.getMemory(id)
 		if err != nil {
-			return err
+			return nil, err
 		}
+		return cloneRecords(item.records[min(max(after, 0), int64(len(item.records))):]), nil
 	}
-	return s.writeSession(ctx, id, &token, func(conn *sql.Conn, _ time.Time) error {
-		_, err := conn.ExecContext(ctx, `UPDATE chat_sessions SET summary=?,summary_through=?,summary_replay=? WHERE session_id=?`, summary, through, string(raw), id)
+	log, meta, err := s.fileView(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	defer log.Close()
+	return log.records(ctx, meta, after)
+}
+
+// PendingTailToolCalls stops at the first non-tool message and keeps results
+// scoped to that batch even if an older batch reused the same call IDs.
+func (s *Store) PendingTailToolCalls(ctx context.Context, id string, after int64) ([]providerapi.ToolCall, error) {
+	unlock, err := s.readLock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	seen := make(map[string]bool)
+	var pending []providerapi.ToolCall
+	visit := func(record Record, _, _ int64) bool {
+		message := record.Message
+		switch message.Role {
+		case providerapi.RoleTool:
+			seen[strings.TrimSpace(message.ToolCallID)] = true
+			return true
+		case providerapi.RoleAssistant:
+			for _, call := range message.ToolCalls {
+				key := strings.TrimSpace(call.ID)
+				if key != "" && !seen[key] {
+					pending = append(pending, call)
+					seen[key] = true
+				}
+			}
+		}
+		return false
+	}
+	if s.memory != nil {
+		item, err := s.getMemory(id)
+		if err != nil {
+			return nil, err
+		}
+		for i := len(item.records) - 1; i >= 0 && item.records[i].ID > after; i-- {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if !visit(item.records[i], 0, 0) {
+				break
+			}
+		}
+		return pending, nil
+	}
+	log, meta, err := s.fileView(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	defer log.Close()
+	if err := log.reverseMessages(ctx, log.end, meta.LastMessageID, max(after, 0), visit); err != nil {
+		return nil, err
+	}
+	return pending, nil
+}
+
+// PageBefore returns messages in ascending order. The returned cursor is
+// exclusive. A nonpositive cursor starts at the newest committed record.
+func (s *Store) PageBefore(ctx context.Context, id string, beforeOffset int64, limit int) ([]Record, int64, bool, error) {
+	if limit <= 0 {
+		return nil, 0, false, errors.New("page limit must be positive")
+	}
+	unlock, err := s.readLock(ctx)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	defer unlock()
+	if s.memory != nil {
+		item, err := s.getMemory(id)
+		if err != nil {
+			return nil, 0, false, err
+		}
+		return item.pageBefore(beforeOffset, limit)
+	}
+	log, meta, err := s.fileView(ctx, id)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	defer log.Close()
+	return log.pageBefore(ctx, meta.LastMessageID, beforeOffset, limit)
+}
+
+// Check validates the complete log and any published cache without modifying it.
+func (s *Store) Check(ctx context.Context) error {
+	unlock, err := s.readLock(ctx)
+	if err != nil {
 		return err
-	})
+	}
+	defer unlock()
+	if s.memory != nil {
+		return nil
+	}
+	return s.checkFiles(ctx)
+}
+
+func titleFromMessage(title string, message providerapi.Message) string {
+	if title == "" && message.Role == providerapi.RoleUser {
+		runes := []rune(message.Content)
+		return string(runes[:min(80, len(runes))])
+	}
+	return title
 }

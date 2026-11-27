@@ -1,15 +1,15 @@
 # 架构与上下文
 
-`ymz` 是唯一程序。CLI / TUI 在同一进程直接调用 `agent.Engine`。Engine 组合模型、工具和会话，并持有配置目录下唯一业务数据库 `core.db` 的连接。
+`ymz` 是唯一程序。CLI / TUI 在同一进程直接调用 `agent.Engine`。Engine 组合模型、工具和会话，默认使用 `<config>/sessions/` 保存对话，也支持通过 `OpenOptions.Ephemeral` 使用内存会话存储。
 
 ## 代码对应关系
 
 | 源码 | 职责 |
 | --- | --- |
 | [cmd/ymz](../../cmd/ymz/main.go) | CLI、配置目录、信号与 Engine 生命周期 |
-| [internal/tui](../../internal/tui/) | 输入、选择器、问答、消息呈现；不自行执行工具或连接数据库 |
+| [internal/tui](../../internal/tui/) | 输入、选择器、问答与消息呈现 |
 | [internal/agent](../../internal/agent/) | 装配、模型循环、可选功能、子会话与压缩 |
-| [internal/session](../../internal/session/store.go) | 会话、消息、摘要与租约 |
+| [internal/session](../../internal/session/store.go) | 会话、消息、摘要与独占会话锁 |
 | [internal/tools](../../internal/tools/) | 工具注册、模式检查、文件、shell、web |
 | [internal/providers](../../internal/providers/)、[pkg/providerapi](../../pkg/providerapi/) | 协议适配、统一消息、流事件、用量和错误 |
 | [internal/providerconfig](../../internal/providerconfig/) | 配置、密钥、角色、规则和模板 |
@@ -17,15 +17,14 @@
 | [internal/skillcatalog](../../internal/skillcatalog/catalog.go) | 技能发现与按需读取 |
 | [internal/mcp](../../internal/mcp/) | stdio、HTTP / SSE 客户端 |
 | [internal/modelcatalog](../../internal/modelcatalog/) | 内嵌模型元数据、缓存与显式刷新 |
-| [internal/store/sqlite](../../internal/store/sqlite/db.go)、[migrations/core](../../migrations/core/) | SQLite 生命周期与有序事务迁移 |
 | [internal/injectscan](../../internal/injectscan/scan.go)、[internal/platform/pathsecurity](../../internal/platform/pathsecurity/security.go) | 指令扫描、规则与技能路径检查 |
 | [internal/version](../../internal/version/version.go) | 构建版本信息 |
 
 ## 模块边界与可选能力
 
-Engine 的会话 Store 为私有成员，CLI / TUI 通过 Engine 管理会话。离线 sessions / db 管理命令按需打开短生命周期数据库，无需模型密钥。源码见[会话操作](../../internal/agent/sessions.go)。
+Engine 的会话 Store 为私有成员，CLI / TUI 通过 Engine 管理会话。`ymz sessions` 与 `ymz sessions check` 直接只读打开会话存储，无需模型密钥。源码见[会话操作](../../internal/agent/sessions.go)。
 
-[features.go](../../internal/agent/features.go)是显式装配入口；文件和 shell 是基础工具，其余能力分别装配。关闭开关不会删除数据或迁移历史，也不改变 plan 的执行限制。
+[features.go](../../internal/agent/features.go)是显式装配入口；文件和 shell 是基础工具，其余能力分别装配。关闭开关时仍保留已保存会话与 plan 的执行限制。
 
 | 能力 | 装配与边界 | 关闭后的行为 |
 | --- | --- | --- |
@@ -47,15 +46,15 @@ Engine 的会话 Store 为私有成员，CLI / TUI 通过 Engine 管理会话。
 
 必要主干也有职责边界，但不能删除后仍保持完整 Agent 功能：CLI / TUI 负责交互，Agent 负责用例编排，session 负责会话持久化，providers 负责模型通信，tools 负责执行。替换这些实现时必须保留调用方实际使用的契约；不为“可拆卸”引入动态模块系统或为每个类型预建接口。待实施的解耦步骤见[当前审核与优化待办](../backlog/current.md)。
 
-providers 不依赖 tools，tools 不依赖 providerconfig。session 负责会话 SQL，使用 Engine 打开的数据库。Agent 负责跨能力依赖的装配。web 子任务需要同时启用 task 和 web。网页搜索和提取使用有界 HTTP 请求。源码见 [HTTP 请求](../../internal/tools/http.go)。
+providers 不依赖 tools，tools 不依赖 providerconfig。session 负责会话文件、日志校验和独占锁。Agent 负责跨能力依赖的装配。web 子任务需要同时启用 task 和 web。网页搜索和提取使用有界 HTTP 请求。源码见 [HTTP 请求](../../internal/tools/http.go)。
 
 内部依赖在构造和装配时确定。必要校验保留在用户参数、配置、文件、进程和网络响应入口。配置开关见[配置说明](configuration.md)。
 
 ## 执行流程
 
-[主循环](../../internal/agent/loop.go)获取会话租约 → 恢复尾部工具结果 → 保存用户输入及排队纠偏 → 构建上下文 → 请求模型并检查终态 → 保存响应。只有响应完整且批次内调用 ID 唯一时才保存并执行工具调用。收到非完整终态或重复调用 ID 时，保存可展示的正文、思考及完成事件携带的用量，丢弃工具调用及原始回传块，再报告错误。终态响应入库成功后才发送 `assistant_end`。
+[主循环](../../internal/agent/loop.go)取得会话独占锁 → 恢复尾部工具结果 → 保存用户输入及排队纠偏 → 构建上下文 → 请求模型并检查终态 → 保存响应。只有响应完整且批次内调用 ID 唯一时才保存并执行工具调用。收到非完整终态或重复调用 ID 时，保存可展示的正文、思考及完成事件携带的用量，丢弃工具调用及原始回传块，再报告错误。终态响应保存成功后才发送 `assistant_end`。
 
-串行工具完成后立即入库，再开始下一个。连续独立 task 在本批次内并行，批次结束后按调用顺序保存。保存失败时停止派发后续调用，租约仍有效时尝试补写 `not_executed`，并返回保存错误。外部操作有独立的执行结果，恢复时缺少记录的结果标为 `outcome_unknown`。处理完工具调用和排队纠偏后完成本轮。
+串行工具完成后立即保存，再开始下一个。连续独立 task 在本批次内并行，批次结束后按调用顺序保存。保存失败时停止派发后续调用，仍持有会话锁时尝试补写 `not_executed`，并返回保存错误。外部操作有独立的执行结果，恢复时缺少记录的结果标为 `outcome_unknown`。处理完工具调用和排队纠偏后完成本轮。
 
 模式只有 agent / plan。Agent 按 OS 账户权限直接执行，无审批门；plan 在工具列表和执行入口都限制写入能力，仍保存会话、摘要并可联网。具体可用工具见[工具表](tools.md)，权限边界见 [SECURITY.md](../../SECURITY.md)。
 
@@ -63,22 +62,22 @@ providers 不依赖 tools，tools 不依赖 providerconfig。session 负责会�
 
 ## 上下文与压缩
 
-发给模型的顺序是系统前缀 → 已有摘要 → 摘要锚点之后的消息。运行开始读取规则、发现已启用的技能，并固定本轮系统前缀。工具定义按名称排序，消息从数据库按 ID 增量读取。本地 token 估算包含原始协议状态，只用于控制上下文。
+发给模型的顺序是系统前缀 → 已有摘要 → 摘要锚点之后的消息。运行开始读取规则、发现已启用的技能，并固定本轮系统前缀。工具定义按名称排序，消息按会话内 ID 增量读取。本地 token 估算包含原始协议状态，只用于控制上下文。
 
-上下文打包按原调用顺序配对工具结果，截短大段正文，按可节省的正文 token 估算清理较早工具输出，并在超预算时移除最早完整轮次。裁轮时按被移除内容递减估算量，确定范围后一次整理消息切片。保留系统前缀、前置原生压缩窗口和至少最后一轮，仍超限则报错。正文截断按提示文字预留预算，提示中的省略字符数对应实际删除数量。只改变模型视图，不删数据库消息。见[上下文打包](../../internal/contextpack/pack.go)。
+上下文打包按原调用顺序配对工具结果，截短大段正文，按可节省的正文 token 估算清理较早工具输出，并在超预算时移除最早完整轮次。裁轮时按被移除内容递减估算量，确定范围后一次整理消息切片。保留系统前缀、前置原生压缩窗口和至少最后一轮，仍超限则报错。正文截断按提示文字预留预算，提示中的省略字符数对应实际删除数量。完整记录仍保存在会话日志中。见[上下文打包](../../internal/contextpack/pack.go)。
 
 构建请求时，无正文和工具调用的历史 assistant 消息仅在当前 provider、协议和实际模型有可用回放块时发送。切换模型后的无效回放和 Anthropic 旧记录中的空文本块都按此规则跳过。
 
 [通用摘要压缩](../../internal/agent/compact.go)默认在估算量超过可用预算 75% 时触发，也可 `/compact [重点]` 手动执行。按 token 预算保留约三分之一可用窗口的近期消息，并只在完整工具批次之间切分。单个很长的用户轮次也能压缩。没有可分离的较早内容则跳过。采用 compact 角色，默认请求上限 2048 tokens、90 秒超时。非流式回复的终态完整且正文非空时写入摘要并推进锚点。
 
-Responses 模型显式开启 nativeCompaction 时优先使用原生压缩，请求前按原调用顺序配对工具结果，整个返回窗口保存到 summary_replay。收到租约错误或操作取消时结束，其余原生压缩错误回退通用摘要。原始签名和原生压缩窗口不做字符串裁剪。
+Responses 模型显式开启 nativeCompaction 时优先使用原生压缩，请求前按原调用顺序配对工具结果，整个返回窗口保存到 summary_replay。失去锁所有权或操作取消时结束，其余原生压缩错误回退通用摘要。原始签名和原生压缩窗口不做字符串裁剪。
 
-自动压缩遇到租约错误时结束本轮，其余错误继续基础打包。开启自动压缩时，模型报告上下文超限可尝试一次压缩后重试。关闭自动压缩不影响手动压缩和基础打包。
+自动压缩失去锁所有权时结束本轮，其余错误继续基础打包。开启自动压缩时，模型报告上下文超限可尝试一次压缩后重试。关闭自动压缩不影响手动压缩和基础打包。
 
 ## 错误与取消
 
 工具错误作为观察保存，供模型下一轮处理。provider 在未交付任何流事件前可进行有限重试，已输出的部分内容会在中断时保存。[StreamAccumulator](../../pkg/providerapi/provider.go)分别累积正文与思考增量，在完成或中断时读取字符串，使用后不复制累加器。主循环会话读写失败会结束本轮。CLI 输出写入失败会取消本轮并返回原始写入错误。
 
-取消会尝试为已保存工具批次补齐取消观察，终止 shell / 正在调用的 MCP stdio 进程树，等待请求取消回调及租约续期退出后释放租约。主循环与手动压缩都在[租约](../../internal/agent/lease.go)内补齐未归档尾批次缺失的工具结果。补写记录提示外部副作用未知，重试前需核查实际状态。Engine 退出时取消并等待全部运行、关闭复用的 MCP 连接，再关闭数据库。租约参数和持久化规则见[数据库](database.md)。
+取消会尝试为已保存工具批次补齐取消观察，终止 shell / 正在调用的 MCP stdio 进程树，结束本轮时释放会话锁。主循环与手动压缩都在持有[会话锁](../../internal/agent/lease.go)时补齐未归档尾批次缺失的工具结果。补写记录提示外部副作用未知，重试前需核查实际状态。Engine 退出时取消并等待全部运行、关闭复用的 MCP 连接，再关闭会话 Store。文件布局与锁的生命周期见[会话存储](database.md)。
 
 TUI 将子 task 事件与主回复分开显示，问题按队列处理，流式重绘最多每 50 毫秒合并一次。主调用、子任务和自动压缩通过事件上报 token 用量。手动 `/compact` 当前不回传用量事件。显示的用量以服务返回为准。源码见[执行与重试](../../internal/agent/execution.go)和 [MCP 生命周期](../../internal/agent/mcp.go)。

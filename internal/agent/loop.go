@@ -31,7 +31,7 @@ func (e *Engine) Run(ctx context.Context, id, input string, options RunOptions) 
 		return "", err
 	}
 	defer finish()
-	ctx, token, release, err := e.acquireSession(ctx, id)
+	token, release, err := e.acquireSession(ctx, id)
 	if err != nil {
 		return "", err
 	}

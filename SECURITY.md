@@ -2,7 +2,7 @@
 
 `agent` mode executes tools with the current OS account's filesystem, process and network access. Paths may be absolute and outside the launch directory. Shell commands and MCP servers run with that access; the application has no approval prompts, capability grants or workspace allowlist. Use an externally managed account or sandbox when OS isolation is required.
 
-`plan` blocks file writes, shell and MCP in both the tool list and the execution entry point. Child sessions inherit plan, explore children always use plan, and every child is a leaf. Plan saves conversations and summaries, may initialize or migrate the database, and can contact providers and enabled web services. See [tool registry](internal/tools/registry.go).
+`plan` blocks file writes, shell and MCP in both the tool list and the execution entry point. Child sessions inherit plan, explore children always use plan, and every child is a leaf. Plan saves conversations and summaries to the local session files and can contact providers and enabled web services. See [tool registry](internal/tools/registry.go).
 
 Disabled capabilities are omitted from the tool registry. The web switch governs built-in web tools and web child tasks. Shell and MCP networking follows OS permissions. See [configuration switches](docs/wiki/configuration.md).
 
@@ -10,7 +10,7 @@ Each tool call receives cancellation and a deadline. The [tool reference](docs/w
 
 Rules and skills are instruction text. Injection scanning and linked-file containment apply at their respective loading paths. Tool permissions are checked separately. Skill discovery bounds frontmatter reads to 1 MiB and scans the ID, name and description. Skill bodies and linked files also have a 1 MiB read limit. Suspicious phrases produce diagnostics, while invalid encoding and hidden control characters fail validation. Phrase scanning is not a security boundary. Remote pages and MCP responses are external task data.
 
-Conversation messages are stored in `core.db`. Provider requests include the context assembled by the engine. TUI diagnostics are appended to the configuration directory's `ymz.log`. Treat the configuration directory, conversation database and diagnostic output as private.
+Conversation messages and summaries are stored as plaintext under the configuration directory’s `sessions/`. Provider requests include the context assembled by the engine. TUI diagnostics are appended to `ymz.log` in the configuration directory. Treat the configuration directory, session files and diagnostic output as private.
 
 Keep keys in environment variables, the configuration directory's `env`, or referenced files. Do not commit secrets or runtime data. Configuration and credential resolution results, including failures for unused models, are fixed at startup; restart after changing them. `ymz config validate` checks the main model and enabled-feature dependencies, reports other unavailable models without printing resolved credentials, and does not validate remote authentication. Review tool errors and logs before sharing them because external services can include their own diagnostic text.
 

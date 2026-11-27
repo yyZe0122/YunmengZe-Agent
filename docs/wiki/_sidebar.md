@@ -9,5 +9,5 @@
 - **实现与维护**
   - [架构与上下文](/architecture.md)
   - [Provider 协议](/provider-protocols.md)
-  - [数据库](/database.md)
+  - [会话存储](/database.md)
   - [Wiki 使用与维护](/wiki.md)
