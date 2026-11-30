@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/mattn/go-isatty"
 	"github.com/yyZe0122/yunmengze-agent/internal/agent"
 	"github.com/yyZe0122/yunmengze-agent/internal/modelcatalog"
 	"github.com/yyZe0122/yunmengze-agent/internal/providerconfig"
@@ -43,7 +45,7 @@ func homeDir() (string, error) {
 
 const usage = `ymz — local coding agent
 
-  ymz [--mode agent|plan] [--model provider/model] [--session ID|--continue]
+  ymz [tui] [--mode agent|plan] [--model provider/model] [--session ID|--continue|--ephemeral]
   ymz run [same flags] [--json] "objective"
   ymz sessions
   ymz sessions check
@@ -70,6 +72,9 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 		_, err := fmt.Fprintf(out, "ymz %s (%s, %s)\n", version.Version, version.Commit, version.Date)
 		return err
 	}
+	if command == "tui" || command == "run" {
+		return runAgent(ctx, command, args, out, errOut, isTerminal)
+	}
 	dir, err := homeDir()
 	if err != nil {
 		return err
@@ -85,11 +90,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 		if len(args) != 1 || args[0] != "validate" {
 			return errors.New("usage: ymz config validate")
 		}
-		if _, err = providerconfig.EnsureConfig(dir); err != nil {
-			return err
-		}
-		modelcatalog.Init(dir)
-		snapshot, err := providerconfig.LoadSnapshot(dir)
+		snapshot, err := providerconfig.PrepareSnapshot(dir)
 		if err != nil {
 			return err
 		}
@@ -141,69 +142,143 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 			return err
 		}
 		return json.NewEncoder(out).Encode(items)
-	case "tui", "run":
 	default:
 		return fmt.Errorf("unknown command %q; use ymz help", command)
 	}
+}
+
+func isTerminal(file *os.File) bool {
+	fd := file.Fd()
+	return isatty.IsTerminal(fd) || isatty.IsCygwinTerminal(fd)
+}
+
+type agentRunOptions struct {
+	mode         session.Mode
+	explicitMode bool
+	modelRef     string
+	sessionID    string
+	resume       bool
+	ephemeral    bool
+	jsonMode     bool
+	objective    string
+}
+
+func parseAgentOptions(command string, args []string, errOut io.Writer) (agentRunOptions, error) {
+	options := agentRunOptions{mode: session.Agent}
 	flags := flag.NewFlagSet("ymz "+command, flag.ContinueOnError)
 	flags.SetOutput(errOut)
-	modeFlag := flags.String("mode", "agent", "agent or plan")
-	modelFlag := flags.String("model", "", "provider/model")
-	id := flags.String("session", "", "saved session ID")
-	resume := flags.Bool("continue", false, "continue the latest session in this workspace")
-	jsonMode := flags.Bool("json", false, "emit JSON events")
-	if err = flags.Parse(args); err != nil {
+	var valueErr error
+	rejectValue := func(err error) error {
+		// Keep the validation error verbatim and let the caller report it.
+		valueErr = err
+		flags.SetOutput(io.Discard)
 		return err
 	}
-	mode, err := session.ParseMode(*modeFlag)
+	flags.Func("mode", "agent or plan", func(value string) error {
+		mode, err := session.ParseMode(value)
+		if err != nil {
+			return rejectValue(err)
+		}
+		if strings.TrimSpace(value) == "" {
+			return rejectValue(errors.New("mode must be plan or agent"))
+		}
+		options.mode, options.explicitMode = mode, true
+		return nil
+	})
+	flags.Func("model", "provider/model", func(value string) error {
+		value = strings.TrimSpace(value)
+		if value != "" && (strings.HasPrefix(value, "-") || !providerconfig.ValidModelRef(value)) {
+			return rejectValue(errors.New("model must use provider/model format"))
+		}
+		options.modelRef = value
+		return nil
+	})
+	var explicitSession bool
+	flags.Func("session", "saved session ID", func(value string) error {
+		sessionID := strings.TrimSpace(value)
+		if sessionID == "" {
+			return rejectValue(errors.New("--session requires a non-empty session ID"))
+		}
+		if strings.HasPrefix(sessionID, "-") {
+			return rejectValue(errors.New("--session requires a session ID, not a flag"))
+		}
+		options.sessionID, explicitSession = sessionID, true
+		return nil
+	})
+	flags.BoolVar(&options.resume, "continue", false, "continue the latest session in this workspace")
+	flags.BoolVar(&options.ephemeral, "ephemeral", false, "keep sessions in memory and skip configuration and log writes")
+	flags.BoolVar(&options.jsonMode, "json", false, "emit JSON events")
+	if err := flags.Parse(args); err != nil {
+		if valueErr != nil {
+			return agentRunOptions{}, valueErr
+		}
+		return agentRunOptions{}, err
+	}
+	if options.ephemeral && (explicitSession || options.resume) {
+		return agentRunOptions{}, errors.New("--ephemeral cannot be used with --session or --continue")
+	}
+	if explicitSession && options.resume {
+		return agentRunOptions{}, errors.New("use only one of --session and --continue")
+	}
+	options.objective = strings.TrimSpace(strings.Join(flags.Args(), " "))
+	if command == "run" && options.objective == "" {
+		return agentRunOptions{}, errors.New("usage: ymz run [flags] objective")
+	}
+	if command == "tui" && flags.NArg() != 0 {
+		return agentRunOptions{}, errors.New("use ymz run for a command-line objective")
+	}
+	return options, nil
+}
+
+func runAgent(ctx context.Context, command string, args []string, out, errOut io.Writer, isTerminal func(*os.File) bool) error {
+	options, err := parseAgentOptions(command, args, errOut)
 	if err != nil {
 		return err
 	}
-	if *id != "" && *resume {
-		return errors.New("use only one of --session and --continue")
+	if command == "tui" {
+		output, ok := out.(*os.File)
+		if !ok || !isTerminal(os.Stdin) || !isTerminal(output) {
+			return errors.New("TUI requires an interactive terminal; use ymz run for scripts")
+		}
 	}
-	input := strings.TrimSpace(strings.Join(flags.Args(), " "))
-	if command == "run" && input == "" {
-		return errors.New("usage: ymz run [flags] objective")
+	dir, err := homeDir()
+	if err != nil {
+		return err
 	}
-	if command == "tui" && flags.NArg() != 0 {
-		return errors.New("use ymz run for a command-line objective")
+	cwd, err := os.Getwd()
+	if err != nil {
+		return err
 	}
-	engine, err := agent.Open(ctx, dir, cwd, agent.OpenOptions{})
+	engine, err := agent.Open(ctx, dir, cwd, agent.OpenOptions{Ephemeral: options.ephemeral})
 	if err != nil {
 		return err
 	}
 	defer engine.Close()
 	var s session.Session
-	if *resume {
+	mode, sessionID := options.mode, options.sessionID
+	if options.resume {
 		items, err := engine.ListSessions(ctx, cwd)
 		if err != nil {
 			return err
 		}
 		if len(items) > 0 {
-			*id = items[0].ID
+			sessionID = items[0].ID
 		}
 	}
-	explicitMode := false
-	flags.Visit(func(f *flag.Flag) {
-		if f.Name == "mode" {
-			explicitMode = true
-		}
-	})
-	if *id != "" {
-		s, err = engine.GetSession(ctx, *id)
+	if sessionID != "" {
+		s, err = engine.GetSession(ctx, sessionID)
 		if err != nil {
 			return err
 		}
 		if s.ParentID != "" {
 			return errors.New("child session must be resumed through task")
 		}
-		if !explicitMode {
+		if !options.explicitMode {
 			mode = s.Mode
 		}
 		model := s.Model
-		if *modelFlag != "" {
-			model = *modelFlag
+		if options.modelRef != "" {
+			model = options.modelRef
 		}
 		s.Mode = mode
 		if err = engine.SetModel(ctx, s, model); err != nil {
@@ -211,7 +286,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 		}
 		s.Model = model
 	}
-	ref := *modelFlag
+	ref := options.modelRef
 	if ref == "" {
 		ref = engine.Main
 	}
@@ -219,15 +294,9 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 		ref = s.Model
 	}
 	if command == "tui" {
-		logFile, err := os.OpenFile(filepath.Join(dir, "ymz.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-		if err != nil {
-			return err
-		}
-		defer logFile.Close()
-		previous := slog.Default()
-		slog.SetDefault(slog.New(slog.NewJSONHandler(logFile, nil)))
-		defer slog.SetDefault(previous)
-		return tui.Run(ctx, engine, s, mode, ref)
+		return withTUILogging(dir, options.ephemeral, func() error {
+			return tui.Run(ctx, engine, s, mode, ref)
+		})
 	}
 	if s.ID == "" {
 		s, err = engine.NewSession(ctx, mode, ref)
@@ -237,7 +306,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 	}
 
 	encoder := json.NewEncoder(out)
-	if *jsonMode {
+	if options.jsonMode {
 		if err = encoder.Encode(map[string]string{"type": "session", "id": s.ID}); err != nil {
 			return err
 		}
@@ -245,11 +314,11 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 	var writeErr error
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
-	_, err = engine.Run(runCtx, s.ID, input, agent.RunOptions{Emit: func(event agent.Event) {
+	_, err = engine.Run(runCtx, s.ID, options.objective, agent.RunOptions{Emit: func(event agent.Event) {
 		if writeErr != nil {
 			return
 		}
-		if *jsonMode {
+		if options.jsonMode {
 			writeErr = encoder.Encode(event)
 		} else if event.Type == "delta" && event.TaskID == "" {
 			_, writeErr = fmt.Fprint(out, event.Text)
@@ -265,7 +334,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 	if writeErr != nil {
 		return writeErr
 	}
-	if !*jsonMode {
+	if !options.jsonMode {
 		_, writeErr = fmt.Fprintln(out)
 	} else {
 		final := map[string]string{"type": "done", "session_id": s.ID}
@@ -278,4 +347,33 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 		return writeErr
 	}
 	return err
+}
+
+func withTUILogging(dir string, ephemeral bool, run func() error) error {
+	handler := slog.DiscardHandler
+	if ephemeral {
+		// Bubble Tea opens trace and panic logs independently of the Go loggers.
+		// Its command goroutines can outlive Run.
+		for _, key := range []string{"TEA_TRACE", "TEA_DEBUG"} {
+			if err := os.Unsetenv(key); err != nil {
+				return err
+			}
+		}
+	} else {
+		logFile, err := os.OpenFile(filepath.Join(dir, "ymz.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			return err
+		}
+		defer logFile.Close()
+		handler = slog.NewJSONHandler(logFile, nil)
+	}
+	previous := slog.Default()
+	prevLogOut, prevLogFlags := log.Writer(), log.Flags()
+	slog.SetDefault(slog.New(handler))
+	defer func() {
+		slog.SetDefault(previous)
+		log.SetOutput(prevLogOut)
+		log.SetFlags(prevLogFlags)
+	}()
+	return run()
 }

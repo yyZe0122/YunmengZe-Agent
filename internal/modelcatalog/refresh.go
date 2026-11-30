@@ -2,6 +2,7 @@ package modelcatalog
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -9,12 +10,22 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 )
 
 var errEmptyCatalog = errors.New("model catalog is empty")
 
 const defaultRefreshTimeout = 5 * time.Second
+
+// Count the embedded entries without building lookup indexes when a disk cache is available.
+var embedCount = sync.OnceValue(func() int {
+	var models map[string]struct{}
+	if err := json.Unmarshal(embeddedModels, &models); err != nil {
+		return 0
+	}
+	return len(models)
+})
 
 // Init loads ConfigDir/cache/models.dev.json when it has at least as many
 // models as the embed, else embed. Network is never used here; Refresh is explicit.
@@ -40,14 +51,6 @@ func Init(configDir string) {
 	}
 	swap(c)
 	slog.Info("model catalog loaded from cache", "component", "modelcatalog", "operation", "init", "result", "succeeded", "models", len(c.all))
-}
-
-func embedCount() int {
-	c, err := parse(embeddedModels)
-	if err != nil {
-		return 0
-	}
-	return len(c.all)
 }
 
 // Refresh fetches models.json and writes ConfigDir/cache when the body parses.

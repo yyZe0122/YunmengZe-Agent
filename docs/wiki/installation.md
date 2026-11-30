@@ -86,9 +86,11 @@ irm https://raw.githubusercontent.com/yyZe0122/YunmengZe-Agent/main/packaging/sc
 
 ## 首次启动
 
-1. 在工作目录运行 `ymz`，程序会在 `$YMZ_HOME` 或 `~/.yunmengze` 创建缺失的 `agent.json`、`env`、`AGENTS.md`。
+1. 在交互式终端的工作目录运行 `ymz`。没有交互式终端时，用 `ymz config validate` 初始化。程序会在 `$YMZ_HOME` 或 `~/.yunmengze` 创建缺失的 `agent.json`、`env`、`AGENTS.md`。
 2. 默认模型为 `deepseek1/deepseek-chat`。在生成的 env 中填写 `DEEPSEEK1_API_KEY`，或按[配置说明](configuration.md)更换 provider。缺少密钥时首次启动会报错，模板已生成。
-3. 执行 `ymz config validate` 检查本地配置与已启用功能的依赖，再运行 `ymz --mode plan`。该命令不验证远端认证。脚本使用 `ymz run "任务"`；TUI 需要交互式终端。
+3. 执行 `ymz config validate` 检查本地配置与已启用功能的依赖，再运行 `ymz --mode plan`。配置检查只在本地进行。脚本使用 `ymz run "任务"`，TUI 要求 stdin 和 stdout 都连接到终端。
+
+已有配置时，可用 `ymz tui --ephemeral` 或 `ymz run --ephemeral "任务"` 将会话保留在内存中，适用于只读配置目录。此模式要求已有 `agent.local.json` 或 `agent.json`，跳过模板和日志写入。见[命令用法](usage.md)。
 
 技能、子任务、网页和 MCP 默认开启，关闭对应开关会保留已有会话。启动时检查主模型及已启用功能所需的凭证。修改配置或密钥后需重启。MCP stdio 在启用并调用时需要对应服务程序。见[配置说明](configuration.md)。
 

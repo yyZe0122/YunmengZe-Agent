@@ -33,13 +33,17 @@ func validateModelRoles(config File) error {
 		if ref == "" {
 			continue
 		}
-		providerID, modelID, ok := strings.Cut(ref, "/")
-		providerID, modelID = strings.TrimSpace(providerID), strings.TrimSpace(modelID)
-		if !ok || providerID == "" || modelID == "" {
+		if !ValidModelRef(ref) {
 			return fmt.Errorf("models.%s must use provider/model format", role)
 		}
 	}
 	return nil
+}
+
+// ValidModelRef reports whether ref has a nonempty provider and model separated by the first slash.
+func ValidModelRef(ref string) bool {
+	providerID, modelID, ok := strings.Cut(ref, "/")
+	return ok && strings.TrimSpace(providerID) != "" && strings.TrimSpace(modelID) != ""
 }
 
 // lookupModel finds a model entry under provider.models (OpenCode-style).

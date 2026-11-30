@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+
+	"github.com/yyZe0122/yunmengze-agent/internal/modelcatalog"
 )
 
 // Snapshot is immutable for the Engine lifetime, including resolved secret values.
@@ -12,6 +14,7 @@ type Snapshot struct {
 	path           string
 	file           File
 	providerErrors map[string]error
+	resolutions    map[string]modelResolution
 	Chat           ChatConfig
 	MCP            MCPConfig
 	Main           string
@@ -19,17 +22,36 @@ type Snapshot struct {
 	Models         []ModelRef
 }
 
-func LoadSnapshot(dir string) (*Snapshot, error) {
-	if err := LoadEnvFromConfigDir(dir); err != nil {
+type modelResolution struct {
+	model *Resolved
+	err   error
+}
+
+// PrepareSnapshot creates missing templates and reuses the prepared config path and environment.
+func PrepareSnapshot(dir string) (*Snapshot, error) {
+	prepared, err := EnsureConfig(dir)
+	if err != nil {
 		return nil, err
 	}
+	return loadSnapshot(prepared.Path)
+}
+
+// LoadSnapshot loads existing configuration without creating files or directories.
+func LoadSnapshot(dir string) (*Snapshot, error) {
 	path, err := findConfigPath(dir)
 	if err != nil {
 		return nil, err
 	}
 	if path == "" {
-		return nil, errors.New("provider config not found")
+		return nil, fmt.Errorf("provider config not found in %s (expected %s or %s)", dir, LocalFilename, Filename)
 	}
+	if err := LoadEnvFromConfigDir(dir); err != nil {
+		return nil, err
+	}
+	return loadSnapshot(path)
+}
+
+func loadSnapshot(path string) (*Snapshot, error) {
 	file, err := decodeConfigFile(path)
 	if err != nil {
 		return nil, err
@@ -88,13 +110,17 @@ func LoadSnapshot(dir string) (*Snapshot, error) {
 			snapshot.MCP.Servers[name] = server
 		}
 	}
+	modelcatalog.Init(base)
 	snapshot.Models = collectModelRefs(file)
+	snapshot.resolutions = make(map[string]modelResolution, len(snapshot.Models))
 	for i, model := range snapshot.Models {
-		if _, err = snapshot.Resolve(model.ID); err != nil {
-			snapshot.Models[i].Unavailable = err.Error()
+		resolved, resolveErr := snapshot.resolve(model.ID)
+		snapshot.resolutions[model.ID] = modelResolution{model: resolved, err: resolveErr}
+		if resolveErr != nil {
+			snapshot.Models[i].Unavailable = resolveErr.Error()
 		}
 	}
-	if _, err = snapshot.Resolve(snapshot.Main); err != nil {
+	if err := snapshot.resolutions[snapshot.Main].err; err != nil {
 		return nil, fmt.Errorf("main model: %w", err)
 	}
 	for _, role := range []struct {
@@ -106,7 +132,7 @@ func LoadSnapshot(dir string) (*Snapshot, error) {
 		{RoleWeb, snapshot.Chat.TaskEnabled() && snapshot.Chat.WebEnabled()},
 	} {
 		if ref := snapshot.Roles[role.name]; role.enabled && ref != "" {
-			if _, err = snapshot.Resolve(ref); err != nil {
+			if err := snapshot.resolutions[ref].err; err != nil {
 				return nil, fmt.Errorf("models.%s: %w", role.name, err)
 			}
 		}
@@ -114,7 +140,19 @@ func LoadSnapshot(dir string) (*Snapshot, error) {
 	return snapshot, nil
 }
 func (s *Snapshot) Resolve(ref string) (*Resolved, error) {
-	provider, model, ok := strings.Cut(strings.TrimSpace(ref), "/")
+	ref = strings.TrimSpace(ref)
+	if result, ok := s.resolutions[ref]; ok {
+		if result.model == nil {
+			return nil, result.err
+		}
+		resolved := *result.model
+		return &resolved, result.err
+	}
+	return s.resolve(ref)
+}
+
+func (s *Snapshot) resolve(ref string) (*Resolved, error) {
+	provider, model, ok := strings.Cut(ref, "/")
 	provider, model = strings.TrimSpace(provider), strings.TrimSpace(model)
 	if !ok || provider == "" || model == "" {
 		return nil, errors.New("model must use provider/model format")

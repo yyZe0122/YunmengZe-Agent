@@ -79,14 +79,25 @@ func TestLookupDatedSuffixOnly(t *testing.T) {
 	}
 }
 
-func TestLookupEmbeddedDeepSeek(t *testing.T) {
+func TestLookupEmbeddedLimits(t *testing.T) {
 	loaded.Store(nil)
-	lim := Lookup("deepseek-v4-flash")
-	if lim.Context < 100_000 || lim.Output < 64_000 {
-		t.Fatalf("embedded lookup = %+v", lim)
+	t.Cleanup(func() { loaded.Store(nil) })
+	if got := len(current().all); got != 361 || embedCount() != got {
+		t.Fatalf("embedded model count = %d, cached count = %d; want 361", got, embedCount())
 	}
-	chat := Lookup("deepseek-chat")
-	if chat.Context < 100_000 {
-		t.Fatalf("deepseek-chat = %+v", chat)
+	for _, test := range []struct {
+		query string
+		want  Limits
+	}{
+		{"deepseek-v4-flash", Limits{Context: 1_000_000, Output: 384_000}},
+		{"deepseek-chat", Limits{Context: 1_000_000, Output: 384_000}},
+		{"openai/gpt-5.6-sol", Limits{Context: 1_050_000, Output: 128_000}},
+		{"claude-sonnet-5", Limits{Context: 1_000_000, Output: 128_000}},
+		{"trendyol/asure-12b", Limits{Context: 131_072, Output: 0}},
+		{"openai/gpt-image-1", Limits{Context: DefaultContextWindow, Output: DefaultMaxOutput}},
+	} {
+		if got := Lookup(test.query); got != test.want {
+			t.Errorf("%s limits = %+v, want %+v", test.query, got, test.want)
+		}
 	}
 }

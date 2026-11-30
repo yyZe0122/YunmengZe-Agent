@@ -9,7 +9,7 @@ A text-based coding agent for your terminal, written in Go. Explore a codebase, 
 - **Terminal workflow** — switch models, resume conversations, steer an active turn and answer questions without leaving the terminal.
 - **Two execution modes** — inspect and plan with `plan`, or let `agent` edit files and execute commands.
 - **Your choice of model** — connect OpenAI-compatible Chat Completions, Responses, Anthropic Messages or Gemini services, including compatible local endpoints.
-- **Local conversation storage** — Files hold session history and context summaries. Context compaction handles long tool runs.
+- **Local and ephemeral sessions** — Files hold conversation history and compacted context by default. Use `--ephemeral` to keep conversations in memory until exit.
 - **Optional capabilities** — load file-based skills and MCP servers, run up to two independent child tasks and search the web. Each capability can be disabled in configuration.
 - **One executable** — `ymz` runs on Windows, Linux and macOS; no separate service is needed.
 
@@ -78,7 +78,7 @@ See [installation](docs/wiki/installation.md) for updates, install locations and
 
 ## Quick start
 
-1. Run `ymz` once to create the configuration files in `~/.yunmengze` (`$env:USERPROFILE\.yunmengze` on Windows).
+1. Run `ymz` in an interactive terminal to create the configuration files in `~/.yunmengze` (`$env:USERPROFILE\.yunmengze` on Windows). For headless setup, run `ymz config validate`.
 2. Edit `agent.json` to select your provider and model, and add the API key to the `env` file. The generated example uses `deepseek1/deepseek-chat` and `DEEPSEEK1_API_KEY`; the first launch reports a missing key until it is set.
 3. Run `ymz config validate` to check local configuration, then start `ymz` from the project directory and enter a task. This check does not contact model services.
 
@@ -87,6 +87,7 @@ ymz
 ymz --mode plan
 ymz --continue
 ymz run --mode plan "Explain how this project is organized"
+ymz run --ephemeral --mode plan "Summarize the working tree"
 ymz run --json "Summarize the changes in this workspace"
 ```
 
@@ -121,7 +122,7 @@ Missing credential references block startup only for the main model or enabled c
 
 In the terminal UI, press **Tab** to switch modes while idle, **Ctrl+L** to choose a model, and **Ctrl+S** to resume a session. **Enter** sends a message or queues steering during a run; **Esc** cancels the turn. `/help` lists commands.
 
-For scripts, use `ymz run`. Put flags before the task text; `--json` emits one JSON event per line. See [CLI and TUI usage](docs/wiki/usage.md) for all commands and events, and [execution boundaries](SECURITY.md) for the scope of each mode.
+The TUI requires terminal input and output. For scripts, use `ymz run` and put flags before the task text. `--json` emits one JSON event per line. Resuming with `--session` requires a non-empty ID. Add `--ephemeral` to `run` or `tui` to use existing configuration and skip templates, session files and TUI logs, including Bubble Tea diagnostics. `--mode` still controls tool access. [CLI and TUI usage](docs/wiki/usage.md) · [Execution boundaries](SECURITY.md)
 
 ## Documentation
 

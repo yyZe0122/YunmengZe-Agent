@@ -9,7 +9,7 @@
 - **终端交互**：切换模型、恢复会话、运行中补充要求，并直接回答 Agent 的澄清问题。
 - **两种执行模式**：使用 `plan` 阅读和规划，使用 `agent` 修改文件、运行命令。
 - **自由选择模型**：支持 OpenAI 兼容 Chat Completions、Responses、Anthropic Messages 和 Gemini，也可连接兼容协议的本地服务。
-- **本地保存会话**：以文件保存对话与上下文摘要，支持长工具任务的上下文压缩。
+- **本地与临时会话**：默认将对话和压缩后的上下文保存在本地文件。使用 `--ephemeral` 时，会话只保留在本进程内存中，退出即释放。
 - **可选功能**包括文件技能、MCP 服务、子任务和网页搜索，均可通过配置单独关闭。最多并行执行两个独立子任务。
 - **单个可执行文件**：`ymz` 支持 Windows、Linux 和 macOS，无需单独启动后台服务。
 
@@ -78,7 +78,7 @@ Windows PowerShell：
 
 ## 快速开始
 
-1. 运行一次 `ymz`，在 `~/.yunmengze` 创建配置文件；Windows 对应 `$env:USERPROFILE\.yunmengze`。
+1. 在交互式终端运行 `ymz`，在 `~/.yunmengze` 创建配置文件，Windows 对应 `$env:USERPROFILE\.yunmengze`。无交互式终端时可用 `ymz config validate` 初始化。
 2. 编辑 `agent.json`，选择 provider 和模型，并在 `env` 文件中填写密钥。默认示例使用 `deepseek1/deepseek-chat` 和 `DEEPSEEK1_API_KEY`；密钥未填写时，首次启动会报缺少环境变量。
 3. 执行 `ymz config validate` 检查本地配置，再在项目目录启动 `ymz`，输入需要完成的任务。该检查不会请求模型服务。
 
@@ -87,6 +87,7 @@ ymz
 ymz --mode plan
 ymz --continue
 ymz run --mode plan "解释这个项目的结构"
+ymz run --ephemeral --mode plan "总结当前工作区的修改"
 ymz run --json "总结当前工作区的修改"
 ```
 
@@ -121,7 +122,7 @@ ymz run --json "总结当前工作区的修改"
 
 TUI 空闲时按 **Tab** 切换模式，**Ctrl+L** 选择模型，**Ctrl+S** 恢复会话。**Enter** 发送消息，运行中则排队补充要求；**Esc** 取消本轮。输入 `/help` 查看命令。
 
-脚本调用使用 `ymz run`，参数放在任务文本之前；`--json` 逐行输出 JSON 事件。完整命令和事件见 [CLI 与 TUI 使用说明](docs/wiki/usage.md)，模式的具体限制见[执行边界](SECURITY.md)。
+TUI 要求输入和输出都连接到终端。脚本调用使用 `ymz run`，参数放在任务文本之前，`--json` 逐行输出 JSON 事件。用 `--session` 续接时须提供非空 ID。`run` 和 `tui` 加 `--ephemeral` 可只读使用已有配置，跳过模板、会话文件和 TUI 日志写入，包括 Bubble Tea 的追踪和崩溃日志。工具权限继续由 `--mode` 控制。 [CLI 与 TUI 使用说明](docs/wiki/usage.md) · [执行边界](SECURITY.md)
 
 ## 文档
 

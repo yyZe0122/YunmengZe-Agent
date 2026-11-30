@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -15,7 +14,6 @@ import (
 	"charm.land/bubbles/v2/textarea"
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
-	"github.com/mattn/go-isatty"
 	"github.com/yyZe0122/yunmengze-agent/internal/agent"
 	"github.com/yyZe0122/yunmengze-agent/internal/session"
 	"github.com/yyZe0122/yunmengze-agent/pkg/providerapi"
@@ -74,9 +72,6 @@ type model struct {
 }
 
 func Run(ctx context.Context, e *agent.Engine, initial session.Session, mode session.Mode, ref string) error {
-	if !isatty.IsTerminal(os.Stdin.Fd()) && !isatty.IsCygwinTerminal(os.Stdin.Fd()) {
-		return errors.New("TUI requires an interactive terminal; use ymz run for scripts")
-	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var runs sync.WaitGroup

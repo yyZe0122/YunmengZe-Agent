@@ -45,7 +45,7 @@ func TestRefreshWritesCacheAndSwaps(t *testing.T) {
 	}
 }
 
-func TestInitPrefersCache(t *testing.T) {
+func TestInitPrefersLegacyFullCache(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, CacheDirName)
 	if err := os.MkdirAll(dir, 0o750); err != nil {
@@ -55,7 +55,11 @@ func TestInitPrefersCache(t *testing.T) {
 	if err := json.Unmarshal(embeddedModels, &doc); err != nil {
 		t.Fatal(err)
 	}
-	doc["lab/cached-only"] = json.RawMessage(`{"id":"lab/cached-only","limit":{"context":4242,"output":99}}`)
+	doc["lab/cached-only"] = json.RawMessage(`{
+		"id":"lab/cached-only", "name":"Cached Only", "description":"Legacy model metadata",
+		"modalities":{"input":["text"],"output":["text"]},
+		"limit":{"context":4242,"input":4000,"output":99}
+	}`)
 	raw, err := json.Marshal(doc)
 	if err != nil {
 		t.Fatal(err)
@@ -67,7 +71,7 @@ func TestInitPrefersCache(t *testing.T) {
 	Init(root)
 	t.Cleanup(func() { loaded.Store(nil) })
 	lim := Lookup("cached-only")
-	if lim.Context != 4242 {
+	if lim.Context != 4242 || lim.Output != 99 {
 		t.Fatalf("cache lookup = %+v", lim)
 	}
 }
@@ -88,7 +92,19 @@ func TestInitIgnoresSmallerCache(t *testing.T) {
 	if Lookup("tiny").Context == 7 {
 		t.Fatal("smaller cache must not override embed")
 	}
-	if Lookup("deepseek-v4-flash").Context < 100_000 {
+	if Lookup("deepseek-v4-flash") != (Limits{Context: 1_000_000, Output: 384_000}) {
 		t.Fatal("embed should remain after smaller cache")
+	}
+}
+
+func TestEmbedCountIsCached(t *testing.T) {
+	if got := embedCount(); got != 361 {
+		t.Fatalf("embedded count = %d, want 361", got)
+	}
+	original := embeddedModels
+	t.Cleanup(func() { embeddedModels = original })
+	embeddedModels = []byte(`{"lab/tiny":{"id":"lab/tiny","limit":{"context":7,"output":7}}}`)
+	if got := embedCount(); got != 361 {
+		t.Fatalf("embedded count was recalculated: got %d, want 361", got)
 	}
 }

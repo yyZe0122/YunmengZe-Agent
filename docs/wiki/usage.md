@@ -6,7 +6,7 @@
 
 | 命令 | 用途 |
 | --- | --- |
-| `ymz` / `ymz tui` | 打开终端界面 |
+| `ymz` / `ymz tui` | 打开交互式终端界面 |
 | `ymz run [参数] "任务"` | 执行一次用户轮次后退出 |
 | `ymz sessions` | JSON 数组列出启动目录的主会话，最近优先，最多 200 条 |
 | `ymz models [refresh]` | JSON 列出主模型、角色模型及 provider 目录模型，去重后按 ID 排序；refresh 先刷新模型元数据缓存 |
@@ -18,14 +18,17 @@
 
 会话列表和完整性检查为只读操作，无需模型凭证。会话目录缺失或为空时，列表输出 `[]`，检查通过。`ymz db check` 是检查命令的旧别名，弃用提示写入 stderr。`config validate` 不验证远端凭证、模型能力或逐个实例化适配器；主模型和已启用功能依赖通过时返回成功，其他不可用模型的原因写入 stderr。
 
-以下参数供默认 TUI、tui 和 run 使用，必须放在任务文本前；`--session` 与 `--continue` 互斥。
+TUI 要求 stdin 和 stdout 都连接到终端。任一被重定向到文件或管道时，TUI 会在初始化配置、打开会话或创建日志之前报错。脚本中使用 `ymz run`。
+
+以下参数供默认 TUI、tui 和 run 使用，必须放在任务文本前。`--session`、`--continue` 和 `--ephemeral` 只能选一个。
 
 | 参数 | 行为 |
 | --- | --- |
 | `--mode agent` / `--mode plan` | 新会话默认 agent；续接未显式指定时保留保存值 |
 | `--model provider/model` | 新会话默认配置的 model；续接未指定时保留保存值 |
-| `--session ID` | 续接指定主会话，使用其保存的工作目录 |
+| `--session ID` | 用非空 ID 续接指定主会话，使用其保存的工作目录 |
 | `--continue` | 续接启动目录最近的主会话，没有则新建 |
+| `--ephemeral` | 使用已有配置，将会话保存在进程内存中，退出时丢弃 |
 | `--json` | run 输出 JSON Lines；不改变 TUI 显示 |
 
 `--model` 只选择会话模型，不跳过全局启动快照检查；配置的主模型和已启用功能依赖仍须满足[启动条件](configuration.md)。
@@ -33,8 +36,11 @@
 ```sh
 ymz --mode plan
 ymz run --continue "继续分析配置加载过程"
-ymz run --json "更新 README 的安装步骤"
+ymz tui --ephemeral
+ymz run --ephemeral --mode plan --json "总结当前工作区的修改"
 ```
+
+`--ephemeral` 跳过配置模板初始化和 `ymz.log`。临时 TUI 启动前清除进程环境变量 `TEA_TRACE` 和 `TEA_DEBUG`，使它们在该进程余下的生命周期内保持未设置，避免 Bubble Tea 异步命令在 TUI 退出后仍写入日志。TUI 退出时仅恢复 Go 标准日志输出。工作区操作仍由 `--mode` 控制。TUI 可用 `/new` 新建会话，或在本进程的会话之间切换。 [会话存储](database.md#临时会话)
 
 run 的任务可使用技能或模板，如 `ymz run "/review 当前修改"`，不接受 TUI 内置管理命令。普通输出的正文在 stdout，工具开始提示、运行诊断（包括技能跳过原因）和错误在 stderr；失败返回非零退出码，Ctrl+C 取消，已保存消息保留。
 
@@ -66,11 +72,11 @@ run 的任务可使用技能或模板，如 `ymz run "/review 当前修改"`，�
 | `/help` | 帮助 |
 | `/quit`、`/q`、`/exit` | 取消当前运行并退出 |
 
-运行中只允许内置的 `/help`、`/new`、退出命令；技能与模板可作为纠偏排队。新会话首次发送时才保存，`/new` 不删旧会话；模型与模式保存到会话，不改全局配置。子会话不在选择器中，由父会话使用 task_id 续接。
+运行中只允许内置的 `/help`、`/new`、退出命令；技能与模板可作为纠偏排队。新会话首次发送时才创建，`/new` 不删旧会话；模型与模式保存到会话，不改全局配置。子会话不在选择器中，由父会话使用 task_id 续接。
 
 在 `<config>/AGENTS.md` 管理长期偏好和工作习惯，在 `<workspace>/.yunmengze/AGENTS.md` 管理项目专用规则。见[运行规则](skills.md#运行规则)。
 
-`ask_user` 只在 TUI 可用：↑↓ 选项，多选时空输入可按 Space 勾选，Enter 提交；手动文本优先，Esc 取消本轮；多个子任务问题排队。子任务进度独立显示，不混入主回复；文件编辑直接显示有界差异预览。运行诊断追加到 `<config>/ymz.log`，启动准备错误可能写入 stderr。
+`ask_user` 只在 TUI 可用：↑↓ 选项，多选时空输入可按 Space 勾选，Enter 提交；手动文本优先，Esc 取消本轮；多个子任务问题排队。子任务进度独立显示，不混入主回复；文件编辑直接显示有界差异预览。常规 TUI 将运行诊断追加到 `<config>/ymz.log`，临时 TUI 丢弃交互期间的日志。启动错误仍输出到 stderr。
 
 ## JSON 事件
 

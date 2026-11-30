@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"sync"
 
-	"github.com/yyZe0122/yunmengze-agent/internal/modelcatalog"
 	"github.com/yyZe0122/yunmengze-agent/internal/providerconfig"
 	"github.com/yyZe0122/yunmengze-agent/internal/providers"
 	"github.com/yyZe0122/yunmengze-agent/internal/session"
@@ -77,11 +76,12 @@ func Open(ctx context.Context, configDir, workspace string, options OpenOptions)
 	if err != nil {
 		return nil, err
 	}
-	if _, err = providerconfig.EnsureConfig(dir); err != nil {
-		return nil, err
+	var snapshot *providerconfig.Snapshot
+	if options.Ephemeral {
+		snapshot, err = providerconfig.LoadSnapshot(dir)
+	} else {
+		snapshot, err = providerconfig.PrepareSnapshot(dir)
 	}
-	modelcatalog.Init(dir)
-	snapshot, err := providerconfig.LoadSnapshot(dir)
 	if err != nil {
 		return nil, err
 	}

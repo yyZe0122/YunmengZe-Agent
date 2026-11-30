@@ -10,8 +10,23 @@ import (
 
 func TestSnapshotUsesConfigDirLocalFirst(t *testing.T) {
 	root := t.TempDir()
+	t.Setenv("YMZ_TEST_SNAPSHOT_KEY", "process-key")
+	t.Setenv("YMZ_TEST_SNAPSHOT_HEADER", "")
+	if err := os.WriteFile(filepath.Join(root, EnvFilename), []byte("YMZ_TEST_SNAPSHOT_KEY=file-key\nYMZ_TEST_SNAPSHOT_HEADER=file-header\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	writeConfig(t, filepath.Join(root, Filename), "user-provider/user-model", "https://user.example")
-	writeConfig(t, filepath.Join(root, LocalFilename), "deepseek/deepseek-v4-flash", "https://api.deepseek.com")
+	const config = `{
+		"model":"deepseek/deepseek-v4-flash",
+		"models":{"subagent":"deepseek/deepseek-v4-flash"},
+		"provider":{"deepseek":{"options":{
+			"baseURL":"https://local.example", "apiKey":"{env:YMZ_TEST_SNAPSHOT_KEY}",
+			"headers":{"X-Test":"{env:YMZ_TEST_SNAPSHOT_HEADER}"}
+		}}}
+	}`
+	if err := os.WriteFile(filepath.Join(root, LocalFilename), []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	snapshot, err := LoadSnapshot(root)
 	if err != nil {
 		t.Fatal(err)
@@ -28,6 +43,22 @@ func TestSnapshotUsesConfigDirLocalFirst(t *testing.T) {
 	}
 	if resolved.Source != filepath.Join(root, LocalFilename) {
 		t.Fatalf("source = %q", resolved.Source)
+	}
+	if resolved.APIKey != "process-key" || resolved.Headers["X-Test"] != "file-header" {
+		t.Fatalf("resolved credential references = %q, %q", resolved.APIKey, resolved.Headers["X-Test"])
+	}
+	if len(snapshot.Models) != 1 || len(snapshot.resolutions) != 1 {
+		t.Fatalf("resolved models = %+v, cached resolutions = %d", snapshot.Models, len(snapshot.resolutions))
+	}
+	if _, err := snapshot.Resolve("user-provider/user-model"); err == nil {
+		t.Fatal("local snapshot inherited the regular config")
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("read-only snapshot changed the config directory: %v", entries)
 	}
 }
 
@@ -364,6 +395,43 @@ func TestEnsureConfigWritesDefaultWhenEmpty(t *testing.T) {
 	created, err := EnsureAgentsFile(root)
 	if err != nil || created {
 		t.Fatalf("second ensure created=%v err=%v", created, err)
+	}
+}
+
+func TestPreparedSnapshotReusesConfigPathAndEnv(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("YMZ_TEST_PREPARED_KEY", "")
+	envPath := filepath.Join(root, EnvFilename)
+	if err := os.WriteFile(envPath, []byte("YMZ_TEST_PREPARED_KEY=prepared-key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const config = `{"model":"test/model","provider":{"test":{"options":{
+		"baseURL":"https://test.example", "apiKey":"{env:YMZ_TEST_PREPARED_KEY}"
+	}}}}`
+	if err := os.WriteFile(filepath.Join(root, Filename), []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := EnsureConfig(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(envPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(envPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeConfig(t, filepath.Join(root, LocalFilename), "other/model", "https://other.example")
+	snapshot, err := loadSnapshot(prepared.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := snapshot.Resolve(snapshot.Main)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolved.SelectionRef != "test/model" || resolved.APIKey != "prepared-key" {
+		t.Fatalf("prepared resolution = %q, %q", resolved.SelectionRef, resolved.APIKey)
 	}
 }
 
