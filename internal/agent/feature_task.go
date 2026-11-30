@@ -2,16 +2,19 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 
 	"github.com/yyZe0122/yunmengze-agent/internal/providerconfig"
 	"github.com/yyZe0122/yunmengze-agent/internal/session"
 	"github.com/yyZe0122/yunmengze-agent/internal/tools"
+	"github.com/yyZe0122/yunmengze-agent/pkg/providerapi"
 )
 
-func (e *Engine) registerTask(r *tools.Registry, s session.Session, options RunOptions) {
+func (e *Engine) registerTask(r *tools.Registry, s session.Session, options RunOptions, budget *runBudget) {
 	if !e.Config.TaskEnabled() {
 		return
 	}
@@ -81,17 +84,62 @@ func (e *Engine) registerTask(r *tools.Registry, s session.Session, options RunO
 		if options.Ask != nil {
 			childOptions.Ask = func(ctx context.Context, q Question) (string, error) { q.TaskID = child.ID; return options.Ask(ctx, q) }
 		}
-		text, runErr := e.Run(ctx, child.ID, a.Prompt, childOptions)
+		text, runErr := e.run(ctx, child.ID, a.Prompt, childOptions, budget)
+		runErr = runBudgetError(ctx, runErr)
 		status := "completed"
 		if runErr != nil {
 			status = runErr.Error()
 		}
 		options.emit(Event{Type: "task_end", TaskID: child.ID, Text: status})
-		result := map[string]string{"task_id": child.ID, "result": tools.BoundText(text, 10000)}
+		result := map[string]string{"result": text}
 		if runErr != nil {
-			result["error"] = tools.BoundText(runErr.Error(), 1000)
+			result["error"] = status
+		}
+		digestInput, _ := json.Marshal(result)
+		result["task_id"] = child.ID
+		result["result"] = tools.BoundText(text, 10000)
+		if runErr != nil {
+			result["error"] = tools.BoundText(status, 1000)
 		}
 		encoded, _ := json.Marshal(result)
-		return tools.Result{Text: string(encoded)}, nil
+		return tools.Result{Text: string(encoded), Failed: runErr != nil, Digest: sha256.Sum256(digestInput)}, nil
 	}})
+}
+
+func independentTask(call providerapi.ToolCall) bool {
+	if call.Name != "task" {
+		return false
+	}
+	var args struct {
+		Independent bool `json:"independent"`
+	}
+	return json.Unmarshal([]byte(call.Arguments), &args) == nil && args.Independent
+}
+
+// dispatchIndependentTasks returns the end of the consecutive group and the
+// first undispatched index. All dispatched calls have finished on return.
+func dispatchIndependentTasks(ctx context.Context, calls []providerapi.ToolCall, start int, run func(int)) (end, next int) {
+	end, next = start, start
+	for end < len(calls) && independentTask(calls[end]) {
+		end++
+	}
+	var group sync.WaitGroup
+	var mu sync.Mutex
+	for range min(2, end-start) {
+		group.Go(func() {
+			for {
+				mu.Lock()
+				if next == end || ctx.Err() != nil {
+					mu.Unlock()
+					return
+				}
+				index := next
+				next++
+				mu.Unlock()
+				run(index)
+			}
+		})
+	}
+	group.Wait()
+	return end, next
 }

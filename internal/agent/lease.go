@@ -9,6 +9,22 @@ import (
 	"github.com/yyZe0122/yunmengze-agent/pkg/providerapi"
 )
 
+func (e *Engine) acquireAndRecover(ctx context.Context, id string) (session.Session, string, func(), error) {
+	token, release, err := e.acquireSession(ctx, id)
+	if err != nil {
+		return session.Session{}, "", nil, err
+	}
+	s, err := e.store.Get(ctx, id)
+	if err == nil {
+		err = e.recoverToolResults(ctx, s, token)
+	}
+	if err != nil {
+		release()
+		return session.Session{}, "", nil, err
+	}
+	return s, token, release, nil
+}
+
 // acquireSession holds the turn lock for the full operation, including provider requests.
 func (e *Engine) acquireSession(ctx context.Context, id string) (string, func(), error) {
 	token, err := e.store.Acquire(ctx, id)

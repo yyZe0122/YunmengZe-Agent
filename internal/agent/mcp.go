@@ -96,8 +96,13 @@ func (e *Engine) registerMCP(r *tools.Registry) {
 			result, err := client.CallTool(ctx, a.Tool, a.Arguments)
 			if err != nil {
 				e.dropMCP(env.SessionID, name)
+				return nil, err
 			}
-			return result, err
+			var status struct {
+				IsError bool `json:"isError"`
+			}
+			_ = json.Unmarshal(result, &status)
+			return tools.JSONResult{Value: result, Failed: status.IsError}, nil
 		}})
 	}
 }

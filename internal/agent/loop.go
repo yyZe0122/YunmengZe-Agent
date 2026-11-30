@@ -17,7 +17,7 @@ import (
 	"github.com/yyZe0122/yunmengze-agent/pkg/providerapi"
 )
 
-func (e *Engine) Run(ctx context.Context, id, input string, options RunOptions) (string, error) {
+func (e *Engine) Run(ctx context.Context, id, input string, options RunOptions) (_ string, err error) {
 	emit := options.Emit
 	var emitMu sync.Mutex
 	if emit != nil {
@@ -31,18 +31,20 @@ func (e *Engine) Run(ctx context.Context, id, input string, options RunOptions) 
 		return "", err
 	}
 	defer finish()
-	token, release, err := e.acquireSession(ctx, id)
+	ctx, budget := newRunBudget(ctx, e.Config)
+	defer func() {
+		budget.finish()
+		err = runBudgetError(ctx, err)
+	}()
+	return e.run(ctx, id, input, options, budget)
+}
+
+func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, budget *runBudget) (string, error) {
+	s, token, release, err := e.acquireAndRecover(ctx, id)
 	if err != nil {
 		return "", err
 	}
 	defer release()
-	s, err := e.store.Get(ctx, id)
-	if err != nil {
-		return "", err
-	}
-	if err = e.recoverToolResults(ctx, s, token); err != nil {
-		return "", err
-	}
 	b, err := e.resolve(s.Model)
 	if err != nil {
 		return "", err
@@ -51,7 +53,7 @@ func (e *Engine) Run(ctx context.Context, id, input string, options RunOptions) 
 	for _, diagnostic := range diagnostics {
 		options.emit(Event{Type: "info", Text: "Skill skipped: " + diagnostic.Error()})
 	}
-	registry := e.registry(s, options, catalog)
+	registry := e.registry(s, options, catalog, budget)
 	input, err = e.expand(input, catalog)
 	if err != nil {
 		return "", err
@@ -66,35 +68,48 @@ func (e *Engine) Run(ctx context.Context, id, input string, options RunOptions) 
 	after := s.SummaryThrough
 	last := ""
 	overflowRetried := false
-	for step := 0; ; step++ {
+	repeats := repeatWindow{limit: e.Config.RepeatLimit}
+	if repeats.limit <= 0 {
+		repeats.limit = providerconfig.DefaultRepeatLimit
+	}
+	needsSteering := false
+	for {
 		if err = ctx.Err(); err != nil {
 			return last, err
 		}
-		if e.Config.MaxIterations > 0 && step >= e.Config.MaxIterations {
-			return last, fmt.Errorf("turn reached max_iterations=%d; send another message to continue", e.Config.MaxIterations)
-		}
 		for {
 			select {
+			case <-ctx.Done():
+				return last, ctx.Err()
 			case text, ok := <-options.Inbox:
 				if !ok {
 					options.Inbox = nil
 					continue
 				}
-				if strings.TrimSpace(text) != "" {
-					text, err = e.expand(text, catalog)
-					if err != nil {
-						return last, err
-					}
-					if _, err = e.store.AppendWithLease(ctx, id, token, providerapi.Message{Role: providerapi.RoleUser, Content: text}, providerapi.Usage{}); err != nil {
-						return last, err
-					}
-					options.emit(Event{Type: "steer", Text: text})
+				text, err = e.expand(text, catalog)
+				if err != nil {
+					return last, err
 				}
+				if strings.TrimSpace(text) == "" {
+					continue
+				}
+				if _, err = e.store.AppendWithLease(ctx, id, token, providerapi.Message{Role: providerapi.RoleUser, Content: text}, providerapi.Usage{}); err != nil {
+					return last, err
+				}
+				needsSteering = false
+				repeats.batches = repeats.batches[:0]
+				options.emit(Event{Type: "steer", Text: text})
 			default:
 				goto collected
 			}
 		}
 	collected:
+		if needsSteering {
+			return last, nil
+		}
+		if repeats.repeated(1) || repeats.repeated(2) {
+			return last, fmt.Errorf("turn stopped after repeated tool batches (repeat_limit=%d); send another message to continue", repeats.limit)
+		}
 		next, err := e.store.Records(ctx, id, after)
 		if err != nil {
 			return last, err
@@ -107,12 +122,12 @@ func (e *Engine) Run(ctx context.Context, id, input string, options RunOptions) 
 			records = records[1:]
 		}
 		messages := e.messages(s, records, prefix, b.config)
-		budget := contextpack.UsableWindow(b.config.ContextWindow, b.config.MaxTokens, 0) - contextpack.EstimateTools(defs)
-		if budget <= 0 {
+		window := contextpack.UsableWindow(b.config.ContextWindow, b.config.MaxTokens, 0) - contextpack.EstimateTools(defs)
+		if window <= 0 {
 			return last, errors.New("tool definitions exceed the model context window")
 		}
-		if e.Config.CompactionEnabled() && contextpack.EstimateMessages(messages) > budget*3/4 {
-			if changed, compactErr := e.compact(ctx, &s, token, records, "", options); errors.Is(compactErr, session.ErrBusy) {
+		if e.Config.CompactionEnabled() && contextpack.EstimateMessages(messages) > window*3/4 {
+			if changed, compactErr := e.compact(ctx, &s, token, records, "", options, budget); errors.Is(compactErr, session.ErrBusy) || isRunLimit(compactErr) {
 				return last, compactErr
 			} else if compactErr != nil {
 				options.emit(Event{Type: "info", Text: "Compaction failed: " + compactErr.Error()})
@@ -124,15 +139,18 @@ func (e *Engine) Run(ctx context.Context, id, input string, options RunOptions) 
 				options.emit(Event{Type: "info", Text: "Context compacted"})
 			}
 		}
-		packed := contextpack.Pack(messages, contextpack.PackOptions{Budget: budget})
+		packed := contextpack.Pack(messages, contextpack.PackOptions{Budget: window})
 		if packed.OverBudget {
 			return last, errors.New("current turn exceeds the model context window; use a model with a larger window")
+		}
+		if err := budget.claim(ctx); err != nil {
+			return last, err
 		}
 		response, partial, streamErr := e.stream(ctx, b, providerapi.CompletionRequest{Model: b.config.ModelID, Messages: packed.Messages, Tools: defs}, options)
 		if streamErr != nil {
 			if partial.Content == "" && partial.Thinking == "" && !overflowRetried && e.Config.CompactionEnabled() && providerapi.IsContextOverflow(streamErr) {
 				overflowRetried = true
-				if changed, ce := e.compact(ctx, &s, token, records, "", options); errors.Is(ce, session.ErrBusy) {
+				if changed, ce := e.compact(ctx, &s, token, records, "", options, budget); errors.Is(ce, session.ErrBusy) || isRunLimit(ce) {
 					return last, ce
 				} else if ce == nil && changed {
 					continue
@@ -186,17 +204,16 @@ func (e *Engine) Run(ctx context.Context, id, input string, options RunOptions) 
 		if terminalErr != nil {
 			return last, terminalErr
 		}
-		if err = e.executeTools(ctx, id, token, registry, env, assistant.ToolCalls, options); err != nil {
+		results, err := e.executeTools(ctx, id, token, registry, env, assistant.ToolCalls, options)
+		if err != nil {
 			return last, err
 		}
 		if ctx.Err() != nil {
 			return last, ctx.Err()
 		}
-		if len(assistant.ToolCalls) == 0 {
-			if options.Inbox != nil && len(options.Inbox) > 0 {
-				continue
-			}
-			return last, nil
+		needsSteering = len(assistant.ToolCalls) == 0
+		if !needsSteering {
+			repeats.add(toolBatchSignature(assistant.ToolCalls, results))
 		}
 	}
 }

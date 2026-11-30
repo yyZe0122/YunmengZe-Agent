@@ -5,6 +5,7 @@ package tools
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,10 +24,21 @@ type Env struct {
 	Progress  func(string)
 }
 
-// Result carries a tool's text without JSON encoding it again.
+// Result carries tool text and the pre-truncation outcome used for repeat detection.
 type Result struct {
-	Text string
+	Text   string
+	Failed bool
+	Digest [sha256.Size]byte
 }
+
+// JSONResult marks structured failures that still have a normal tool response body.
+type JSONResult struct {
+	Value  any
+	Failed bool
+	// outputDigest covers streamed output that Value may contain only in part.
+	outputDigest [sha256.Size]byte
+}
+
 type Handler func(context.Context, Env, json.RawMessage) (any, error)
 type Tool struct {
 	Name        string
@@ -89,8 +101,11 @@ func (r *Registry) Execute(ctx context.Context, env Env, name string, args json.
 	if err := validateArguments(args, t.Schema); err != nil {
 		return Result{}, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, r.Timeout)
-	defer cancel()
+	if name != "ask_user" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, r.Timeout)
+		defer cancel()
+	}
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
@@ -99,18 +114,29 @@ func (r *Registry) Execute(ctx context.Context, env Env, name string, args json.
 		return Result{}, err
 	}
 	if result, ok := value.(Result); ok {
+		if result.Digest == ([sha256.Size]byte{}) {
+			result.Digest = sha256.Sum256([]byte(result.Text))
+		}
 		result.Text = BoundText(result.Text, r.MaxOutput)
 		return result, nil
+	}
+	structured, ok := value.(JSONResult)
+	if ok {
+		value = structured.Value
 	}
 	b, err := json.Marshal(value)
 	if err != nil {
 		return Result{}, err
 	}
+	digest := sha256.Sum256(b)
+	if structured.outputDigest != ([sha256.Size]byte{}) {
+		digest = sha256.Sum256(append(digest[:], structured.outputDigest[:]...))
+	}
 	if len(b) > r.MaxOutput {
 		b, _ = json.Marshal(map[string]any{"truncated": true, "output": BoundText(string(b), r.MaxOutput/2-128)})
 	}
 
-	return Result{Text: string(b)}, nil
+	return Result{Text: string(b), Failed: structured.Failed, Digest: digest}, nil
 }
 
 // Validate the top-level contract before any effect. Concrete handlers validate

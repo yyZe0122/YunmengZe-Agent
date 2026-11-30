@@ -1,6 +1,6 @@
 # 工具
 
-模型工具的列表过滤和执行入口都检查模式。每次调用的外层超时为 10 分钟。文本结果最多 64000 字节，普通 JSON 超限时保留首尾并包裹 `truncated: true`。必填、未知字段和 null 在执行前校验。见 [Registry.Execute](../../internal/tools/registry.go)。
+模型工具的列表过滤和执行入口都检查模式。工具调用的外层超时为 10 分钟，`ask_user` 直接继承调用的取消与截止时间。文本结果最多 64000 字节，普通 JSON 超限时保留首尾并包裹 `truncated: true`。必填、未知字段和 null 在执行前校验。见 [Registry.Execute](../../internal/tools/registry.go)。
 
 可选能力按[配置开关](configuration.md)注册，禁用后执行入口也无法找到对应工具。RootOnly 元数据同时控制列表与执行入口，阻止子会话创建下一层任务。
 
@@ -37,7 +37,9 @@ HTTP 读取超限会返回明确错误，搜索响应必须完整。web_extract 
 | `ask_user` | `question`；（`options`、`multiple`） | 两者；仅 TUI | 非空问题，最多 12 选项，同步等待回答，多个子任务问题在 TUI 排队 |
 | `task` | `prompt`；（`kind`、`task_id`、`independent`） | 两者；task 启用且仅父会话可用 | 新建或续接叶子子会话，默认 kind=general |
 
-task 的 kind 可选 general / explore / web；关闭 web 后 schema 不提供 web，恢复已有 web 子会话也会明确拒绝。explore 固定 plan，其余继承父模式。续接只能使用当前父会话的 task_id，不能改 kind。同步返回 task_id、result 和可选 error；子会话消息独立保存，不能再调用 task。只有较大、目标独立、文件不重叠的任务才应设 independent=true。连续独立 task 最多两个并行，该批次结束后按调用顺序保存结果，再执行后续工具；普通串行工具完成后立即保存结果。保存失败时停止后续调用并尝试保存未执行原因。子结果文字最多 10000 字节，主 Agent 统一收尾。模型选择见[配置](configuration.md)。
+`ask_user` 开始等待时暂停共享的有效耗时计时，最后一个问题结束后恢复计时。根问题可等待超过 10 分钟，子问题受外层 `task` 的 10 分钟截止时间约束。Esc、Ctrl+C 和 Engine 关闭会取消等待。
+
+task 的 kind 可选 general / explore / web。关闭 web 后 schema 不提供 web，续接已有 web 子会话也会拒绝。explore 固定 plan，其余继承父模式。续接只能使用当前父会话的 task_id，kind 保持不变。同步返回 task_id、result 和可选 error。子会话是叶子，消息独立保存，消耗本轮共享预算。只有较大、目标独立、文件不重叠的任务才应设 independent=true。连续独立 task 最多两个并行，整段结束后按声明顺序保存，再执行后续工具。串行工具完成后立即保存。保存失败或取消时保留已执行项的真实结果，并为未派发项尝试补写 `not_executed`。子结果文字最多 10000 字节，主 Agent 统一收尾。模型选择见[配置](configuration.md)。
 
 源码见[装配入口](../../internal/agent/features.go)、[技能](../../internal/agent/feature_skills.go)和[子会话](../../internal/agent/feature_task.go)。
 

@@ -82,6 +82,7 @@ func loadSnapshot(path string) (*Snapshot, error) {
 		}
 		file.Provider[name] = provider
 	}
+	snapshot.Chat = defaultChatConfig()
 	if file.Chat != nil {
 		snapshot.Chat = *file.Chat
 	}

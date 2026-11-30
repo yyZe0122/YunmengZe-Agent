@@ -23,7 +23,7 @@
 | `model` | 新会话默认模型 `provider/model` |
 | `provider` | 按 ID 命名的连接与模型目录 |
 | `models` | 可选模型角色，见下表 |
-| `chat` | 压缩、技能、子任务、模板和网页设置 |
+| `chat` | 运行上限、压缩、技能、子任务、模板和网页设置 |
 | `mcp` | MCP 总开关与服务配置 |
 
 模型引用只按第一个 `/` 分隔：`router/vendor/model` 对应 provider `router`、模型 key `vendor/model`。provider 模型目录为空时透传模型段；非空时必须命中目录。
@@ -71,7 +71,9 @@
 
 | 字段 | 默认值 | 约束 |
 | --- | --- | --- |
-| `max_iterations` | `0` | 0 不限；1–256 限制单次提交的模型循环次数 |
+| `max_iterations` | `32` | 整数 0–256。显式 0 不限步数，正数限制本次提交共享的逻辑模型请求数 |
+| `max_duration` | `"30m"` | Go duration 字符串，范围 1 秒至 24 小时（含边界），如 `"1.5s"`、`"1m30s"`。TUI 问答等待时间从有效耗时中扣除 |
+| `repeat_limit` | `3` | 整数 2–8。相同工具批次连续达到此次数，或两个不同批次交替达到此对数，结束当前会话运行 |
 | `compaction.enabled` | `true` | 自动压缩和超限重试；不关闭基础打包与手动压缩 |
 | `skills.enabled` | `true` | 技能发现、工具、补全和 slash 展开；不关闭规则与 chat.commands |
 | `task.enabled` | `true` | 子任务工具和委派提示 |
@@ -81,6 +83,8 @@
 | `web.search` | `ddg` | `ddg`、`searxng`、`tavily` |
 | `web.searxng_url` | 空 | searxng 必填 HTTP(S) 基址，无 userinfo；末尾追加 `/search`，勿带尾斜杠或查询参数 |
 | `web.tavily_key` | 空 | tavily 必填密钥 |
+
+省略 `chat`、使用 `chat: null` 或省略单项时使用默认值。三个运行上限字段的显式 `null` 和错型值都会报错。每次用户提交新建预算，父会话、子任务和自动压缩共享。手动 `/compact` 独立运行。见[执行流程](architecture.md#执行流程)。
 
 关闭可选能力会跳过对应装配与工具注册。已有会话与迁移历史继续保留。
 

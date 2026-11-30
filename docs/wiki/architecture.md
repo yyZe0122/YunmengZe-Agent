@@ -29,17 +29,17 @@ Engine 的会话 Store 为私有成员，CLI / TUI 通过 Engine 管理会话。
 | 能力 | 装配与边界 | 关闭后的行为 |
 | --- | --- | --- |
 | 技能 | [feature_skills.go](../../internal/agent/feature_skills.go)；每次运行复用一次发现结果 | 不扫描目录、注册工具、提供补全或展开技能 |
-| 子任务 | [feature_task.go](../../internal/agent/feature_task.go)；并行规则仍属于 Agent | 不注册 task，不注入委派提示 |
+| 子任务 | 负责叶子会话与独立批次调度。[feature_task.go](../../internal/agent/feature_task.go) | 不注册 task，不注入委派提示 |
 | Web | [feature_web.go](../../internal/agent/feature_web.go)；工具只接收自身 WebConfig | 不注册搜索 / 提取，也不创建或恢复 web 子任务 |
 | MCP | [mcp.go](../../internal/agent/mcp.go)；按会话 / 服务缓存连接，由 Engine 统一关闭 | 不注册工具、不解析专用依赖或连接服务 |
 | 自动压缩 | [compact.go](../../internal/agent/compact.go)与主循环 | 不自动摘要或超限重试；手动压缩和基础打包仍可用 |
 
-启动开关控制初始化和注册。Engine 持有 MCP 连接并负责关闭，主循环引用技能目录和 task 提示，工具调度识别独立 task 批次。CLI / TUI 读取 Engine 暴露的配置、角色和模型目录。移除能力时需一并调整对应接入点。源码见 [Engine](../../internal/agent/engine.go)、[主循环](../../internal/agent/loop.go)和[工具调度](../../internal/agent/execution.go)。
+启动开关控制初始化和注册。Engine 持有 MCP 连接并负责关闭，主循环引用技能目录和 task 提示，执行器按声明顺序保存工具结果。CLI / TUI 读取 Engine 暴露的配置、角色和模型目录。移除能力时需一并调整对应接入点。源码见 [Engine](../../internal/agent/engine.go)、[主循环](../../internal/agent/loop.go)和[工具执行](../../internal/agent/execution.go)。
 
 | 从源码移除的能力 | 需要同步处理的接入点 | 保留的主干 |
 | --- | --- | --- |
 | 技能 | feature_skills、主循环目录与前缀、slash 展开和补全、skills 配置；[feature_skills.go](../../internal/agent/feature_skills.go)中的配置模板需与技能分开处理 | 运行规则、chat.commands、文件工具 |
-| 子任务 | feature_task、执行器独立批次调度、委派提示、subagent / web 角色依赖、子任务事件呈现 | 根会话运行与现有子会话数据 |
+| 子任务 | feature_task 及其执行入口、委派提示、subagent / web 角色依赖、子任务事件呈现 | 根会话运行与现有子会话数据 |
 | Web | feature_web、tools 中搜索 / 提取实现、web 配置、task 的 web kind | shell 和 MCP 各自的联网能力 |
 | MCP | agent/mcp、Engine 连接字段与关闭逻辑、internal/mcp、MCP 配置和引用值解析 | 本地工具注册与执行 |
 | 自动压缩 | 主循环触发条件、超限重试、对应配置和角色依赖判断 | 基础上下文打包；手动压缩仍需要 compact 实现和摘要存储 |
@@ -54,7 +54,11 @@ providers 不依赖 tools，tools 不依赖 providerconfig。session 负责会�
 
 [主循环](../../internal/agent/loop.go)取得会话独占锁 → 恢复尾部工具结果 → 保存用户输入及排队纠偏 → 构建上下文 → 请求模型并检查终态 → 保存响应。只有响应完整且批次内调用 ID 唯一时才保存并执行工具调用。收到非完整终态或重复调用 ID 时，保存可展示的正文、思考及完成事件携带的用量，丢弃工具调用及原始回传块，再报告错误。终态响应保存成功后才发送 `assistant_end`。
 
-串行工具完成后立即保存，再开始下一个。连续独立 task 在本批次内并行，批次结束后按调用顺序保存。保存失败时停止派发后续调用，仍持有会话锁时尝试补写 `not_executed`，并返回保存错误。外部操作有独立的执行结果，恢复时缺少记录的结果标为 `outcome_unknown`。处理完工具调用和排队纠偏后完成本轮。
+串行工具完成后立即保存，再开始下一个。连续独立 task 并行，整段回收后按调用顺序保存。保存失败或取消后停止新派发，持锁补写已执行项的结果及未派发项的 `not_executed`。补写每项限时 3 秒，失去锁所有权时立即停止写入。恢复时缺少记录的外部操作结果标为 `outcome_unknown`。
+
+根运行取锁前建立共享预算。父会话、新建子任务及本轮续接的子任务在每次逻辑模型请求前共同领一步，自动原生压缩、实际请求摘要回退和溢出后的重新推理也分别计步。传输重试只占用时间。有效耗时扣除全部 TUI 问答等待区间的并集，包含排队时间，期间其他子任务仍须领步。耗时到期主动取消整棵运行树，每次用户提交重新计量。[运行预算](../../internal/agent/budget.go)
+
+每次会话运行独立记录最近两倍 `repeat_limit` 个完整保存的工具批次签名。按调用声明顺序比较工具名、规范化参数及结果类别和摘要，结果变化算作进展。忽略调用 ID 和结果中新生成的 `task_id`，参数中的 `task_id` 参与比较。结果截断前识别 Go 错误、shell 非零退出、`task.error` 和 MCP `isError: true`。默认遇到三个相同批次或三对交替批次，即在下次请求前结束运行。已展开且保存的非空纠偏清空本会话的重复记录。子任务检测到重复时通过 `task.error` 返回原因。[重复检测](../../internal/agent/repeat.go)
 
 模式只有 agent / plan。Agent 按 OS 账户权限直接执行，无审批门；plan 在工具列表和执行入口都限制写入能力，仍保存会话、摘要并可联网。具体可用工具见[工具表](tools.md)，权限边界见 [SECURITY.md](../../SECURITY.md)。
 
@@ -72,7 +76,7 @@ providers 不依赖 tools，tools 不依赖 providerconfig。session 负责会�
 
 Responses 模型显式开启 nativeCompaction 时优先使用原生压缩，请求前按原调用顺序配对工具结果，整个返回窗口保存到 summary_replay。失去锁所有权或操作取消时结束，其余原生压缩错误回退通用摘要。原始签名和原生压缩窗口不做字符串裁剪。
 
-自动压缩失去锁所有权时结束本轮，其余错误继续基础打包。开启自动压缩时，模型报告上下文超限可尝试一次压缩后重试。关闭自动压缩不影响手动压缩和基础打包。
+自动压缩遇到运行预算上限或失去锁所有权时结束本轮，其他压缩错误仍可继续基础打包。开启自动压缩时，模型报告上下文超限可尝试一次压缩后重试。手动压缩独立于轮次预算，每次模型请求保留 90 秒期限。
 
 ## 错误与取消
 

@@ -99,6 +99,8 @@ Use `ymz models` to list the configured main model, role models and provider cat
 
 Put long-term preferences and work habits in the global `<config>/AGENTS.md` or the project-specific `<workspace>/.yunmengze/AGENTS.md`. See [runtime rules](docs/wiki/skills.md#运行规则).
 
+Each submission shares a budget of 32 model requests and 30 minutes of active time with its child tasks. Waiting for TUI answers pauses the time budget. The run also stops after three identical tool batches or three repetitions of an alternating pair. Configure these limits under [chat](docs/wiki/configuration.md#chat).
+
 The following switches default to `true`, including when omitted. Set a switch to `false` to disable that capability. Existing sessions remain stored.
 
 | Capability | Configuration key |

@@ -137,7 +137,7 @@
       }
     },
     "chat": {
-      "type": "object",
+      "type": ["object", "null"],
       "additionalProperties": false,
       "properties": {
         "compaction": {
@@ -154,7 +154,21 @@
         "max_iterations": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 256
+          "maximum": 256,
+          "default": 32,
+          "description": "Logical model requests per submission, shared with child tasks and automatic compaction. Zero disables the step limit."
+        },
+        "max_duration": {
+          "type": "string",
+          "default": "30m",
+          "description": "Go duration (for example 1.5s or 1m30s), inclusive range 1s to 24h. Time waiting for ask_user is excluded."
+        },
+        "repeat_limit": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 8,
+          "default": 3,
+          "description": "Stop after this many identical tool batches or repetitions of an alternating pair."
         },
         "commands": {
           "type": "object",

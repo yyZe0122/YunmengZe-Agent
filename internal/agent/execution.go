@@ -2,10 +2,10 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"io"
-	"sync"
 	"time"
 
 	"github.com/yyZe0122/yunmengze-agent/internal/session"
@@ -58,16 +58,7 @@ func (e *Engine) stream(ctx context.Context, b binding, request providerapi.Comp
 		}
 	}
 }
-func independent(call providerapi.ToolCall) bool {
-	if call.Name != "task" {
-		return false
-	}
-	var args struct {
-		Independent bool `json:"independent"`
-	}
-	return json.Unmarshal([]byte(call.Arguments), &args) == nil && args.Independent
-}
-func (e *Engine) executeTools(ctx context.Context, id, token string, registry *tools.Registry, env tools.Env, calls []providerapi.ToolCall, options RunOptions) error {
+func (e *Engine) executeTools(ctx context.Context, id, token string, registry *tools.Registry, env tools.Env, calls []providerapi.ToolCall, options RunOptions) ([]tools.Result, error) {
 	results := make([]tools.Result, len(calls))
 	run := func(index int) {
 		call := calls[index]
@@ -77,7 +68,7 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 		result, err := registry.Execute(ctx, callEnv, call.Name, json.RawMessage(call.Arguments))
 		if err != nil {
 			raw, _ := json.Marshal(map[string]string{"error": err.Error()})
-			result = tools.Result{Text: string(raw)}
+			result = tools.Result{Text: string(raw), Failed: true, Digest: sha256.Sum256(raw)}
 		}
 		results[index] = result
 		options.emit(Event{Type: "tool_end", Tool: call.Name, Text: result.Text})
@@ -91,43 +82,32 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 	}
 	var saveErrors []error
 	for i := 0; i < len(calls); {
-		end := i + 1
-		switch {
-		case len(saveErrors) > 0:
-			results[i] = tools.Result{Text: `{"error":"not_executed","status":"not_executed","detail":"not executed because a previous tool result could not be saved"}`}
-		case !independent(calls[i]):
-			run(i)
-		default:
-			for end < len(calls) && independent(calls[end]) {
-				end++
+		end, next := i+1, i
+		if len(saveErrors) == 0 && ctx.Err() == nil {
+			if groupEnd, groupNext := dispatchIndependentTasks(ctx, calls, i, run); groupEnd > i {
+				end, next = groupEnd, groupNext
+			} else if ctx.Err() == nil {
+				run(i)
+				next = end
 			}
-			jobs := make(chan int)
-			var group sync.WaitGroup
-			for worker := 0; worker < min(2, end-i); worker++ {
-				group.Add(1)
-				go func() {
-					defer group.Done()
-					for index := range jobs {
-						run(index)
-					}
-				}()
-			}
-			for index := i; index < end; index++ {
-				jobs <- index
-			}
-			close(jobs)
-			group.Wait()
 		}
 		// Save in call order before running more tools.
 		for index := i; index < end; index++ {
+			if index >= next {
+				text := `{"error":"not_executed","status":"not_executed","detail":"not executed because the turn was canceled"}`
+				if len(saveErrors) > 0 {
+					text = `{"error":"not_executed","status":"not_executed","detail":"not executed because a previous tool result could not be saved"}`
+				}
+				results[index] = tools.Result{Text: text}
+			}
 			if err := save(index); err != nil {
 				saveErrors = append(saveErrors, err)
 				if errors.Is(err, session.ErrBusy) {
-					return errors.Join(saveErrors...)
+					return nil, errors.Join(saveErrors...)
 				}
 			}
 		}
 		i = end
 	}
-	return errors.Join(saveErrors...)
+	return results, errors.Join(saveErrors...)
 }

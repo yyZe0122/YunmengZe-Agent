@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestSnapshotUsesConfigDirLocalFirst(t *testing.T) {
@@ -625,6 +626,86 @@ func TestSnapshotChatWeb(t *testing.T) {
 	if _, err := LoadSnapshot(root); err == nil {
 		t.Fatal("expected unknown backend")
 	}
+}
+
+func TestSnapshotChatRunLimitDefaultsAndBounds(t *testing.T) {
+	const base = `{"model":"test/model","provider":{"test":{"options":{"baseURL":"http://127.0.0.1"}}}`
+	for _, test := range []struct {
+		name, fields string
+		iterations   int
+		duration     time.Duration
+		repeat       int
+	}{
+		{"missing chat", "", 32, 30 * time.Minute, 3},
+		{"empty chat", `,"chat":{}`, 32, 30 * time.Minute, 3},
+		{"null chat", `,"chat":null`, 32, 30 * time.Minute, 3},
+		{"missing iterations", `,"chat":{"max_duration":"1.5s","repeat_limit":2}`, 32, 1500 * time.Millisecond, 2},
+		{"missing duration", `,"chat":{"max_iterations":0,"repeat_limit":8}`, 0, 30 * time.Minute, 8},
+		{"missing repeat limit", `,"chat":{"max_iterations":256,"max_duration":"24h"}`, 256, 24 * time.Hour, 3},
+		{"minimum duration", `,"chat":{"max_duration":"1s"}`, 32, time.Second, 3},
+		{"compound duration", `,"chat":{"max_duration":"1m30s"}`, 32, 90 * time.Second, 3},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, Filename), []byte(base+test.fields+"}"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			snapshot, err := LoadSnapshot(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := snapshot.Chat
+			if got.MaxIterations != test.iterations || got.MaxDuration != test.duration || got.RepeatLimit != test.repeat {
+				t.Fatalf("chat limits = %d, %s, %d; want %d, %s, %d", got.MaxIterations, got.MaxDuration, got.RepeatLimit, test.iterations, test.duration, test.repeat)
+			}
+		})
+	}
+}
+
+func TestSnapshotRejectsInvalidChatRunLimits(t *testing.T) {
+	const base = `{"model":"test/model","provider":{"test":{"options":{"baseURL":"http://127.0.0.1"}}}`
+	for _, test := range []struct{ fields, want string }{
+		{`,"chat":{"max_iterations":-1}`, "max_iterations"},
+		{`,"chat":{"max_iterations":257}`, "max_iterations"},
+		{`,"chat":{"max_iterations":null}`, "max_iterations"},
+		{`,"chat":{"max_iterations":"32"}`, "max_iterations"},
+		{`,"chat":{"max_iterations":1.5}`, "max_iterations"},
+		{`,"chat":{"max_iterations":null,"max_iterations":32}`, "max_iterations"},
+		{`,"chat":{"max_duration":"999ms"}`, "max_duration"},
+		{`,"chat":{"max_duration":"24h1ns"}`, "max_duration"},
+		{`,"chat":{"max_duration":1000000000}`, "max_duration"},
+		{`,"chat":{"max_duration":""}`, "max_duration"},
+		{`,"chat":{"max_duration":"-1s"}`, "max_duration"},
+		{`,"chat":{"max_duration":"9999999999999999999999h"}`, "max_duration"},
+		{`,"chat":{"max_duration":null}`, "max_duration"},
+		{`,"chat":{"max_duration":false}`, "max_duration"},
+		{`,"chat":{"repeat_limit":1}`, "repeat_limit"},
+		{`,"chat":{"repeat_limit":9}`, "repeat_limit"},
+		{`,"chat":{"repeat_limit":null}`, "repeat_limit"},
+		{`,"chat":{"repeat_limit":[]}`, "repeat_limit"},
+		{`,"chat":{"unknown":1}`, `unknown field "unknown"`},
+		{`,"chat":{"skills":{"unknown":1}}`, `unknown field "unknown"`},
+		{`,"unknown":1`, `unknown field "unknown"`},
+	} {
+		t.Run(test.fields, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, Filename), []byte(base+test.fields+"}"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := LoadSnapshot(dir); err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("LoadSnapshot = %v; want %q", err, test.want)
+			}
+		})
+	}
+	t.Run("trailing value", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, Filename), []byte(base+`,"chat":{}} {}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadSnapshot(dir); err == nil || !strings.Contains(err.Error(), "multiple JSON values") {
+			t.Fatalf("LoadSnapshot = %v", err)
+		}
+	})
 }
 
 func TestSnapshotModelRolesAndValidation(t *testing.T) {

@@ -17,7 +17,6 @@
 | [TUI](../../internal/tui/commands.go) | 将技能命令的呈现与处理集中到对应文件 | 保留公共输入状态机，不为单个前端引入接口体系。 |
 | [TUI 会话恢复](../../internal/tui/tui.go) | 用 `Store.PageBefore` 先加载最近一页，上翻时增量加载旧消息 | 保留消息、思考和工具结果的显示顺序及折叠行为。 |
 | [Agent 装配](../../internal/agent/engine.go)、[主循环](../../internal/agent/loop.go) | 收拢可选能力的初始化、提示、运行结束与关闭接入点 | 使用具体结构体和显式调用；保留执行、持久化和压缩顺序。 |
-| [task 调度](../../internal/agent/execution.go) | 将独立批次识别与调度集中到 task 能力的实现文件 | 保留叶子子会话、模式继承、最多两个独立任务并行和结果保存顺序。 |
 | [模板与技能展开](../../internal/agent/feature_skills.go) | 分开公共配置模板与技能展开 | 移除技能后仍可使用 chat.commands 和运行规则，关闭技能不扫描目录。 |
 | [上下文统计](../../internal/contextpack/pack.go) | 将 DroppedMessages 的名称与“删除轮次”的实际统计单位统一 | 需同步现有调用和相关断言；测试文件修改另行确认。 |
 | [Provider 传输](../../internal/providers/) | 评估 SSE 读取机制中可直接共享的部分 | 只归并相同机制，保留各协议的事件、错误、缓存用量、思考签名、消息回放和兼容回退行为。 |

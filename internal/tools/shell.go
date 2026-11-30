@@ -2,8 +2,10 @@ package tools
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"hash"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -13,6 +15,7 @@ import (
 
 type limitedOutput struct {
 	mu           sync.Mutex
+	digest       hash.Hash
 	head, tail   []byte
 	total        int
 	progress     func(string)
@@ -23,6 +26,7 @@ func (w *limitedOutput) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	n := len(p)
+	w.digest.Write(p)
 	w.total += n
 	if len(w.head) < 24000 {
 		keep := min(24000-len(w.head), len(p))
@@ -83,24 +87,29 @@ func runShell(ctx context.Context, e Env, raw json.RawMessage) (any, error) {
 	}
 	cmd.Dir = e.Workspace
 	prepareCommand(cmd)
-	output := limitedOutput{progress: e.Progress}
+	output := limitedOutput{digest: sha256.New(), progress: e.Progress}
 	cmd.Stdout = &output
 	cmd.Stderr = &output
 	err := cmd.Run()
+	ctxErr := ctx.Err()
 	code := 0
 	if err != nil {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) {
 			code = exit.ExitCode()
-		} else if ctx.Err() == nil {
+		} else if ctxErr == nil {
 			return nil, err
 		} else {
 			code = -1
 		}
 	}
 	result := map[string]any{"output": output.text(), "exit_code": code, "truncated": output.total > 48000}
-	if ctx.Err() != nil {
-		result["error"] = ctx.Err().Error()
+	if ctxErr != nil {
+		result["error"] = ctxErr.Error()
 	}
-	return result, nil
+	return JSONResult{
+		Value:        result,
+		Failed:       code != 0 || ctxErr != nil,
+		outputDigest: [sha256.Size]byte(output.digest.Sum(nil)),
+	}, nil
 }

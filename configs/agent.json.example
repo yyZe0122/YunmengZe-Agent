@@ -17,6 +17,9 @@
     }
   },
   "chat": {
+    "max_iterations": 32,
+    "max_duration": "30m",
+    "repeat_limit": 3,
     "compaction": {
       "enabled": true
     },

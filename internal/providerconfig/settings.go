@@ -1,19 +1,114 @@
 package providerconfig
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 )
 
-// ChatConfig contains only settings used by the local agent.
+const (
+	defaultMaxIterations = 32
+	DefaultMaxDuration   = 30 * time.Minute
+	DefaultRepeatLimit   = 3
+)
+
+// ChatConfig holds the local agent's run limits and feature settings.
 type ChatConfig struct {
 	Compaction    *ChatCompactionConfig        `json:"compaction,omitempty"`
-	MaxIterations int                          `json:"max_iterations,omitempty"`
+	MaxIterations int                          `json:"max_iterations"`
+	MaxDuration   time.Duration                `json:"max_duration"`
+	RepeatLimit   int                          `json:"repeat_limit"`
 	Commands      map[string]ChatCommandConfig `json:"commands,omitempty"`
 	Web           *ChatWebConfig               `json:"web,omitempty"`
 	Skills        *ChatFeatureConfig           `json:"skills,omitempty"`
 	Task          *ChatFeatureConfig           `json:"task,omitempty"`
 }
+
+func defaultChatConfig() ChatConfig {
+	return ChatConfig{MaxIterations: defaultMaxIterations, MaxDuration: DefaultMaxDuration, RepeatLimit: DefaultRepeatLimit}
+}
+
+type chatConfigFields ChatConfig
+
+type chatConfigJSON struct {
+	*chatConfigFields
+	MaxIterations chatIterations `json:"max_iterations"`
+	MaxDuration   chatDuration   `json:"max_duration,omitempty"`
+	RepeatLimit   chatRepeat     `json:"repeat_limit,omitempty"`
+}
+
+func (c *ChatConfig) UnmarshalJSON(data []byte) error {
+	next := defaultChatConfig()
+	wire := chatConfigJSON{
+		chatConfigFields: (*chatConfigFields)(&next),
+		MaxIterations:    chatIterations(next.MaxIterations),
+		MaxDuration:      chatDuration(next.MaxDuration),
+		RepeatLimit:      chatRepeat(next.RepeatLimit),
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&wire); err != nil {
+		return err
+	}
+	if err := requireEOF(decoder); err != nil {
+		return err
+	}
+	next.MaxIterations = int(wire.MaxIterations)
+	next.MaxDuration = time.Duration(wire.MaxDuration)
+	next.RepeatLimit = int(wire.RepeatLimit)
+	*c = next
+	return nil
+}
+
+func (c ChatConfig) MarshalJSON() ([]byte, error) {
+	return json.Marshal(chatConfigJSON{
+		chatConfigFields: (*chatConfigFields)(&c),
+		MaxIterations:    chatIterations(c.MaxIterations),
+		MaxDuration:      chatDuration(c.MaxDuration),
+		RepeatLimit:      chatRepeat(c.RepeatLimit),
+	})
+}
+
+type chatIterations int
+type chatDuration time.Duration
+type chatRepeat int
+
+func (n *chatIterations) UnmarshalJSON(data []byte) error {
+	return decodeChatInt(data, "max_iterations", (*int)(n), 0, 256)
+}
+
+func (n *chatRepeat) UnmarshalJSON(data []byte) error {
+	return decodeChatInt(data, "repeat_limit", (*int)(n), 2, 8)
+}
+
+func decodeChatInt(data []byte, name string, target *int, low, high int) error {
+	var value *int
+	if err := json.Unmarshal(data, &value); err != nil || value == nil || *value < low || *value > high {
+		return fmt.Errorf("chat.%s must be an integer in %d..%d", name, low, high)
+	}
+	*target = *value
+	return nil
+}
+
+func (d *chatDuration) UnmarshalJSON(data []byte) error {
+	var value *string
+	if err := json.Unmarshal(data, &value); err != nil || value == nil {
+		return fmt.Errorf("chat.max_duration must be a Go duration string")
+	}
+	duration, err := time.ParseDuration(*value)
+	if err != nil || duration < time.Second || duration > 24*time.Hour {
+		return fmt.Errorf("chat.max_duration must be a Go duration in 1s..24h")
+	}
+	*d = chatDuration(duration)
+	return nil
+}
+
+func (d chatDuration) MarshalJSON() ([]byte, error) {
+	return json.Marshal(time.Duration(d).String())
+}
+
 type ChatFeatureConfig struct {
 	Enabled *bool `json:"enabled,omitempty"`
 }
@@ -53,9 +148,6 @@ func (c ChatConfig) WebSearchBackend() string {
 	return strings.ToLower(strings.TrimSpace(c.Web.Search))
 }
 func (c ChatConfig) validate() error {
-	if c.MaxIterations < 0 || c.MaxIterations > 256 {
-		return fmt.Errorf("chat.max_iterations must be 0..256")
-	}
 	if err := validateChatCommands(c.Commands); err != nil {
 		return err
 	}

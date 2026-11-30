@@ -246,7 +246,7 @@ func TestExecuteToolsMarksSkippedCallsNotExecuted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = engine.executeTools(ctx, s.ID, token, registry, tools.Env{}, calls, RunOptions{})
+	_, err = engine.executeTools(ctx, s.ID, token, registry, tools.Env{}, calls, RunOptions{})
 	release()
 	if err == nil || !strings.Contains(err.Error(), "test result save failure") {
 		t.Fatalf("executeTools error = %v", err)
@@ -391,8 +391,15 @@ func TestEngineRejectsStaleLeaseWrites(t *testing.T) {
 		cancel()
 		return "late result", nil
 	}})
-	if err := engine.executeTools(ctx, s.ID, oldToken, registry, tools.Env{}, calls, RunOptions{}); !errors.Is(err, session.ErrBusy) || executed != 1 {
-		t.Fatalf("tool execution = %v, dispatched %d calls", err, executed)
+	saves := 0
+	engine.appendToolResult = func(ctx context.Context, id, token string, msg providerapi.Message, usage providerapi.Usage) (int64, error) {
+		saves++
+		return engine.store.AppendWithLease(ctx, id, token, msg, usage)
+	}
+	_, err = engine.executeTools(ctx, s.ID, oldToken, registry, tools.Env{}, calls, RunOptions{})
+	engine.appendToolResult = engine.store.AppendWithLease
+	if !errors.Is(err, session.ErrBusy) || executed != 1 || saves != 1 {
+		t.Fatalf("tool execution = %v, dispatched %d calls and tried %d writes", err, executed, saves)
 	}
 	if err := engine.recoverToolResults(t.Context(), s, oldToken); !errors.Is(err, session.ErrBusy) {
 		t.Fatalf("stale recovery = %v", err)
@@ -698,6 +705,11 @@ func newTestEngine(t *testing.T, b binding) (*Engine, session.Session) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return newTestEngineWithStore(t, b, dir, store)
+}
+
+func newTestEngineWithStore(t *testing.T, b binding, dir string, store *session.Store) (*Engine, session.Session) {
+	t.Helper()
 	life, cancel := context.WithCancel(t.Context())
 	off := false
 	disabled := &providerconfig.ChatFeatureConfig{Enabled: &off}
