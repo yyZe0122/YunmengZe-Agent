@@ -119,7 +119,8 @@ func (p *Provider) Complete(ctx context.Context, request providerapi.CompletionR
 	if len(decoded.Choices) == 0 {
 		return providerapi.CompletionResponse{}, p.protocol(errors.New("response has no choices"))
 	}
-	choice, err := decoded.primaryChoice()
+	var identity choiceIdentity
+	choice, err := identity.primaryChoice(decoded.Choices)
 	if err != nil {
 		return providerapi.CompletionResponse{}, p.protocol(err)
 	}
@@ -204,6 +205,7 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 	var finishReason, incompleteReason, thinking string
 	var hasText, blockedFallback, legacyCall, refused bool
 	var usage providerapi.Usage
+	var identity choiceIdentity
 	handleFrame := func(eventName string, raw []byte) (bool, error) {
 		eventName = strings.TrimSpace(eventName)
 		if bytes.Equal(bytes.TrimSpace(raw), []byte("[DONE]")) && eventName != "error" {
@@ -252,7 +254,7 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 			usage = next
 		}
 		var delta choiceMessage
-		choice, err := chunk.primaryChoice()
+		choice, err := identity.primaryChoice(chunk.Choices)
 		if err != nil {
 			return false, p.protocol(err)
 		}
@@ -652,24 +654,36 @@ type chatResponse struct {
 	Usage   tokenUsage      `json:"usage"`
 }
 
-func (r chatResponse) primaryChoice() (*chatChoice, error) {
+type choiceIdentity struct {
+	sawMissingIndex     bool
+	sawSecondaryOrMulti bool
+}
+
+func (s *choiceIdentity) primaryChoice(choices []chatChoice) (*chatChoice, error) {
+	s.sawSecondaryOrMulti = s.sawSecondaryOrMulti || len(choices) > 1
 	var primary *chatChoice
-	for i := range r.Choices {
-		choice := &r.Choices[i]
-		if choice.Index == nil {
-			if len(r.Choices) == 1 {
-				return choice, nil
+	for i := range choices {
+		choice := &choices[i]
+		switch {
+		case choice.Index == nil:
+			s.sawMissingIndex = true
+			if len(choices) > 1 {
+				return nil, errors.New("response with multiple choices has a missing index")
 			}
-			return nil, errors.New("response with multiple choices has a missing index")
-		}
-		if *choice.Index == 0 {
+			primary = choice
+		case *choice.Index != 0:
+			s.sawSecondaryOrMulti = true
+		default:
 			if primary != nil {
 				return nil, errors.New("response has multiple choices with index 0")
 			}
 			primary = choice
 		}
 	}
-	if primary == nil && len(r.Choices) > 1 {
+	if s.sawMissingIndex && s.sawSecondaryOrMulti {
+		return nil, errors.New("response mixes a missing choice index with secondary or multiple choices")
+	}
+	if primary == nil && len(choices) > 1 {
 		return nil, errors.New("response has no choice with index 0")
 	}
 	return primary, nil

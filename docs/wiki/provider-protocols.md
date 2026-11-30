@@ -57,13 +57,13 @@ Chat 的 responseFormat 在内部请求带 ResponseSchema 时生效。auto 先�
 | Anthropic | `end_turn`、`tool_use`、`stop_sequence` | `max_tokens`、`model_context_window_exceeded` |
 | Gemini | `STOP` | `MAX_TOKENS` |
 
-Chat 用 `choice.index=0` 定位正文、思考和工具调用，单候选可以省略索引。同一响应或流帧含多个候选时，每项都须给出索引，且必须恰有一个 `0`，否则返回协议错误。表中的完整终态遇到旧式 `message.function_call` 或 `delta.function_call` 字段时会报协议错误。缺少 `finish_reason` 时，主候选有正文、所有候选均未出现工具片段、拒绝或显式非完整终态，且流式请求收到 `[DONE]`，才按纯文本完整回复处理。任意候选拒绝或报告非完整终态都会阻止同批工具派发。拒绝正文仍会保留。
+Chat 用 `choice.index=0` 定位正文、思考和工具调用。单候选可以省略索引。同一条流中出现非零索引或多候选帧时，整条流的候选都须给出索引，混用会返回协议错误。空 `choices` 帧不参与判断。含多个候选的响应或流帧须恰有一个索引为 `0` 的候选，每项都须给出索引。表中的完整终态遇到旧式 `message.function_call` 或 `delta.function_call` 字段时会报协议错误。缺少 `finish_reason` 时，主候选有正文、所有候选均未出现工具片段、拒绝或显式非完整终态，且流式请求收到 `[DONE]`，才按纯文本完整回复处理。任意候选拒绝或报告非完整终态都会阻止同批工具派发。拒绝正文仍会保留。
 
 主循环收到截断或其他非完整终态时，保存可展示的正文、思考和完成事件携带的用量，并报告原因。`response.failed` 和中途断流会报错，并保存此前收到的正文和思考。通用摘要压缩收到完整终态和非空正文才写入摘要并推进 `summary_through`。
 
 Chat 收到 `event: error` 或含非空错误对象的帧时返回服务错误。Anthropic 的内容块事件必须提供索引，所有块都必须在 `message_delta` 报告 `stop_reason` 前关闭，并收到 `message_stop` 才完成流。Gemini 的 `promptFeedback.blockReason` 直接结束被拦截的输入。候选给出 `finishReason` 后只接收用量更新，服务端响应体自然结束且通过 SSE 长度检查后才交付终态。传输中断或本地读取超限会报错并阻止工具交付，即使已收到 `STOP`。
 
-Responses 的终态事件与响应状态冲突时会报协议错误。`incomplete` 使用 `incomplete_details.reason` 报告原因。拒绝增量和拒绝内容块都会保留正文，并拦截同批工具。即使最终快照省略该消息，也会保留 `response.output_item.done` 已给出的拒绝。消息项和工具项在 `response.output_item.done` 或最终快照中给出显式非完成状态时，整批按非完整处理。工具项加入时给出 `in_progress` 以外的显式非完成状态也会拦截整批。
+Responses 的终态事件与响应状态冲突时会报协议错误。`incomplete` 使用 `incomplete_details.reason` 报告原因。拒绝事件、`content_part` 和 `output_item` 的 `added` 或 `done` 帧、最终快照都可登记拒绝。空拒绝也会拦截同批工具，最终快照省略拒绝块时仍保留拒绝终态。拒绝正文按输出索引和内容索引合并，避免重复展示各帧携带的同一段正文。消息项和工具项在 `response.output_item.done` 或最终快照中给出显式非完成状态时，整批按非完整处理。工具项加入时给出 `in_progress` 以外的显式非完成状态也会拦截整批。
 
 ## 原始状态、压缩与错误
 

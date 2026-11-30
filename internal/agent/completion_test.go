@@ -529,6 +529,7 @@ func TestChatRefusalInNonPrimaryChoiceBlocksToolBatch(t *testing.T) {
 	const refusal = `{"index":1,"message":{"refusal":"declined"},"finish_reason":"stop"}`
 	body = strings.Replace(body, `"choices":[{`, `"choices":[{"index":0,`, 1)
 	body = strings.Replace(body, `}],"usage":`, "},"+refusal+`],"usage":`, 1)
+	stream = strings.Replace(stream, `"choices":[{`, `"choices":[{"index":0,`, 1)
 	refusalFrame := "data: " + `{"choices":[` + strings.Replace(refusal, `"message":`, `"delta":`, 1) + "]}\n\n"
 	stream = strings.Replace(stream, "data: [DONE]", refusalFrame+"data: [DONE]", 1)
 	b := fixtureBinding(t, providerconfig.ProtocolOpenAIChat, body, stream)

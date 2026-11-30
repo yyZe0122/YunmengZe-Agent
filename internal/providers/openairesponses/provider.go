@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 
 	"github.com/yyZe0122/yunmengze-agent/internal/providers/internal/providerhttp"
@@ -121,7 +122,6 @@ func (p *Provider) decode(raw []byte, model, eventStatus string, streamed *strea
 	var refused, invalidCall bool
 	var incompleteItemReason, remainingRefusal string
 	if streamed != nil {
-		refused = len(streamed.refusals) > 0
 		incompleteItemReason = streamed.incompleteItemReason
 	}
 	for outputIndex, rawItem := range decoded.Output {
@@ -147,12 +147,14 @@ func (p *Provider) decode(raw []byte, model, eventStatus string, streamed *strea
 		case "message":
 			for contentIndex, part := range item.Content {
 				result.Content += part.Text
-				refused = refused || part.Type == "refusal" || part.Refusal != ""
+				if !part.isRefusal() {
+					continue
+				}
 				if streamed == nil {
+					refused = true
 					result.Content += part.Refusal
 				} else {
-					seen := streamed.refusals[responsePartPosition{outputIndex, contentIndex}]
-					remainingRefusal += refusalSuffix(seen, part.Refusal)
+					remainingRefusal += streamed.recordDoneRefusal(responsePartPosition{outputIndex, contentIndex}, part.Refusal)
 				}
 			}
 		case "reasoning":
@@ -171,6 +173,11 @@ func (p *Provider) decode(raw []byte, model, eventStatus string, streamed *strea
 		}
 	}
 	if streamed != nil {
+		// Even an empty refusal blocks tool delivery.
+		refused = len(streamed.refusals) > 0
+		if refused {
+			remainingRefusal += streamed.flushPendingRefusals()
+		}
 		if !strings.HasPrefix(result.Content, streamed.text) {
 			if !refused {
 				return result, providerhttp.Protocol(p.name, errors.New("stream text differs from final response"))
@@ -220,7 +227,7 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return providerhttp.StatusError(p.name, response)
 	}
-	streamed := streamedResponse{refusals: make(map[responsePartPosition]string)}
+	streamed := streamedResponse{refusals: make(map[responsePartPosition]streamedRefusal)}
 	err = providerhttp.SSE(response.Body, p.maxBodyBytes, func(_ string, raw []byte) (bool, error) {
 		var event struct {
 			Type         string              `json:"type"`
@@ -248,12 +255,16 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 				return false, handler(providerapi.StreamEvent{Type: providerapi.StreamDelta, ContentDelta: event.Delta})
 			}
 		case "response.refusal.delta":
-			return false, streamed.emitRefusal(position, event.Delta, handler)
+			return false, streamed.emitRefusalDelta(position, event.Delta, handler)
 		case "response.refusal.done":
-			return false, streamed.emitRefusal(position, refusalSuffix(streamed.refusals[position], event.Refusal), handler)
+			return false, emitRefusal(streamed.recordDoneRefusal(position, event.Refusal), handler)
+		case "response.content_part.added":
+			if event.Part.isRefusal() {
+				streamed.recordAddedRefusal(position, event.Part.Refusal)
+			}
 		case "response.content_part.done":
-			if event.Part.Type == "refusal" {
-				return false, streamed.emitRefusal(position, refusalSuffix(streamed.refusals[position], event.Part.Refusal), handler)
+			if event.Part.isRefusal() {
+				return false, emitRefusal(streamed.recordDoneRefusal(position, event.Part.Refusal), handler)
 			}
 		case "response.output_item.added", "response.output_item.done":
 			item := event.Item
@@ -264,13 +275,18 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 				status != "" && status != "completed" && (done || status != "in_progress") {
 				streamed.incompleteItemReason = item.Type + " status " + status
 			}
-			if done && item.Type == "message" {
+			if item.Type == "message" {
 				for index, part := range item.Content {
-					if part.Type == "refusal" {
-						position := responsePartPosition{event.OutputIndex, index}
-						if err := streamed.emitRefusal(position, refusalSuffix(streamed.refusals[position], part.Refusal), handler); err != nil {
-							return false, err
-						}
+					if !part.isRefusal() {
+						continue
+					}
+					position := responsePartPosition{event.OutputIndex, index}
+					if !done {
+						streamed.recordAddedRefusal(position, part.Refusal)
+						continue
+					}
+					if err := emitRefusal(streamed.recordDoneRefusal(position, part.Refusal), handler); err != nil {
+						return false, err
 					}
 				}
 			}
@@ -308,18 +324,89 @@ type responseContentPart struct {
 	Refusal string `json:"refusal"`
 }
 
+func (p responseContentPart) isRefusal() bool {
+	return p.Type == "refusal" || p.Refusal != ""
+}
+
 type responsePartPosition struct {
 	output, content int
 }
 
+type streamedRefusal struct {
+	emitted string
+	added   string
+	deltas  string
+}
+
 type streamedResponse struct {
 	text, thinking       string
-	refusals             map[responsePartPosition]string
+	refusals             map[responsePartPosition]streamedRefusal
 	incompleteItemReason string
 }
 
-func (s *streamedResponse) emitRefusal(position responsePartPosition, delta string, handler providerapi.StreamHandler) error {
-	s.refusals[position] += delta
+func (s *streamedResponse) recordAddedRefusal(position responsePartPosition, text string) {
+	refusal := s.refusals[position]
+	if refusal.emitted == "" && text != "" &&
+		(refusal.added == "" || strings.HasPrefix(text, refusal.added) || len(text) > len(refusal.added)) {
+		refusal.added = text
+	}
+	s.refusals[position] = refusal
+}
+
+func (s *streamedResponse) emitRefusalDelta(position responsePartPosition, delta string, handler providerapi.StreamHandler) error {
+	refusal := s.refusals[position]
+	if refusal.added != "" {
+		// A final snapshot resolves whether these deltas replay or extend the added text.
+		refusal.deltas += delta
+		s.refusals[position] = refusal
+		return nil
+	}
+	refusal.emitted += delta
+	s.refusals[position] = refusal
+	return emitRefusal(delta, handler)
+}
+
+func (s *streamedResponse) recordDoneRefusal(position responsePartPosition, full string) string {
+	refusal := s.refusals[position]
+	var delta string
+	if full != "" {
+		refusal.added = ""
+		refusal.deltas = ""
+		delta = refusalSuffix(refusal.emitted, full)
+		refusal.emitted += delta
+	}
+	s.refusals[position] = refusal
+	return delta
+}
+
+func (s *streamedResponse) flushPendingRefusals() string {
+	var positions []responsePartPosition
+	for position, refusal := range s.refusals {
+		if refusal.added != "" || refusal.deltas != "" {
+			positions = append(positions, position)
+		}
+	}
+	sort.Slice(positions, func(i, j int) bool {
+		a, b := positions[i], positions[j]
+		if a.output != b.output {
+			return a.output < b.output
+		}
+		return a.content < b.content
+	})
+	var remaining strings.Builder
+	for _, position := range positions {
+		refusal := s.refusals[position]
+		// With no final snapshot for this part, prefer a full replay over concatenation.
+		pending := refusal.deltas
+		if !strings.HasPrefix(pending, refusal.added) {
+			pending = refusal.added + pending
+		}
+		remaining.WriteString(s.recordDoneRefusal(position, pending))
+	}
+	return remaining.String()
+}
+
+func emitRefusal(delta string, handler providerapi.StreamHandler) error {
 	if delta == "" {
 		return nil
 	}
@@ -330,7 +417,13 @@ func refusalSuffix(seen, full string) string {
 	if strings.HasPrefix(seen, full) {
 		return ""
 	}
-	return strings.TrimPrefix(full, seen)
+	if suffix, extends := strings.CutPrefix(full, seen); extends {
+		return suffix
+	}
+	if strings.HasSuffix(seen, full) {
+		return ""
+	}
+	return full
 }
 
 func (p *Provider) requestBody(request providerapi.CompletionRequest) ([]byte, error) {
