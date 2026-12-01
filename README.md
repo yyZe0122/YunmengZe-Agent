@@ -8,6 +8,7 @@ A text-based coding agent for your terminal, written in Go. Explore a codebase, 
 
 - **Terminal workflow** — switch models, resume conversations, steer an active turn and answer questions without leaving the terminal.
 - **Two execution modes** — inspect and plan with `plan`, or let `agent` edit files and execute commands.
+- **Workspace search** — `glob` and `grep` respect `.gitignore` by default and report skipped entries and truncation.
 - **Your choice of model** — connect OpenAI-compatible Chat Completions, Responses, Anthropic Messages or Gemini services, including compatible local endpoints.
 - **Local and ephemeral sessions** — Files hold conversation history and compacted context by default. Use `--ephemeral` to keep conversations in memory until exit.
 - **Optional capabilities** — load file-based skills and MCP servers, run up to two independent child tasks and search the web. Each capability can be disabled in configuration.

@@ -35,7 +35,7 @@ type Result struct {
 type JSONResult struct {
 	Value  any
 	Failed bool
-	// outputDigest covers streamed output that Value may contain only in part.
+	// outputDigest covers full output that Value may contain only in part.
 	outputDigest [sha256.Size]byte
 }
 
@@ -57,6 +57,7 @@ type Registry struct {
 func New() *Registry {
 	r := &Registry{tools: map[string]Tool{}, Timeout: 10 * time.Minute, MaxOutput: 64000}
 	r.files()
+	r.search()
 	r.Register(Tool{Name: "shell", Description: "Execute a shell command in the workspace. Includes stdout, stderr and exit code.", Schema: Schema(`{"command":{"type":"string"},"timeout_seconds":{"type":"integer","minimum":1,"maximum":600}}`, "command"), Handler: runShell})
 	return r
 }

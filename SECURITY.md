@@ -1,8 +1,10 @@
 # Execution boundaries
 
-`agent` mode executes tools with the current OS account's filesystem, process and network access. Paths may be absolute and outside the launch directory. Shell commands and MCP servers run with that access; the application has no approval prompts, capability grants or workspace allowlist. Use an externally managed account or sandbox when OS isolation is required.
+`agent` mode executes tools with the current OS account's filesystem, process and network access. `read`, `write` and `edit` can use absolute paths outside the session workspace. Shell commands and MCP servers run with that access; the application has no approval prompts or capability grants. Use an externally managed account or sandbox when OS isolation is required.
 
 `plan` blocks file writes, shell and MCP in both the tool list and the execution entry point. Child sessions inherit plan, explore children always use plan, and every child is a leaf. Plan saves conversations and summaries to the local session files and can contact providers and enabled web services. See [tool registry](internal/tools/registry.go).
+
+In both modes, `glob` and `grep` use a directory handle rooted at the session workspace. Explicit paths must stay within that workspace and cannot traverse symbolic links or Windows junctions. Traversal skips links, junctions and special files and always prunes `.git`, `.cache` and `node_modules`. Control `.gitignore` filtering with `respect_gitignore`. See [workspace search](docs/wiki/tools.md#工作区搜索).
 
 Disabled capabilities are omitted from the tool registry. The web switch governs built-in web tools and web child tasks. Shell and MCP networking follows OS permissions. See [configuration switches](docs/wiki/configuration.md).
 

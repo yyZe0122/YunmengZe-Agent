@@ -1,7 +1,6 @@
 package tools
 
 import (
-	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -9,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -213,101 +211,6 @@ func (r *Registry) files() {
 				return nil, err
 			}
 			return map[string]any{"path": p, "sha256": digest([]byte(a.Content)), "diff": changePreview(string(b), a.Content)}, nil
-		}})
-	}
-	for _, name := range []string{"glob", "grep"} {
-		r.Register(Tool{Name: name, ReadOnly: true, Description: map[string]string{"glob": "Find files with a glob; ** matches nested directories.", "grep": "Search UTF-8 files by Go regular expression."}[name], Schema: Schema(`{"path":{"type":"string"},"pattern":{"type":"string"},"limit":{"type":"integer","minimum":1}}`, "pattern"), Handler: func(ctx context.Context, e Env, raw json.RawMessage) (any, error) {
-			var a struct {
-				Path    string `json:"path"`
-				Pattern string `json:"pattern"`
-				Limit   int    `json:"limit"`
-			}
-			if err := Decode(raw, &a); err != nil {
-				return nil, err
-			}
-			if a.Pattern == "" {
-				return nil, errors.New("pattern is required")
-			}
-			if a.Path == "" {
-				a.Path = "."
-			}
-			base, err := Path(e.Workspace, a.Path)
-			if err != nil {
-				return nil, err
-			}
-			if a.Limit <= 0 || a.Limit > 1000 {
-				a.Limit = 100
-			}
-			pattern := a.Pattern
-			if name == "glob" {
-				pattern = regexp.QuoteMeta(filepath.ToSlash(pattern))
-				pattern = strings.ReplaceAll(pattern, `\*\*/`, `(?:.*/)?`)
-				pattern = strings.ReplaceAll(pattern, `\*\*`, `.*`)
-				pattern = strings.ReplaceAll(pattern, `\*`, `[^/]*`)
-				pattern = strings.ReplaceAll(pattern, `\?`, `[^/]`)
-				pattern = "^" + pattern + "$"
-			}
-			re, err := regexp.Compile(pattern)
-			if err != nil {
-				return nil, err
-			}
-			var hits []string
-			files := 0
-			truncated := false
-			err = filepath.WalkDir(base, func(p string, d fs.DirEntry, walkErr error) error {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				if walkErr != nil {
-					return walkErr
-				}
-				if len(hits) >= a.Limit || files >= 10000 {
-					truncated = true
-					return fs.SkipAll
-				}
-				if d.IsDir() {
-					if p != base && (d.Name() == ".git" || d.Name() == ".cache" || d.Name() == "node_modules") {
-						return fs.SkipDir
-					}
-					return nil
-				}
-				if !d.Type().IsRegular() {
-					return nil
-				}
-				files++
-				rel, _ := filepath.Rel(base, p)
-				if name == "glob" {
-					if re.MatchString(filepath.ToSlash(rel)) {
-						hits = append(hits, p)
-					}
-					return nil
-				}
-				b, err := ReadFile(p, 1<<20)
-				if err != nil {
-					return nil
-				}
-				if !utf8.Valid(b) {
-					return nil
-				}
-				scanner := bufio.NewScanner(strings.NewReader(string(b)))
-				scanner.Buffer(make([]byte, 4096), 1<<20)
-				line := 0
-				for scanner.Scan() {
-					line++
-					if re.MatchString(scanner.Text()) {
-						text := scanner.Text()
-						if len(text) > 1000 {
-							text = text[:1000]
-						}
-						hits = append(hits, fmt.Sprintf("%s:%d:%s", p, line, text))
-						if len(hits) >= a.Limit {
-							break
-						}
-					}
-				}
-				return scanner.Err()
-			})
-			return map[string]any{"matches": hits, "truncated": truncated || len(hits) >= a.Limit}, err
 		}})
 	}
 }
