@@ -14,7 +14,7 @@ import (
 
 // Optional capabilities are assembled explicitly; the file/shell registry remains the core.
 func (e *Engine) registry(s session.Session, options RunOptions, catalog *skillcatalog.Catalog, budget *runBudget) *tools.Registry {
-	r := tools.New()
+	r := tools.NewWithFileVersions(&e.fileVersions)
 	e.registerWeb(r)
 	e.registerSkills(r, catalog)
 	if options.Ask != nil {

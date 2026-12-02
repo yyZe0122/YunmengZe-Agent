@@ -125,6 +125,8 @@ ymz run --json "总结当前工作区的修改"
 | `agent`，默认 | 使用当前操作系统账户的权限执行工具，包括修改文件和运行 shell，不弹出审批请求。 |
 | `plan` | 允许阅读、搜索与讨论。工具注册表阻止文件修改、shell 和 MCP。 |
 
+内置 `write` 和 `edit` 修改已有文件前，会校验本会话记录的 SHA-256 或显式传入的 `expected_sha256`。带证明的文件或父目录已删除时，修改会报删除冲突。新文件采用排他发布，若其他进程抢先创建则保留对方的文件。[文件工具](docs/wiki/tools.md#文件命令与网页)
+
 TUI 空闲时按 **Tab** 切换模式，**Ctrl+L** 选择模型，**Ctrl+S** 恢复会话。**Enter** 发送消息，运行中则排队补充要求；**Esc** 取消本轮。输入 `/help` 查看命令。
 
 TUI 要求输入和输出都连接到终端。脚本调用使用 `ymz run`，参数放在任务文本之前，`--json` 逐行输出 JSON 事件。用 `--session` 续接时须提供非空 ID。`run` 和 `tui` 加 `--ephemeral` 可只读使用已有配置，跳过模板、会话文件和 TUI 日志写入，包括 Bubble Tea 的追踪和崩溃日志。工具权限继续由 `--mode` 控制。 [CLI 与 TUI 使用说明](docs/wiki/usage.md) · [执行边界](SECURITY.md)

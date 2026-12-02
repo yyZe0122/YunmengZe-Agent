@@ -11,6 +11,7 @@ require (
 	github.com/mattn/go-isatty v0.0.20
 	golang.org/x/net v0.39.0
 	golang.org/x/sys v0.46.0
+	golang.org/x/text v0.30.0
 )
 
 require (
@@ -36,5 +37,4 @@ require (
 	github.com/yuin/goldmark v1.7.13 // indirect
 	github.com/yuin/goldmark-emoji v1.0.6 // indirect
 	golang.org/x/sync v0.21.0 // indirect
-	golang.org/x/text v0.30.0 // indirect
 )

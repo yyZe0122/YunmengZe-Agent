@@ -8,7 +8,9 @@ In both modes, `glob` and `grep` use a directory handle rooted at the session wo
 
 Disabled capabilities are omitted from the tool registry. The web switch governs built-in web tools and web child tasks. Shell and MCP networking follows OS permissions. See [configuration switches](docs/wiki/configuration.md).
 
-Each tool call receives cancellation and a deadline. The [tool reference](docs/wiki/tools.md) documents output and input limits; shell cancellation terminates the process tree, and cancellation of an active MCP stdio call closes its pipes, terminates its process tree and waits for it to exit. File write/edit hash preconditions detect content changes between reading and editing, but do not provide a transaction across operations or a rollback system.
+Each tool call receives cancellation and a deadline. Shell cancellation terminates the process tree. Cancellation of an active MCP stdio call closes its pipes, terminates its process tree and waits for it to exit. The [tool reference](docs/wiki/tools.md) documents output and input limits.
+
+The built-in `write` and `edit` tools recheck the raw bytes of existing files against a current-session proof or an explicit `expected_sha256`. When both are present, both must match. Proofs are kept in memory by the current Engine. A missing target with a proof causes a deletion conflict. A new `write` publishes exclusively, preserving a directory entry created first by a competing process. External editors and shell commands can still change existing files between the check and replacement.
 
 Rules and skills are instruction text. Injection scanning and linked-file containment apply at their respective loading paths. Tool permissions are checked separately. Skill discovery bounds frontmatter reads to 1 MiB and scans the ID, name and description. Skill bodies and linked files also have a 1 MiB read limit. Suspicious phrases produce diagnostics, while invalid encoding and hidden control characters fail validation. Phrase scanning is not a security boundary. Remote pages and MCP responses are external task data.
 

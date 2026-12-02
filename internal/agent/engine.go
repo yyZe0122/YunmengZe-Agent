@@ -10,6 +10,7 @@ import (
 	"github.com/yyZe0122/yunmengze-agent/internal/providerconfig"
 	"github.com/yyZe0122/yunmengze-agent/internal/providers"
 	"github.com/yyZe0122/yunmengze-agent/internal/session"
+	"github.com/yyZe0122/yunmengze-agent/internal/tools"
 	"github.com/yyZe0122/yunmengze-agent/pkg/providerapi"
 )
 
@@ -22,6 +23,7 @@ type Engine struct {
 	mcpMu            sync.Mutex
 	mcpClients       map[string]mcpConnection
 	store            *session.Store
+	fileVersions     tools.FileVersions
 	Config           providerconfig.ChatConfig
 	ConfigDir        string
 	Workspace        string

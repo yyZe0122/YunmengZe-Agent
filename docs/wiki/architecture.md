@@ -62,6 +62,8 @@ providers 不依赖 tools，tools 不依赖 providerconfig。session 负责会�
 
 模式只有 agent / plan。Agent 按 OS 账户权限直接执行，无审批门；plan 在工具列表和执行入口都限制写入能力，仍保存会话、摘要并可联网。具体可用工具见[工具表](tools.md)，权限边界见 [SECURITY.md](../../SECURITY.md)。
 
+Engine 在各轮重建的工具注册表之间共享一份文件证明缓存。键由会话 ID 和精确路径组成，父子、兄弟会话各自取证。已有文件的别名按实际目录项匹配。文件缺失时，按记录时的逐段大小写规则和 Windows 短名识别删除冲突。每个 Engine 最多保留 256 项，按插入顺序淘汰，更新原项保留其顺序。完整读取或成功修改可记录原始字节 SHA-256。读取开始时登记票据。同会话修改同一目录项时作废其在途票据，旧读取仍可返回正文，完成后不再登记证明。Engine 重启后缓存为空，恢复的工具结果仅用于会话上下文。修改工具在进程内持锁核对并在成功发布后更新证明。源码见[文件证明](../../internal/tools/file_versions.go)和[注册表装配](../../internal/agent/features.go)。
+
 [子会话](../../internal/agent/feature_task.go)通过 task 执行，共享 Engine 和工作目录，但不继承父会话完整消息；父会话只接收结果。explore 固定 plan，其余继承父模式；所有子会话都是叶子。同一模型批次中连续且显式标为 independent 的 task 使用两个 worker 调度；普通工具和依赖任务串行。独立性由主模型判断，要求目标独立且修改文件不重叠；内置文件写入串行并保留哈希冲突检查，共享目录并不提供 shell / 编辑器事务隔离。主 Agent 负责整合。模型回退规则见[配置](configuration.md)。
 
 ## 上下文与压缩

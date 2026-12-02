@@ -125,6 +125,8 @@ Missing credential references block startup only for the main model or enabled c
 | `agent` — default | Executes tools with your current OS account's access, including file changes and shell commands, without approval prompts. |
 | `plan` | Allows inspection, search and discussion. The tool registry blocks file changes, shell and MCP. |
 
+The built-in `write` and `edit` tools check existing files against a SHA-256 from the current session or an explicit `expected_sha256`. With either proof, a missing file or parent directory causes a deletion conflict. New files are created exclusively, preserving any directory entry that another process creates first. [File tools](docs/wiki/tools.md#文件命令与网页)
+
 In the terminal UI, press **Tab** to switch modes while idle, **Ctrl+L** to choose a model, and **Ctrl+S** to resume a session. **Enter** sends a message or queues steering during a run; **Esc** cancels the turn. `/help` lists commands.
 
 The TUI requires terminal input and output. For scripts, use `ymz run` and put flags before the task text. `--json` emits one JSON event per line. Resuming with `--session` requires a non-empty ID. Add `--ephemeral` to `run` or `tui` to use existing configuration and skip templates, session files and TUI logs, including Bubble Tea diagnostics. `--mode` still controls tool access. [CLI and TUI usage](docs/wiki/usage.md) · [Execution boundaries](SECURITY.md)

@@ -9,9 +9,9 @@ import (
 	"strings"
 )
 
-// ResolveExisting resolves symlinks in the existing portion of an absolute
-// path and then appends any missing suffix. Callers should use the result
-// promptly because filesystem checks cannot eliminate TOCTOU races.
+// ResolveExisting resolves the existing portion of an absolute path and
+// appends any missing suffix. For a dangling link it returns the prospective
+// path and a not-exist error. Use the result promptly to limit TOCTOU races.
 func ResolveExisting(value string) (string, error) {
 	if strings.TrimSpace(value) == "" {
 		return "", errors.New("path is required")
@@ -19,76 +19,62 @@ func ResolveExisting(value string) (string, error) {
 	if !filepath.IsAbs(value) {
 		return "", errors.New("path must be absolute")
 	}
-	current := filepath.Clean(value)
-	missing := make([]string, 0)
-	for {
-		_, err := os.Lstat(current)
+	resolved, err := evalExistingPath(value)
+	if !errors.Is(err, os.ErrNotExist) {
+		return resolved, err
+	}
+	volume := filepath.VolumeName(value)
+	linksLeft := 255
+	return resolveMissingPath(volume+string(filepath.Separator), value[len(volume):], &linksLeft, evalExistingPath, os.Readlink)
+}
+
+// Once the OS reports a missing path, walk its components to recover a key
+// for a deleted target. A link target must be expanded before processing '..'.
+func resolveMissingPath(current, remainder string, linksLeft *int, eval, readLink func(string) (string, error)) (string, error) {
+	sep := string(filepath.Separator)
+	var unreachable error
+	for _, component := range strings.Split(filepath.FromSlash(remainder), sep) {
+		switch component {
+		case "", ".":
+			continue
+		case "..":
+			current = filepath.Dir(current)
+			continue
+		}
+		candidate := filepath.Join(current, component)
+		real, err := eval(candidate)
 		if err == nil {
-			real, err := resolveSymlinks(current, 0)
-			if err != nil {
-				return "", err
-			}
-			for i := len(missing) - 1; i >= 0; i-- {
-				real = filepath.Join(real, missing[i])
-			}
-			return filepath.Clean(real), nil
+			current = real
+			continue
 		}
 		if !errors.Is(err, os.ErrNotExist) {
 			return "", err
 		}
-		parent := filepath.Dir(current)
-		if parent == current {
-			return "", fmt.Errorf("find existing path ancestor: %w", err)
-		}
-		missing = append(missing, filepath.Base(current))
-		current = parent
-	}
-}
-
-// resolveSymlinks walks path components with Lstat instead of requiring a
-// directory listing. This works in restricted service accounts where the
-// process can access a known path but cannot enumerate every ancestor.
-func resolveSymlinks(value string, depth int) (string, error) {
-	if depth > 255 {
-		return "", errors.New("too many symbolic links")
-	}
-	value = filepath.Clean(value)
-	volume := filepath.VolumeName(value)
-	root := string(filepath.Separator)
-	if volume != "" {
-		root = volume + string(filepath.Separator)
-	}
-	remainder := strings.TrimPrefix(value, root)
-	current := root
-	if remainder == "" {
-		return current, nil
-	}
-	for _, component := range strings.Split(remainder, string(filepath.Separator)) {
-		if component == "" || component == "." {
-			continue
-		}
-		candidate := filepath.Join(current, component)
-		info, err := os.Lstat(candidate)
-		if err != nil {
-			return "", err
-		}
-		target, readErr := os.Readlink(candidate)
-		if readErr != nil {
-			if info.Mode()&os.ModeSymlink != 0 {
-				return "", readErr
-			}
+		target, readErr := readLink(candidate)
+		if errors.Is(readErr, os.ErrNotExist) {
 			current = candidate
 			continue
 		}
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(filepath.Dir(candidate), target)
+		if readErr != nil {
+			return "", readErr
 		}
-		current, err = resolveSymlinks(target, depth+1)
-		if err != nil {
-			return "", err
+		if *linksLeft == 0 {
+			return "", errors.New("too many symbolic links")
 		}
+		*linksLeft -= 1
+		volume := filepath.VolumeName(target)
+		if volume != "" {
+			current, target = volume+sep, target[len(volume):]
+		} else if len(target) > 0 && os.IsPathSeparator(target[0]) {
+			current = filepath.VolumeName(current) + sep
+		}
+		current, readErr = resolveMissingPath(current, target, linksLeft, eval, readLink)
+		if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+			return "", readErr
+		}
+		unreachable = fmt.Errorf("resolve symbolic link: %w", err)
 	}
-	return filepath.Clean(current), nil
+	return current, unreachable
 }
 
 // Contains reports whether target is root itself or a descendant of root.

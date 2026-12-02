@@ -10,15 +10,21 @@
 
 | 工具 | 参数 | 模式 | 行为 |
 | --- | --- | --- | --- |
-| `read` | `path`；（`offset`、`limit`） | 两者 | 读 UTF-8 普通文件，最多 8 MiB；offset 从 1 开始，limit 默认 / 最多 2000 行；返回正文、总行数、SHA-256 |
-| `write` | `path`、`content`；（`expected_sha256`） | agent | 新建或替换文件，最多 8 MiB，自动创建父目录，返回新哈希和有界差异预览 |
-| `edit` | `path`、`old_text`、`new_text`；（`expected_sha256`、`all`） | agent | 精确替换；old_text 不能为空，零匹配或多匹配且未设 all 时失败；匹配兼容 LF / CRLF，保留 BOM 和未修改区域的换行 |
+| `read` | `path`；（`offset`、`limit`） | 两者 | 完整读取最多 8 MiB 的 UTF-8 普通文件。返回指定行范围、总行数和原始字节 SHA-256。`offset` 从 1 开始，`limit` 默认且最多 2000 行 |
+| `write` | `path`、`content`；（`expected_sha256`） | agent | 排他新建或经哈希校验后替换，最多 8 MiB。新建时自动创建父目录，返回新哈希和有界差异预览 |
+| `edit` | `path`、`old_text`、`new_text`；（`expected_sha256`、`all`） | agent | 经哈希校验后精确替换。`old_text` 不能为空，零匹配或多匹配且未设 `all` 时失败。匹配兼容 LF / CRLF，保留 BOM 和未修改区域的换行 |
 | `glob` / `grep` | `pattern`；（`path`、`limit`、`respect_gitignore`） | 两者 | 仅搜索会话工作区，默认遵循 `.gitignore`。glob 支持 `*`、`?`、`**`，grep 使用 Go 正则 |
 | `shell` | `command`；（`timeout_seconds`） | agent | 工作目录内运行命令；默认 120 秒、最多 600 秒，返回合并输出和退出码 |
 | `web_search` | `query`；（`limit`） | 两者；web 启用 | DDG / SearxNG / Tavily 搜索，默认 8 条、最多 20 条 |
 | `web_extract` | `url` | 两者；web 启用 | HTTP(S) 获取网页并提取文字，不执行页面脚本 |
 
-read / write / edit 的相对路径基于会话工作区，绝对路径可在工作区外，由 OS 权限决定。write / edit 的 expected_sha256 可用 read 返回值；写入使用同目录临时文件再重命名，内置文件修改在进程内串行，没有跨工具事务；不能锁住外部编辑器和 shell。edit 在构造替换结果前计算最终字节数，超过 8 MiB 则报错；换行转换和 BOM 计入大小。修改预览最多 40 行删除 / 新增，最多 12000 字节。
+`read`、`write`、`edit` 的相对路径基于会话工作区，绝对路径可在工作区外，由 OS 权限决定。文件证明按规范化的目标目录项记录，父目录符号链接的别名共用证明。读取跟随末级符号链接，替换发布到链接所在的目录项，因此链接名和目标名各自取证。
+
+修改已有文件需要同一会话中成功 `read`、`write` 或 `edit` 留下的 SHA-256，或者显式提供 `expected_sha256`。提供 `expected_sha256` 时须使用 64 位十六进制字符，大小写均可，空串会报错。两种证明同时存在时，都必须与锁内重读的原始字节匹配。`read` 的行范围只裁剪返回正文，哈希始终覆盖整个文件。进程重启或证明被淘汰后，重新读取或显式传入哈希。
+
+带证明的目标或其父目录已删除时，修改报删除冲突并保留原证明。悬空的末级符号链接视为已有目录项。无证明且目标不存在时，`write` 以 `0644` 权限排他发布完整文件，竞争者抢先创建时调用报冲突并保留对方的内容。`edit` 要求文件存在。已有文件通过同目录临时文件替换并沿用权限。内置文件修改在进程内串行，外部编辑器和 shell 仍可在检查与发布之间改动文件。
+
+`edit` 在构造替换结果前计算最终字节数，换行转换和 BOM 计入 8 MiB 上限。修改预览最多各 40 行删除和新增，最多 12000 字节。
 
 ### 工作区搜索
 

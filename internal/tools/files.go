@@ -13,12 +13,16 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 	"unicode/utf8"
 )
 
-// Serialize built-in file mutations, including those from sibling tasks. Hashes
-// still detect stale reads; this does not lock out editors or shell commands.
+// Serialize built-in mutations and the registration of read snapshots.
 var fileMutation sync.Mutex
+
+const fileSizeLimit = 8 << 20
+
+var fileSHA256 = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 
 func Path(workspace, p string) (string, error) {
 	if strings.TrimSpace(p) == "" {
@@ -31,7 +35,7 @@ func Path(workspace, p string) (string, error) {
 }
 func digest(b []byte) string { sum := sha256.Sum256(b); return hex.EncodeToString(sum[:]) }
 func ReadFile(path string, maxBytes int64) ([]byte, error) {
-	f, e := os.Open(path)
+	f, e := openReadFile(path)
 	if e != nil {
 		return nil, e
 	}
@@ -49,40 +53,81 @@ func ReadFile(path string, maxBytes int64) ([]byte, error) {
 	}
 	return b, e
 }
-func atomicWrite(path string, b []byte) error {
+func atomicWrite(ctx context.Context, path string, b []byte, replace bool) (published bool, err error) {
 	mode := os.FileMode(0644)
-	if info, err := os.Stat(path); err == nil {
+	if replace {
+		info, err := os.Stat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return false, fmt.Errorf("file deletion conflict: %w", err)
+		}
+		if err != nil {
+			return false, err
+		}
 		mode = info.Mode().Perm()
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
+	} else if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return false, err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".ymz-write-*")
+	f, err := createStagedFile(filepath.Dir(path))
 	if err != nil {
-		return err
+		return false, err
 	}
-	defer os.Remove(f.Name())
+	var consumed bool
+	defer func() {
+		if cleanup := finishStagedFile(f, consumed); cleanup != nil {
+			err = errors.Join(err, fmt.Errorf("clean up staged file: %w", cleanup))
+		}
+	}()
 	if err = f.Chmod(mode); err != nil {
-		f.Close()
-		return err
+		return false, err
 	}
 	if _, err = f.Write(b); err != nil {
-		f.Close()
-		return err
+		return false, err
 	}
 	if err = f.Sync(); err != nil {
-		f.Close()
-		return err
+		return false, err
 	}
-	if err = f.Close(); err != nil {
-		return err
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
-	return os.Rename(f.Name(), path)
+	consumed, err = publishStagedFile(f, path, replace)
+	if err != nil {
+		if !replace && errors.Is(err, os.ErrExist) {
+			return false, fmt.Errorf("file creation conflict: %w", err)
+		}
+		return false, err
+	}
+	return true, nil
 }
-func (r *Registry) files() {
-	r.Register(Tool{Name: "read", Description: "Read UTF-8 text with 1-based line offset and a SHA-256 for subsequent edits.", ReadOnly: true, Schema: Schema(`{"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1}}`, "path"), Handler: func(ctx context.Context, e Env, raw json.RawMessage) (any, error) {
+
+func renameOrLinkNewFile(source, target string, rename func(string, string) error) (consumed bool, err error) {
+	err = rename(source, target)
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, syscall.ENOSYS), errors.Is(err, syscall.EINVAL), errors.Is(err, syscall.EOPNOTSUPP), errors.Is(err, syscall.ENOTSUP):
+		return false, os.Link(source, target)
+	default:
+		return false, &os.LinkError{Op: "rename", Old: source, New: target, Err: err}
+	}
+}
+
+func beginFileRead(versions *FileVersions, sessionID, path string) (*fileReadTicket, error) {
+	// A read snapshot and ticket are taken together relative to a publication.
+	fileMutation.Lock()
+	defer fileMutation.Unlock()
+	path, err := resolveFileTarget(path)
+	if err != nil {
+		return nil, err
+	}
+	target, err := snapshotFileTarget(path)
+	if err != nil {
+		return nil, err
+	}
+	return versions.beginRead(sessionID, target), nil
+}
+
+func (r *Registry) files(versions *FileVersions) {
+	r.Register(Tool{Name: "read", Description: "Read UTF-8 text with 1-based line offset. Returns the full file SHA-256 and records it for writes and edits in this session.", ReadOnly: true, Schema: Schema(`{"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1}}`, "path"), Handler: func(ctx context.Context, e Env, raw json.RawMessage) (any, error) {
 		var a struct {
 			Path   string `json:"path"`
 			Offset int    `json:"offset"`
@@ -95,7 +140,12 @@ func (r *Registry) files() {
 		if err != nil {
 			return nil, err
 		}
-		b, err := ReadFile(p, 8<<20)
+		ticket, err := beginFileRead(versions, e.SessionID, p)
+		if err != nil {
+			return nil, err
+		}
+		defer versions.cancelRead(ticket)
+		b, err := ReadFile(ticket.target.exactPath, fileSizeLimit)
 		if err != nil {
 			return nil, err
 		}
@@ -114,28 +164,40 @@ func (r *Registry) files() {
 		}
 		start := min(a.Offset-1, len(lines))
 		end := min(start+a.Limit, len(lines))
-		return map[string]any{"path": p, "sha256": digest(b), "total_lines": len(lines), "offset": a.Offset, "content": strings.Join(lines[start:end], "\n")}, nil
+		hash, content := digest(b), strings.Join(lines[start:end], "\n")
+		if err := versions.finishRead(ctx, ticket, hash); err != nil {
+			return nil, err
+		}
+		return map[string]any{"path": p, "sha256": hash, "total_lines": len(lines), "offset": a.Offset, "content": content}, nil
 	}})
+	const expectedSHA256Schema = `{"type":"string","description":"64 hexadecimal digits from a full file SHA-256"}`
 	for _, name := range []string{"write", "edit"} {
-		properties := `{"path":{"type":"string"},"expected_sha256":{"type":"string"},"content":{"type":"string"}}`
+		properties := `{"path":{"type":"string"},"expected_sha256":` + expectedSHA256Schema + `,"content":{"type":"string"}}`
 		required := []string{"path", "content"}
-		description := "Write a UTF-8 file atomically. expected_sha256 detects changes since reading."
+		description := "Create a UTF-8 file exclusively, or replace an existing file after reading it in this session or providing expected_sha256."
 		if name == "edit" {
-			properties = `{"path":{"type":"string"},"expected_sha256":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"},"all":{"type":"boolean"}}`
+			properties = `{"path":{"type":"string"},"expected_sha256":` + expectedSHA256Schema + `,"old_text":{"type":"string"},"new_text":{"type":"string"},"all":{"type":"boolean"}}`
 			required = []string{"path", "old_text", "new_text"}
-			description = "Replace an exact text occurrence atomically. Ambiguous matches fail unless all=true."
+			description = "Replace exact text after reading the file in this session or providing expected_sha256. Ambiguous matches fail unless all=true."
 		}
 		r.Register(Tool{Name: name, Description: description, Schema: Schema(properties, required...), Handler: func(ctx context.Context, e Env, raw json.RawMessage) (any, error) {
 			var a struct {
-				Path     string `json:"path"`
-				Expected string `json:"expected_sha256"`
-				Content  string `json:"content"`
-				Old      string `json:"old_text"`
-				New      string `json:"new_text"`
-				All      bool   `json:"all"`
+				Path     string  `json:"path"`
+				Expected *string `json:"expected_sha256"`
+				Content  string  `json:"content"`
+				Old      string  `json:"old_text"`
+				New      string  `json:"new_text"`
+				All      bool    `json:"all"`
 			}
 			if err := Decode(raw, &a); err != nil {
 				return nil, err
+			}
+			var expected string
+			if a.Expected != nil {
+				if !fileSHA256.MatchString(*a.Expected) {
+					return nil, errors.New("expected_sha256 must be exactly 64 hexadecimal digits")
+				}
+				expected = strings.ToLower(*a.Expected)
 			}
 			p, err := Path(e.Workspace, a.Path)
 			if err != nil {
@@ -143,12 +205,42 @@ func (r *Registry) files() {
 			}
 			fileMutation.Lock()
 			defer fileMutation.Unlock()
-			b, readErr := ReadFile(p, 8<<20)
-			if readErr != nil && (!errors.Is(readErr, os.ErrNotExist) || name == "edit" || a.Expected != "") {
-				return nil, readErr
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
-			if a.Expected != "" && digest(b) != a.Expected {
-				return nil, errors.New("file changed since read; read it again")
+			targetPath, parentErr := resolveFileTarget(p)
+			var target fileTarget
+			err = parentErr
+			if err == nil {
+				target, err = snapshotFileTarget(targetPath)
+			}
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return nil, err
+			}
+			exists := err == nil
+			var b []byte
+			if exists {
+				targetPath = target.exactPath
+				cached := versions.lookupExisting(e.SessionID, target)
+				if cached == "" && expected == "" {
+					return nil, errors.New("file already exists. Read it fully or provide expected_sha256")
+				}
+				b, err = ReadFile(targetPath, fileSizeLimit)
+				if err != nil {
+					return nil, err
+				}
+				current := digest(b)
+				if cached != "" && cached != current || expected != "" && expected != current {
+					return nil, errors.New("file changed since read. Read it again and use the current SHA-256")
+				}
+			} else {
+				if expected != "" || versions.hasMissingProof(e.SessionID, targetPath) {
+					return nil, fmt.Errorf("file deletion conflict: %w", err)
+				}
+				if name == "edit" || parentErr != nil {
+					return nil, err
+				}
+				target.exactPath = targetPath
 			}
 			if name == "edit" {
 				if a.Old == "" {
@@ -184,7 +276,7 @@ func (r *Registry) files() {
 				for _, match := range matches {
 					size += len(replacementFor(original[match[0]:match[1]])) - (match[1] - match[0])
 				}
-				if size > 8<<20 {
+				if size > fileSizeLimit {
 					return nil, errors.New("write exceeds 8 MiB")
 				}
 				var edited strings.Builder
@@ -201,16 +293,24 @@ func (r *Registry) files() {
 				edited.WriteString(original[offset:])
 				a.Content = edited.String()
 			}
-			if len(a.Content) > 8<<20 {
+			if len(a.Content) > fileSizeLimit {
 				return nil, errors.New("write exceeds 8 MiB")
 			}
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			if err := atomicWrite(p, []byte(a.Content)); err != nil {
+			content := []byte(a.Content)
+			published, err := atomicWrite(ctx, targetPath, content, exists)
+			var hash string
+			if published {
+				hash = digest(content)
+				publishedTarget, _ := snapshotFileTarget(targetPath)
+				versions.recordWrite(e.SessionID, target, publishedTarget, hash)
+			}
+			if err != nil {
 				return nil, err
 			}
-			return map[string]any{"path": p, "sha256": digest([]byte(a.Content)), "diff": changePreview(string(b), a.Content)}, nil
+			return map[string]any{"path": p, "sha256": hash, "diff": changePreview(string(b), a.Content)}, nil
 		}})
 	}
 }
