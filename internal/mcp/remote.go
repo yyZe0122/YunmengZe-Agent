@@ -34,8 +34,8 @@ type RemoteClient struct {
 	http      *http.Client
 	mu        sync.Mutex
 	nextID    atomic.Int64
-	closed    atomic.Bool
-	sessionID string
+	closing   closeState
+	sessionID atomic.Pointer[string]
 
 	// legacy SSE
 	legacy     bool
@@ -117,7 +117,7 @@ func dialStreamable(ctx context.Context, name, endpoint string, headers map[stri
 		name: name, transport: "http", baseURL: endpoint, headers: headers, http: httpClient,
 	}
 	if err := rc.initializeStreamable(ctx); err != nil {
-		_ = rc.Close()
+		_ = rc.CloseContext(context.WithoutCancel(ctx))
 		return nil, err
 	}
 	return rc, nil
@@ -129,11 +129,11 @@ func dialLegacySSE(ctx context.Context, name, sseURL string, headers map[string]
 		legacy: true, pending: make(map[int64]chan map[string]any),
 	}
 	if err := rc.startLegacySSE(ctx); err != nil {
-		_ = rc.Close()
+		_ = rc.CloseContext(context.WithoutCancel(ctx))
 		return nil, err
 	}
 	if err := rc.initializeLegacy(ctx); err != nil {
-		_ = rc.Close()
+		_ = rc.CloseContext(context.WithoutCancel(ctx))
 		return nil, err
 	}
 	return rc, nil
@@ -145,9 +145,15 @@ var _ Session = (*Client)(nil)
 
 // Close ends the remote session.
 func (c *RemoteClient) Close() error {
-	if !c.closed.CompareAndSwap(false, true) {
-		return nil
-	}
+	return c.CloseContext(context.Background())
+}
+
+// CloseContext ends the remote session within the caller's budget.
+func (c *RemoteClient) CloseContext(ctx context.Context) error {
+	return c.closing.run(ctx, c.name, c.closeRemote)
+}
+
+func (c *RemoteClient) closeRemote(ctx context.Context) error {
 	if c.legacy {
 		if c.sseCancel != nil {
 			c.sseCancel()
@@ -155,7 +161,7 @@ func (c *RemoteClient) Close() error {
 		if c.sseDone != nil {
 			select {
 			case <-c.sseDone:
-			case <-time.After(2 * time.Second):
+			case <-ctx.Done():
 			}
 		}
 		c.pendingMu.Lock()
@@ -164,23 +170,21 @@ func (c *RemoteClient) Close() error {
 			delete(c.pending, id)
 		}
 		c.pendingMu.Unlock()
-		return nil
+		return context.Cause(ctx)
 	}
 	// Streamable: optional DELETE session
-	if c.sessionID != "" && c.baseURL != "" {
-		reqCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodDelete, c.baseURL, nil)
+	if sid := c.sessionID.Load(); sid != nil {
+		req, err := http.NewRequestWithContext(ctx, http.MethodDelete, c.baseURL, nil)
 		if err == nil {
 			c.applyHeaders(req)
-			req.Header.Set("Mcp-Session-Id", c.sessionID)
+			req.Header.Set("Mcp-Session-Id", *sid)
 			resp, err := c.http.Do(req)
 			if err == nil {
 				_ = resp.Body.Close()
 			}
 		}
 	}
-	return nil
+	return context.Cause(ctx)
 }
 
 // ListTools calls tools/list.
@@ -254,7 +258,7 @@ func (c *RemoteClient) applyHeaders(req *http.Request) {
 }
 
 func (c *RemoteClient) callStreamable(ctx context.Context, method string, params any, result any) error {
-	if c.closed.Load() {
+	if c.closing.started.Load() {
 		return errors.New("mcp client closed")
 	}
 	id := c.nextID.Add(1)
@@ -272,8 +276,8 @@ func (c *RemoteClient) callStreamable(ctx context.Context, method string, params
 	c.applyHeaders(req)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
-	if c.sessionID != "" {
-		req.Header.Set("Mcp-Session-Id", c.sessionID)
+	if sid := c.sessionID.Load(); sid != nil {
+		req.Header.Set("Mcp-Session-Id", *sid)
 	}
 
 	c.mu.Lock()
@@ -286,7 +290,7 @@ func (c *RemoteClient) callStreamable(ctx context.Context, method string, params
 	defer resp.Body.Close()
 
 	if sid := resp.Header.Get("Mcp-Session-Id"); sid != "" {
-		c.sessionID = sid
+		c.sessionID.Store(&sid)
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -331,7 +335,7 @@ func (c *RemoteClient) callStreamable(ctx context.Context, method string, params
 }
 
 func (c *RemoteClient) notifyStreamable(ctx context.Context, method string, params any) error {
-	if c.closed.Load() {
+	if c.closing.started.Load() {
 		return errors.New("mcp client closed")
 	}
 	reqBody := map[string]any{
@@ -348,8 +352,8 @@ func (c *RemoteClient) notifyStreamable(ctx context.Context, method string, para
 	c.applyHeaders(req)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
-	if c.sessionID != "" {
-		req.Header.Set("Mcp-Session-Id", c.sessionID)
+	if sid := c.sessionID.Load(); sid != nil {
+		req.Header.Set("Mcp-Session-Id", *sid)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -588,7 +592,7 @@ func (c *RemoteClient) legacySSELoop(ctx context.Context, body io.ReadCloser, en
 }
 
 func (c *RemoteClient) callLegacy(ctx context.Context, method string, params any, result any) error {
-	if c.closed.Load() {
+	if c.closing.started.Load() {
 		return errors.New("mcp client closed")
 	}
 	if c.messageURL == "" {

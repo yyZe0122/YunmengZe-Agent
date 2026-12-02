@@ -10,8 +10,10 @@ import (
 	"os"
 	"os/exec"
 	"strings"
-	"sync"
 	"sync/atomic"
+	"time"
+
+	"github.com/yyZe0122/yunmengze-agent/internal/platform/proctree"
 )
 
 // ServerConfig launches one MCP server over stdio.
@@ -25,16 +27,15 @@ type ServerConfig struct {
 
 // Client is one connected MCP server process (stdio).
 type Client struct {
-	name      string
-	cmd       *exec.Cmd
-	stdin     io.WriteCloser
-	stdout    *bufio.Scanner
-	output    io.ReadCloser
-	mu        sync.Mutex
-	nextID    atomic.Int64
-	closed    atomic.Bool
-	closeOnce sync.Once
-	closeErr  error
+	name          string
+	process       *proctree.Process
+	stdin         *os.File
+	stdout        *bufio.Scanner
+	output        *os.File
+	slot          chan struct{}
+	nextID        atomic.Int64
+	closing       closeState
+	stdoutPending atomic.Bool
 }
 
 // Start launches the server and completes initialize + initialized.
@@ -46,36 +47,57 @@ func Start(ctx context.Context, config ServerConfig) (*Client, error) {
 	if name == "" {
 		return nil, errors.New("mcp server name is required")
 	}
-	cmd := exec.CommandContext(ctx, config.Command, config.Args...)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cmd := exec.Command(config.Command, config.Args...)
 	cmd.Dir = config.Dir
-	prepareCommand(cmd)
 	if len(config.Env) > 0 {
 		cmd.Env = os.Environ()
 		for k, v := range config.Env {
 			cmd.Env = append(cmd.Env, k+"="+v)
 		}
 	}
-	stdin, err := cmd.StdinPipe()
+	stdin, childStdin, err := proctree.InputPipe()
 	if err != nil {
 		return nil, err
 	}
-	stdout, err := cmd.StdoutPipe()
+	stdout, childStdout, err := proctree.OutputPipe()
 	if err != nil {
 		_ = stdin.Close()
+		_ = childStdin.Close()
 		return nil, err
 	}
-	// Protocol output is stdout. Do not let arbitrary server diagnostics write
-	// terminal control sequences into the interactive UI.
-	cmd.Stderr = io.Discard
-	if err := cmd.Start(); err != nil {
+	cmd.Stdin, cmd.Stdout = childStdin, childStdout
+	// Keep server diagnostics out of the UI without a stderr-copying goroutine.
+	stderr, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err == nil {
+		cmd.Stderr = stderr
+	} else {
+		cmd.Stderr = io.Discard
+		cmd.WaitDelay = time.Second
+	}
+	process, startErr := proctree.Start(cmd)
+	_ = childStdin.Close()
+	_ = childStdout.Close()
+	if stderr != nil {
+		_ = stderr.Close()
+	}
+	if startErr != nil {
 		_ = stdin.Close()
-		return nil, fmt.Errorf("start mcp %s: %w", name, err)
+		_ = stdout.Close()
+		return nil, fmt.Errorf("start mcp %s: %w", name, startErr)
 	}
 	messages := bufio.NewScanner(stdout)
 	messages.Buffer(make([]byte, 4096), maxRPCMessageBytes+2)
-	c := &Client{name: name, cmd: cmd, stdin: stdin, stdout: messages, output: stdout}
+	c := &Client{
+		name: name, process: process, stdin: stdin, stdout: messages,
+		output: stdout, slot: make(chan struct{}, 1),
+	}
 	if err := c.initialize(ctx); err != nil {
-		_ = c.Close()
+		if !c.closing.started.Load() {
+			err = withStdioTeardown(err, c.CloseContext(context.WithoutCancel(ctx)))
+		}
 		return nil, err
 	}
 	return c, nil
@@ -83,14 +105,81 @@ func Start(ctx context.Context, config ServerConfig) (*Client, error) {
 
 // Close terminates the process.
 func (c *Client) Close() error {
-	c.closeOnce.Do(func() {
-		c.closed.Store(true)
-		_ = c.stdin.Close()
+	return c.CloseContext(context.Background())
+}
+
+// CloseContext starts teardown and waits for the one shutdown result.
+func (c *Client) CloseContext(ctx context.Context) error {
+	err := c.closing.run(ctx, c.name, c.closeStdio)
+	// A caller's deadline can fire before the pipe timeout is published.
+	if errors.Is(err, context.DeadlineExceeded) && c.stdoutPending.Load() {
+		select {
+		case <-c.closing.done:
+			if c.closing.err != nil {
+				return c.closing.err
+			}
+		default:
+			return fmt.Errorf("mcp %s stdout pipe still held past teardown deadline: %w", c.name, err)
+		}
+	}
+	return err
+}
+
+func (c *Client) closeStdio(ctx context.Context) error {
+	defer c.process.Release()
+	defer c.output.Close()
+	_ = c.stdin.Close()
+	canDrain := c.output.SetReadDeadline(time.Now()) == nil
+	if !canDrain {
 		_ = c.output.Close()
-		_ = c.cmd.Cancel()
-		c.closeErr = c.cmd.Wait()
-	})
-	return c.closeErr
+	}
+	termination := c.process.TerminateContext(ctx)
+	_, waitErr := c.process.WaitContext(ctx)
+	var exitErr *exec.ExitError
+	if errors.As(waitErr, &exitErr) {
+		waitErr = nil // Termination may have caused this exit status.
+	}
+	if canDrain {
+		if err := c.drainStdout(ctx); err != nil {
+			if termination.Scope == proctree.Tree {
+				termination.Scope = proctree.RootOnly
+			}
+			termination.Err = errors.Join(termination.Err, err)
+		}
+	}
+	var killErr error
+	if termination.Err != nil {
+		killErr = fmt.Errorf("mcp %s process cleanup (%s): %w", c.name, termination.Scope, termination.Err)
+	}
+	if waitErr != nil {
+		waitErr = fmt.Errorf("wait for mcp %s process: %w", c.name, waitErr)
+	}
+	return errors.Join(killErr, waitErr)
+}
+
+func (c *Client) drainStdout(ctx context.Context) error {
+	select {
+	case c.slot <- struct{}{}:
+		defer func() { <-c.slot }()
+	case <-ctx.Done():
+		return fmt.Errorf("wait for stdout reader: %w", context.Cause(ctx))
+	}
+	if err := c.output.SetReadDeadline(c.closing.cleanupDeadline()); err != nil {
+		return fmt.Errorf("set stdout drain deadline: %w", err)
+	}
+	// The shared cleanup deadline can tighten while the read is in flight.
+	stop := context.AfterFunc(ctx, func() { _ = c.output.SetReadDeadline(time.Now()) })
+	defer stop()
+	c.stdoutPending.Store(true)
+	_, err := io.Copy(io.Discard, c.output)
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return fmt.Errorf("stdout pipe still held past teardown deadline: %w", context.DeadlineExceeded)
+	}
+	c.stdoutPending.Store(false)
+	if err != nil {
+		return fmt.Errorf("drain stdout pipe: %w", err)
+	}
+	return nil
 }
 
 // ListTools calls tools/list.
@@ -181,25 +270,46 @@ func (c *Client) notify(ctx context.Context, method string, params any) error {
 // Cancellation closes this connection: stdio has no way to interrupt a blocked
 // read or write while safely retaining the in-flight JSON-RPC exchange.
 func (c *Client) exchange(ctx context.Context, f func() error) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	select {
+	case c.slot <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	if err := ctx.Err(); err != nil {
+		<-c.slot
 		return err
 	}
-	if c.closed.Load() {
+	if c.closing.started.Load() {
+		<-c.slot
 		return errors.New("mcp connection is closed")
 	}
 	done := make(chan struct{})
+	var closeErr error
 	stop := context.AfterFunc(ctx, func() {
 		defer close(done)
-		_ = c.Close()
+		closeErr = c.CloseContext(context.WithoutCancel(ctx))
 	})
 	err := f()
-	if !stop() {
-		<-done
+	stopped := stop()
+	cause := ctx.Err()
+	if cause != nil {
+		// Reject the next exchange even if the cancellation callback has yet to run.
+		c.closing.started.Store(true)
 	}
-	if ctx.Err() != nil {
-		return ctx.Err()
+	<-c.slot
+	if !stopped {
+		<-done
+		return withStdioTeardown(cause, closeErr)
+	}
+	if cause != nil {
+		return withStdioTeardown(cause, c.CloseContext(context.WithoutCancel(ctx)))
+	}
+	return err
+}
+
+func withStdioTeardown(err, closeErr error) error {
+	if closeErr != nil {
+		return fmt.Errorf("%w (%v)", err, closeErr)
 	}
 	return err
 }

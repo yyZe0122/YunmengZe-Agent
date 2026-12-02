@@ -8,6 +8,11 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/yyZe0122/yunmengze-agent/internal/platform/proctree"
 )
 
 const maxRPCMessageBytes = 8 << 20
@@ -19,11 +24,102 @@ type ToolDesc struct {
 	InputSchema json.RawMessage
 }
 
-// Session is one connected MCP server (stdio or remote).
+// Session is one connected MCP server. Both clients also expose CloseContext.
 type Session interface {
 	ListTools(ctx context.Context) ([]ToolDesc, error)
 	CallTool(ctx context.Context, name string, arguments json.RawMessage) (json.RawMessage, error)
 	Close() error
+}
+
+type closeState struct {
+	started atomic.Bool
+
+	mu       sync.Mutex
+	deadline time.Time
+	timer    *time.Timer
+	cancel   context.CancelCauseFunc
+	done     chan struct{}
+	finished time.Time
+	err      error
+}
+
+func (c *closeState) cleanupDeadline() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.deadline
+}
+
+func (c *closeState) run(ctx context.Context, name string, cleanup func(context.Context) error) error {
+	calledAt := time.Now()
+	callerErr := ctx.Err()
+	deadline := proctree.TeardownDeadline(ctx)
+	if waitUntil, ok := ctx.Deadline(); ok && waitUntil.Before(deadline) {
+		deadline = waitUntil
+	}
+
+	c.mu.Lock()
+	if c.done == nil {
+		c.deadline = deadline
+		c.done = make(chan struct{})
+		cleanupCtx, cancel := context.WithCancelCause(context.Background())
+		c.cancel = cancel
+		expire := func() { cancel(context.DeadlineExceeded) }
+		remaining := time.Until(deadline)
+		c.timer = time.AfterFunc(remaining, expire)
+		if remaining <= 0 {
+			expire()
+		}
+		c.started.Store(true)
+		go func() {
+			err := cleanup(cleanupCtx)
+			finished := time.Now()
+			c.mu.Lock()
+			c.err, c.finished = err, finished
+			c.timer.Stop()
+			cancel(nil)
+			close(c.done)
+			c.mu.Unlock()
+		}()
+	} else if deadline.Before(c.deadline) && c.finished.IsZero() {
+		c.deadline = deadline
+		if remaining := time.Until(deadline); remaining > 0 {
+			c.timer.Reset(remaining)
+		} else {
+			c.timer.Stop()
+			c.cancel(context.DeadlineExceeded)
+		}
+	}
+	c.mu.Unlock()
+
+	// Callers keep their own wait budget so a later Close can collect the
+	// result even when the shared cleanup deadline has already expired.
+	select {
+	case <-c.done:
+		if callerErr != nil {
+			return c.err
+		}
+	default:
+		if callerErr != nil {
+			return fmt.Errorf("mcp %s teardown incomplete: %w", name, callerErr)
+		}
+		ctx, cancel := context.WithDeadline(ctx, deadline)
+		defer cancel()
+		select {
+		case <-c.done:
+		case <-ctx.Done():
+			select {
+			case <-c.done:
+			default:
+				return fmt.Errorf("mcp %s teardown incomplete: %w", name, ctx.Err())
+			}
+		}
+	}
+	// A deadline that expired during this call still applies if the cleanup
+	// and the timer both became ready before this goroutine resumed.
+	if c.err == nil && c.finished.After(calledAt) && c.finished.After(deadline) {
+		return fmt.Errorf("mcp %s teardown incomplete: %w", name, context.DeadlineExceeded)
+	}
+	return c.err
 }
 
 // parseToolList decodes a tools/list result into ToolDesc values.

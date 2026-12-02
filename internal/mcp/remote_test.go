@@ -3,14 +3,66 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestRemoteCloseContextSharesDelete(t *testing.T) {
+	var deletes atomic.Int32
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	finish := sync.OnceFunc(func() { close(release) })
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodDelete || r.Header.Get("Mcp-Session-Id") != "close-test" {
+			t.Errorf("DELETE request = %s %v", r.Method, r.Header)
+		}
+		deletes.Add(1)
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+			w.WriteHeader(http.StatusNoContent)
+		case <-r.Context().Done():
+		}
+	}))
+	defer server.Close()
+	defer finish()
+	client := &RemoteClient{name: "test", baseURL: server.URL, http: server.Client()}
+	sessionID := "close-test"
+	client.sessionID.Store(&sessionID)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	first := make(chan error, 1)
+	go func() { first <- client.CloseContext(ctx) }()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("session DELETE did not start")
+	}
+	cancel()
+	if err := <-first; !errors.Is(err, context.Canceled) {
+		t.Fatalf("early close = %v", err)
+	}
+	finish()
+	for range 2 {
+		if err := client.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := deletes.Load(); got != 1 {
+		t.Fatalf("DELETE requests = %d", got)
+	}
+}
 
 func TestDialStreamableJSON(t *testing.T) {
 	t.Parallel()

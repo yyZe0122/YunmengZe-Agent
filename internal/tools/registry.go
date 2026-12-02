@@ -35,6 +35,8 @@ type Result struct {
 type JSONResult struct {
 	Value  any
 	Failed bool
+	// digest optionally supplies a complete digest independent of display limits.
+	digest [sha256.Size]byte
 	// outputDigest covers full output that Value may contain only in part.
 	outputDigest [sha256.Size]byte
 }
@@ -64,7 +66,14 @@ func NewWithFileVersions(versions *FileVersions) *Registry {
 	r.registerRead(versions)
 	r.files(versions)
 	r.search()
-	r.Register(Tool{Name: "shell", Description: "Execute a shell command in the workspace. Includes stdout, stderr and exit code.", Schema: Schema(`{"command":{"type":"string"},"timeout_seconds":{"type":"integer","minimum":1,"maximum":600}}`, "command"), Handler: runShell})
+	r.Register(Tool{
+		Name:        "shell",
+		Description: "Execute a shell command in the workspace. Includes stdout, stderr and exit code.",
+		Schema:      Schema(`{"command":{"type":"string"},"timeout_seconds":{"type":"integer","minimum":1,"maximum":600}}`, "command"),
+		Handler: func(ctx context.Context, env Env, raw json.RawMessage) (any, error) {
+			return runShell(ctx, env, raw, r.MaxOutput)
+		},
+	})
 	return r
 }
 func Schema(properties string, required ...string) json.RawMessage {
@@ -135,9 +144,12 @@ func (r *Registry) Execute(ctx context.Context, env Env, name string, args json.
 	if err != nil {
 		return Result{}, err
 	}
-	digest := sha256.Sum256(b)
-	if structured.outputDigest != ([sha256.Size]byte{}) {
-		digest = sha256.Sum256(append(digest[:], structured.outputDigest[:]...))
+	digest := structured.digest
+	if digest == ([sha256.Size]byte{}) {
+		digest = sha256.Sum256(b)
+		if structured.outputDigest != ([sha256.Size]byte{}) {
+			digest = sha256.Sum256(append(digest[:], structured.outputDigest[:]...))
+		}
 	}
 	if len(b) > r.MaxOutput {
 		b, _ = json.Marshal(map[string]any{"truncated": true, "output": BoundText(string(b), r.MaxOutput/2-128)})
