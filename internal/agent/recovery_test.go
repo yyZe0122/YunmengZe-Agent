@@ -261,8 +261,8 @@ func TestNativeCompactRepairsMiddleToolBatchInWireInput(t *testing.T) {
 		switched := b
 		switched.config.ProviderID, switched.config.ModelID = dest.provider, dest.model
 		switched.provider = runTestProvider{stream: func(_ context.Context, req providerapi.CompletionRequest, h providerapi.StreamHandler) error {
-			if req.Model != dest.model || len(req.Messages) < 3 || req.Messages[1].Role != providerapi.RoleSystem ||
-				req.Messages[1].Content != "Earlier conversation summary:\n"+got.Summary {
+			if req.Model != dest.model || len(req.Messages) < 4 || req.Messages[2].Role != providerapi.RoleSystem ||
+				req.Messages[2].Content != "Earlier conversation summary:\n"+got.Summary {
 				t.Fatalf("request after switch to %s/%s did not use the text backup", dest.provider, dest.model)
 			}
 			for _, message := range req.Messages {
@@ -698,8 +698,9 @@ data: {"type":"message_stop"}
 					t.Fatalf("legacy Anthropic message was not persisted: %+v", replay)
 				}
 			}
-			messages := engine.messages(s, records, "system", b.config)
-			if len(messages) != 2 || messages[1].Role != providerapi.RoleUser {
+			catalog, _ := engine.Skills(s.Workspace)
+			messages, historyStart := appendHistory(engine.systemMessages(s, catalog, 0), s, records, b.config)
+			if historyStart != 2 || len(messages) != 3 || messages[2].Role != providerapi.RoleUser {
 				t.Fatalf("request view includes empty assistant history: %+v", messages)
 			}
 			request := providerapi.CompletionRequest{

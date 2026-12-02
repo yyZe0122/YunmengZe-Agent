@@ -100,6 +100,8 @@ ymz run --json "总结当前工作区的修改"
 
 长期偏好和工作习惯写入全局 `<config>/AGENTS.md`，项目专用规则写入 `<workspace>/.yunmengze/AGENTS.md`。见[运行规则](docs/wiki/skills.md#运行规则)。
 
+模型提示词中的技能目录只列有限数量的 ID 和描述，正文按需加载。关闭文件技能后，运行规则和 `chat.commands` 模板仍可用。见[规则、技能与模板](docs/wiki/skills.md)。
+
 每次提交与子任务共享 32 次模型请求和 30 分钟有效运行时间。TUI 等待回答期间暂停计时。工具批次连续重复三次，或两个不同批次交替出现三对时，本轮也会停止。可在 [chat 配置](docs/wiki/configuration.md#chat)中调整这些限制。
 
 以下开关默认均为 `true`，省略时也保持启用。设为 `false` 可关闭对应能力，已有会话继续保留。

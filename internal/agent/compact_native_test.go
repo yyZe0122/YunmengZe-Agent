@@ -175,11 +175,11 @@ func TestNativeCompactBackupUsesSmallRemainingSpace(t *testing.T) {
 
 			other := b.config
 			other.ModelID = "another-model"
-			messages := engine.messages(saved, nil, "system prefix", other)
-			if len(messages) != 2 || messages[1].Role != providerapi.RoleSystem || messages[1].Replay != nil {
+			messages, historyStart := appendHistory(nil, saved, nil, other)
+			if historyStart != 1 || len(messages) != 1 || messages[0].Role != providerapi.RoleSystem || messages[0].Replay != nil {
 				t.Fatal("the other model did not receive a text backup")
 			}
-			backup, hasLabel := strings.CutPrefix(messages[1].Content, "Earlier conversation summary:\n")
+			backup, hasLabel := strings.CutPrefix(messages[0].Content, "Earlier conversation summary:\n")
 			excerpt, hasPrevious := strings.CutPrefix(backup, previous+"\n")
 			if !hasLabel || !hasPrevious || !strings.Contains(excerpt, test.wantExcerpt) || len(backup) > nativeSummaryBytes || !utf8.ValidString(backup) {
 				t.Errorf("backup: %d bytes, valid UTF-8 = %t, previous summary intact = %t, excerpt contains %q = %t",

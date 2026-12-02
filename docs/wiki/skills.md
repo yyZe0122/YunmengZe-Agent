@@ -1,6 +1,6 @@
 # 规则、技能与模板
 
-源码：[规则](../../internal/providerconfig/agents.go)、[技能目录](../../internal/skillcatalog/catalog.go)、[模板](../../internal/providerconfig/chat.go)、[技能装配与消息展开](../../internal/agent/feature_skills.go)。
+参阅[规则](../../internal/providerconfig/agents.go)、[技能发现](../../internal/skillcatalog/catalog.go)、[技能工具与目录额度](../../internal/agent/feature_skills.go)和[命令展开](../../internal/agent/commands.go)。
 
 ## 运行规则
 
@@ -20,7 +20,9 @@ description: Review the current change for correctness
 Read the changed files and report concrete defects.
 ```
 
-`name`、`description` 必填；元数据只支持单行 `key: value`，不是完整 YAML。发现阶段只读元数据，系统前缀只列出 ID 和描述；无效技能被跳过，并在运行 info 事件和 TUI `/skills` 中显示路径与原因。一次运行的工具、前缀及 slash 展开共用同一份发现结果。
+`name`、`description` 必填，元数据采用单行 `key: value`。发现阶段只读元数据。无效技能被跳过，运行 info 事件和 TUI `/skills` 会显示路径与原因。一次运行的工具、提示词目录及 slash 展开共用同一份发现结果。
+
+系统前缀按 ID 升序列出能放下的完整 ID 和描述。已知窗口时，用扣除输出、留白和工具定义后的初始输入预算，取八分之一，向下取整并限制在 0 至 1024 tokens。未知窗口时使用 1024 tokens。额度包含标题、分隔符和省略提示，在本轮固定。装不下全部技能时，保留能与省略提示一起放下的最长连续前缀。额度很小时可能只显示省略提示，或省去整个目录。额度仅作用于系统前缀。下列入口均基于完整已发现目录，其中工具返回另受工具输出上限约束。
 
 发现阶段限制 frontmatter 总读取量为 1 MiB，技能 ID、名称和描述经过现有文本扫描。无效 UTF-8、隐藏控制字符或超出扫描预算的文本会被拒绝，可疑指令词只产生诊断。正文仍在明确加载时读取。
 
@@ -34,7 +36,7 @@ Read the changed files and report concrete defects.
 
 技能编辑后，下次发现或读取即使用新内容。TUI 补全列表在初始化、加载会话和 `/new` 时重建，`/skills` 可重新查看目录。正文读取检查整个 SKILL.md 最多 1 MiB，关联文件也最多 1 MiB；传入文本扫描的正文或关联内容另受 200000 字符限制。`skill_view` 受工具输出上限限制，slash 展开不受该上限限制。
 
-`chat.skills.enabled=false` 时不扫描技能目录，不注册技能工具，不提供技能补全或展开；手动输入 `/skills` 会提示禁用。运行规则和 chat.commands 模板仍可用。
+`chat.skills.enabled=false` 会跳过技能目录扫描、提示词目录、技能工具、技能补全和技能展开。手动输入 `/skills` 会提示禁用。运行规则和 `chat.commands` 模板仍可用。
 
 ## Slash 模板
 
@@ -46,4 +48,4 @@ Read the changed files and report concrete defects.
 
 名称只含字母、数字、`_`、`-`，不能与内置命令重名；模板非空且最多 8000 字符。描述和模板经过指令扫描。输入 `/explain internal/agent` 即生成消息，不执行脚本。
 
-替换顺序：有 `$ARGUMENTS` 则替换它，否则替换 `$0`；都没有时隔一个空行追加参数。TUI 查找顺序为内置命令 → 配置模板 → 技能；模板先精确匹配再忽略大小写，技能 ID 精确匹配。
+模板优先替换 `$ARGUMENTS`，其次替换 `$0`。没有占位符时，参数在一个空行后追加。TUI 先处理内置命令。公共命令入口用首词查找配置模板，先精确匹配，再尝试忽略大小写。命中模板后始终使用其展开结果。模板未命中时，优先按首词查找技能。首词未命中技能时，匹配命令开头最长的技能 ID。技能 ID 可以含空格，ID 和参数之间用空格分隔。首条输入展开后为空白时提示 `message is required`，运行中排队的空展开直接跳过。非空展开保留原字节。

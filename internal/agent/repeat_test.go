@@ -256,8 +256,9 @@ func TestRunNeedsSavedSteeringAfterFinalReply(t *testing.T) {
 			sameMessage := func(a, b providerapi.Message) bool { return a.Role == b.Role && a.Content == b.Content }
 			if len(test.wantSteer) > 0 {
 				wantRequests, wantText = 2, nextReply
-				if len(nextMessages) == 0 || !slices.EqualFunc(nextMessages[1:], wantMessages, sameMessage) {
-					t.Errorf("follow-up request messages = %+v, want system prompt followed by %+v", nextMessages, wantMessages)
+				if len(nextMessages) < 2 || nextMessages[0].Role != providerapi.RoleSystem || nextMessages[1].Role != providerapi.RoleSystem ||
+					!slices.EqualFunc(nextMessages[2:], wantMessages, sameMessage) {
+					t.Errorf("follow-up request messages = %+v, want two system messages followed by %+v", nextMessages, wantMessages)
 				}
 				wantMessages = append(wantMessages, providerapi.Message{Role: providerapi.RoleAssistant, Content: nextReply})
 				wantEvents = append(wantEvents, Event{Type: "assistant_end"})

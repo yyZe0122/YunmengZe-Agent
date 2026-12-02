@@ -77,7 +77,7 @@
 | `max_duration` | `"30m"` | Go duration 字符串，范围 1 秒至 24 小时（含边界），如 `"1.5s"`、`"1m30s"`。TUI 问答等待时间从有效耗时中扣除 |
 | `repeat_limit` | `3` | 整数 2–8。相同工具批次连续达到此次数，或两个不同批次交替达到此对数，结束当前会话运行 |
 | `compaction.enabled` | `true` | 自动压缩和超限重试；不关闭基础打包与手动压缩 |
-| `skills.enabled` | `true` | 技能发现、工具、补全和 slash 展开；不关闭规则与 chat.commands |
+| `skills.enabled` | `true` | 技能发现、有界提示词目录、工具、补全和技能 slash 展开。规则与 `chat.commands` 独立可用 |
 | `task.enabled` | `true` | 子任务工具和委派提示 |
 | `web.enabled` | `true` | 内置网页工具、web 子任务入口及搜索后端初始化 |
 | `commands.<name>.description` | 空 | 模板说明 |
@@ -87,6 +87,8 @@
 | `web.tavily_key` | 空 | tavily 必填密钥 |
 
 省略 `chat`、使用 `chat: null` 或省略单项时使用默认值。三个运行上限字段的显式 `null` 和错型值都会报错。每次用户提交新建预算，父会话、子任务和自动压缩共享。手动 `/compact` 独立运行。见[执行流程](architecture.md#执行流程)。
+
+启用技能后，提示词目录额度由本轮初始输入预算和工具定义大小计算。完整目录可通过技能工具及显式技能命令访问。见[技能目录额度](skills.md#文件技能)。
 
 关闭可选能力会跳过对应装配与工具注册。已有会话与迁移历史继续保留。
 

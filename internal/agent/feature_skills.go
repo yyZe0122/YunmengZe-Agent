@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/yyZe0122/yunmengze-agent/internal/providerconfig"
+	"github.com/yyZe0122/yunmengze-agent/internal/contextpack"
 	"github.com/yyZe0122/yunmengze-agent/internal/skillcatalog"
 	"github.com/yyZe0122/yunmengze-agent/internal/tools"
 )
@@ -45,25 +45,58 @@ func (e *Engine) Skills(workspace string) (*skillcatalog.Catalog, []skillcatalog
 	return skillcatalog.Discover([]skillcatalog.Root{{Path: filepath.Join(e.ConfigDir, "skills"), Source: skillcatalog.SourceUser}, {Path: filepath.Join(workspace, ".yunmengze", "skills"), Source: skillcatalog.SourceProject}})
 }
 
-// expand uses the same discovery result as this run's tools and prompt.
-func (e *Engine) expand(text string, catalog *skillcatalog.Catalog) (string, error) {
-	if !strings.HasPrefix(text, "/") {
-		return text, nil
-	}
-	parts := strings.SplitN(strings.TrimPrefix(text, "/"), " ", 2)
-	args := ""
-	if len(parts) > 1 {
-		args = parts[1]
-	}
-	if cmd, ok := e.Config.LookupCommand(parts[0]); ok {
-		return providerconfig.ExpandChatCommandTemplate(cmd.Template, args), nil
-	}
-	if _, ok := catalog.Get(parts[0]); ok {
-		b, err := catalog.Read(parts[0])
-		if err != nil {
-			return "", err
+func expandSkill(catalog *skillcatalog.Catalog, command, id string) (string, error) {
+	if _, ok := catalog.Get(id); !ok {
+		for _, skill := range catalog.Skills() {
+			if len(skill.ID) > len(id) && (command == skill.ID || strings.HasPrefix(command, skill.ID+" ")) {
+				id = skill.ID
+			}
 		}
-		return fmt.Sprintf("Use skill %s:\n%s\n\n%s", parts[0], b, args), nil
 	}
-	return "", fmt.Errorf("unknown command /%s", parts[0])
+	body, err := catalog.Read(id)
+	if err != nil {
+		return "", err
+	}
+	args := strings.TrimPrefix(command[len(id):], " ")
+	return fmt.Sprintf("Use skill %s:\n%s\n\n%s", id, body, args), nil
+}
+
+const (
+	maxSkillPromptTokens = 1024
+	skillPromptHeading   = "\n\nAvailable skills (load with skill_view):\n"
+	skillPromptOmitted   = "More skills are available via skills_list and skill_view.\n"
+)
+
+func skillCatalogBudget(window contextpack.Budget, toolTokens int64) int64 {
+	if !window.Known {
+		return maxSkillPromptTokens
+	}
+	return min(maxSkillPromptTokens, max(0, window.Tokens-toolTokens)/8)
+}
+
+func skillPrompt(catalog *skillcatalog.Catalog, budget int64) string {
+	skills := catalog.Skills()
+	if budget <= 0 || len(skills) == 0 {
+		return ""
+	}
+	const omittedOnly = "\n\n" + skillPromptOmitted
+	best := ""
+	if contextpack.EstimateText(omittedOnly) <= budget {
+		best = omittedOnly
+	}
+	var prompt strings.Builder
+	prompt.WriteString(skillPromptHeading)
+	for _, skill := range skills {
+		prompt.WriteString(skill.ID)
+		prompt.WriteString(": ")
+		prompt.WriteString(skill.Description)
+		prompt.WriteByte('\n')
+		if contextpack.EstimateText(prompt.String()) > budget {
+			return best
+		}
+		if withNotice := prompt.String() + skillPromptOmitted; contextpack.EstimateText(withNotice) <= budget {
+			best = withNotice
+		}
+	}
+	return prompt.String()
 }

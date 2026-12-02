@@ -235,10 +235,10 @@ func textCompactionRequest(modelID string, output int64, window contextpack.Budg
 }
 
 func (e *Engine) compactNative(ctx context.Context, s session.Session, records []session.Record, b binding, focus string, options RunOptions, budget *runBudget) (string, *providerapi.Replay, error) {
-	messages, historyStart := e.contextMessages(s, records, "", b.config)
-	repaired := contextpack.RepairToolMessages(messages[1:])
+	messages, historyStart := appendHistory(nil, s, records, b.config)
+	repaired := contextpack.RepairToolMessages(messages)
 	// The retained prefix contains no tool batches, so repair leaves it intact.
-	if len(repaired) == historyStart-1 {
+	if len(repaired) == historyStart {
 		return "", nil, nil
 	}
 	summary, err := nativeSummaryText(s.Summary, focus, messages[historyStart:])

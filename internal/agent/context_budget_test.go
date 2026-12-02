@@ -118,7 +118,7 @@ func TestRunChecksKnownWindowAndAllowsUnknownWindowWithTools(t *testing.T) {
 					if len(req.Tools) == 0 || req.MaxOutputTokens != 768 {
 						t.Fatalf("tools = %d, output = %d", len(req.Tools), req.MaxOutputTokens)
 					}
-					if len(req.Messages) != 4 || req.Messages[3].Content != input {
+					if len(req.Messages) != 5 || req.Messages[4].Content != input {
 						t.Fatal("unknown window must send the full user turns")
 					}
 					return respond(h, "done")
@@ -158,7 +158,7 @@ func TestRunUsesExactCalibratedBudget(t *testing.T) {
 				Content: "calibrated", Outcome: providerapi.CompletionComplete, Usage: providerapi.Usage{InputTokens: actual},
 			}, h)
 		case 2:
-			if messageTokens != wantBudget || len(req.Messages) != 2 || req.Messages[1].Role != providerapi.RoleUser {
+			if messageTokens != wantBudget || len(req.Messages) != 3 || req.Messages[2].Role != providerapi.RoleUser {
 				t.Fatalf("exact-fit request = %d messages, %d tokens, want one user turn at %d tokens", len(req.Messages), messageTokens, wantBudget)
 			}
 		default:
@@ -169,7 +169,7 @@ func TestRunUsesExactCalibratedBudget(t *testing.T) {
 	b.config.ContextWindow, b.config.MaxTokens = contextWindow, output
 	engine, s := newMemoryTestEngine(t, b)
 	catalog, _ := engine.Skills(s.Workspace)
-	fixed := contextpack.EstimateMessage(providerapi.Message{Role: providerapi.RoleSystem, Content: engine.prefix(s, catalog)}) + contextpack.PerMessageOverhead
+	fixed := contextpack.EstimateMessages(engine.systemMessages(s, catalog, 0)) + contextpack.PerMessageOverhead
 	toolTokens := compactionTestToolTokens(engine, s)
 	input := strings.Repeat("x", int(4*(estimate-toolTokens-fixed)))
 	if answer, err := engine.Run(t.Context(), s.ID, input, RunOptions{}); err != nil || answer != "calibrated" {
@@ -206,8 +206,11 @@ func TestRunUsesExactCalibratedBudget(t *testing.T) {
 }
 
 func TestPackContextCountsOnlyStoredUserTurns(t *testing.T) {
-	const prefix, summary = "system prefix", "prior summary"
-	var engine Engine
+	const summary = "prior summary"
+	system := []providerapi.Message{
+		{Role: providerapi.RoleSystem, Content: "stable system prompt"},
+		{Role: providerapi.RoleSystem, Content: "runtime system prompt"},
+	}
 	s := session.Session{Summary: summary, SummaryThrough: 1}
 	b := runBinding(runTestProvider{})
 	oldReply := providerapi.Message{Role: providerapi.RoleAssistant, Content: "reply to an older question"}
@@ -217,7 +220,7 @@ func TestPackContextCountsOnlyStoredUserTurns(t *testing.T) {
 		{Role: providerapi.RoleTool, ToolCallID: "read", Content: "current result"},
 	}
 	want := append([]providerapi.Message{
-		{Role: providerapi.RoleSystem, Content: prefix},
+		system[0], system[1],
 		{Role: providerapi.RoleSystem, Content: "Earlier conversation summary:\n" + summary},
 	}, current...)
 	budget := contextpack.Budget{Known: true, Tokens: contextpack.EstimateMessages(want)}
@@ -238,8 +241,8 @@ func TestPackContextCountsOnlyStoredUserTurns(t *testing.T) {
 			for i, msg := range slices.Concat(tc.old, current) {
 				records = append(records, session.Record{ID: s.SummaryThrough + int64(i) + 1, Message: msg})
 			}
-			messages, historyStart := engine.contextMessages(s, records, prefix, b.config)
-			if historyStart != 3 || messages[historyStart-1].Role != providerapi.RoleUser {
+			messages, historyStart := appendHistory(system, s, records, b.config)
+			if historyStart != 4 || messages[historyStart-1].Role != providerapi.RoleUser {
 				t.Fatalf("expected a synthetic continuation before history at index %d", historyStart)
 			}
 			packed := contextpack.Pack(messages, contextpack.PackOptions{Budget: budget, HistoryStart: historyStart})
@@ -258,14 +261,14 @@ func TestRunCalibratesFromPackedPromptAndReusesItAcrossStepsAndSubmissions(t *te
 	var wantRatio promptRatio
 	b := compactionBinding(runTestProvider{stream: func(_ context.Context, req providerapi.CompletionRequest, h providerapi.StreamHandler) error {
 		calls++
-		if calls != 1 || len(req.Messages) != 2 || req.Messages[1].Content != "current" || len(req.Tools) == 0 {
+		if calls != 1 || len(req.Messages) != 3 || req.Messages[2].Content != "current" || len(req.Tools) == 0 {
 			t.Fatal("expected a single request with the packed current turn and tool definitions")
 		}
 		toolTokens := contextpack.EstimateTools(req.Tools)
 		estimate := contextpack.EstimateMessages(req.Messages) + toolTokens
 		actual := estimate + estimate/2
 		wantRatio = promptRatio{estimate, actual}
-		maxUser := usable*estimate/actual - toolTokens - contextpack.EstimateMessage(req.Messages[0]) - contextpack.PerMessageOverhead
+		maxUser := usable*estimate/actual - toolTokens - contextpack.EstimateMessages(req.Messages[:2]) - contextpack.PerMessageOverhead
 		steer = strings.Repeat("x", int(4*(maxUser+1)))
 		inbox <- steer
 		return providerapi.EmitResponse(providerapi.CompletionResponse{
@@ -404,7 +407,7 @@ func TestRunEstimatesToolsOnceAcrossStepsAndSteering(t *testing.T) {
 	s.Mode = session.Plan
 	catalog, _ := engine.Skills(s.Workspace)
 	planDefs := engine.registry(s, options, catalog, nil).Definitions(tools.Env{Workspace: s.Workspace, SessionID: s.ID, ReadOnly: true})
-	fixed := contextpack.EstimateMessage(providerapi.Message{Role: providerapi.RoleSystem, Content: engine.prefix(s, catalog)}) + contextpack.PerMessageOverhead
+	fixed := contextpack.EstimateMessages(engine.systemMessages(s, catalog, 0)) + contextpack.PerMessageOverhead
 	input := strings.Repeat("x", int(4*(usable-contextpack.EstimateTools(planDefs)-fixed)))
 	if _, err := engine.Run(t.Context(), s.ID, input, options); err != nil || calls != 4 {
 		t.Fatalf("plan Run at the exact budget = %v, total calls = %d", err, calls)

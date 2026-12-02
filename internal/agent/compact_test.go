@@ -573,7 +573,7 @@ func TestRunOverflowRetriesOnlyAfterCompactionProgress(t *testing.T) {
 						mainWindow = contextpack.UsableWindow(8192, 1024, 0).Tokens - contextpack.EstimateTools(req.Tools)
 						if streamCalls == 2 {
 							estimate := contextpack.EstimateMessages(req.Messages)
-							if estimate <= mainWindow*3/4 || estimate > mainWindow || len(req.Messages) < 2 || req.Messages[1].Replay == nil {
+							if estimate <= mainWindow*3/4 || estimate > mainWindow || len(req.Messages) < 3 || req.Messages[2].Replay == nil {
 								t.Fatalf("retry did not use the committed native window: estimated input = %d, budget = %d", estimate, mainWindow)
 							}
 						}
@@ -675,13 +675,13 @@ func TestRunUnknownWindowOverflowEstimatesOnlyUnarchivedHistory(t *testing.T) {
 	b := runBinding(runTestProvider{stream: func(_ context.Context, req providerapi.CompletionRequest, h providerapi.StreamHandler) error {
 		calls++
 		if calls == 1 {
-			if len(request.Messages) != 0 || len(req.Messages) != 5 ||
-				contextpack.EstimateMessage(req.Messages[0]) < 324 || contextpack.EstimateMessages(req.Messages[2:]) != 162 {
+			if len(request.Messages) != 0 || len(req.Messages) != 6 ||
+				contextpack.EstimateMessages(req.Messages[:2]) < 324 || contextpack.EstimateMessages(req.Messages[3:]) != 162 {
 				t.Fatal("expected the long system prefix, previous summary and all three unarchived messages before overflow")
 			}
 			return errors.New("context_length_exceeded")
 		}
-		if len(req.Messages) != 3 || !reflect.DeepEqual(req.Messages[1:], []providerapi.Message{
+		if len(req.Messages) != 4 || !reflect.DeepEqual(req.Messages[2:], []providerapi.Message{
 			{Role: providerapi.RoleSystem, Content: "Earlier conversation summary:\nnew summary"},
 			current,
 		}) {
@@ -715,22 +715,30 @@ func TestRunAutomaticCompactionUsesStrictCalibratedThresholdAndTail(t *testing.T
 	for _, extra := range []int64{0, 1} {
 		t.Run(fmt.Sprintf("tokens past threshold=%d", extra), func(t *testing.T) {
 			const oldAnswer = "old answer"
+			var system []providerapi.Message
 			b := compactionBinding(runTestProvider{stream: func(_ context.Context, req providerapi.CompletionRequest, h providerapi.StreamHandler) error {
 				if req.MaxOutputTokens != 1024 {
 					t.Fatalf("main output limit = %d, want 1024", req.MaxOutputTokens)
+				}
+				if len(req.Messages) < 2 || !reflect.DeepEqual(req.Messages[:2], system) {
+					t.Fatalf("inference did not reuse the original system messages: %+v", req.Messages)
 				}
 				return respond(h, "done")
 			}})
 			engine, s := newMemoryTestEngine(t, b)
 			engine.Config.Compaction = nil
 			var request providerapi.CompletionRequest
-			setCompactModel(engine, capturedSummary(&request), 8192, 2048)
+			setCompactModel(engine, textCompactionProvider{summarize: func(_ context.Context, req providerapi.CompletionRequest) (providerapi.CompletionResponse, error) {
+				request = req
+				writePromptFixture(t, filepath.Join(engine.ConfigDir, providerconfig.AgentsFilename), "Rule saved after compaction started.")
+				return summaryResponse("new summary"), nil
+			}}, 8192, 2048)
 			engine.recordPromptUsage(calibrationKey{b.config.ProviderID, b.config.ModelID, requestMain}, 100, providerapi.Usage{InputTokens: 150})
 			messageBudget := 4096 - compactionTestToolTokens(engine, s) // 6144 / 1.5 minus tools.
 			current := strings.Repeat("x", int(4*(messageBudget/3+1-contextpack.PerMessageOverhead)))
 			catalog, _ := engine.Skills(s.Workspace)
-			fixed := contextpack.EstimateMessages([]providerapi.Message{
-				{Role: providerapi.RoleSystem, Content: engine.prefix(s, catalog)},
+			system = engine.systemMessages(s, catalog, 0)
+			fixed := contextpack.EstimateMessages(system) + contextpack.EstimateMessages([]providerapi.Message{
 				{Role: providerapi.RoleUser},
 				{Role: providerapi.RoleAssistant, Content: oldAnswer},
 				{Role: providerapi.RoleUser, Content: current},
@@ -802,7 +810,7 @@ func TestRunPacksOldContextAfterPreventiveCompactionFails(t *testing.T) {
 			streamCalls := 0
 			p := runTestProvider{stream: func(_ context.Context, req providerapi.CompletionRequest, h providerapi.StreamHandler) error {
 				streamCalls++
-				if len(req.Messages) < 3 || req.Messages[1].Content != "Earlier conversation summary:\nold summary" {
+				if len(req.Messages) < 4 || req.Messages[2].Content != "Earlier conversation summary:\nold summary" {
 					t.Fatal("packed request lost the old summary")
 				}
 				return respond(h, "done")

@@ -11,11 +11,11 @@ import (
 	"github.com/yyZe0122/yunmengze-agent/internal/contextpack"
 	"github.com/yyZe0122/yunmengze-agent/internal/providerconfig"
 	"github.com/yyZe0122/yunmengze-agent/internal/session"
-	"github.com/yyZe0122/yunmengze-agent/internal/skillcatalog"
 	"github.com/yyZe0122/yunmengze-agent/internal/tools"
-	"github.com/yyZe0122/yunmengze-agent/internal/version"
 	"github.com/yyZe0122/yunmengze-agent/pkg/providerapi"
 )
+
+var errMessageRequired = errors.New("message is required")
 
 func (e *Engine) Run(ctx context.Context, id, input string, options RunOptions) (_ string, err error) {
 	emit := options.Emit
@@ -24,7 +24,7 @@ func (e *Engine) Run(ctx context.Context, id, input string, options RunOptions) 
 		options.Emit = func(event Event) { emitMu.Lock(); defer emitMu.Unlock(); emit(event) }
 	}
 	if strings.TrimSpace(input) == "" {
-		return "", errors.New("message is required")
+		return "", errMessageRequired
 	}
 	ctx, finish, err := e.beginRun(ctx)
 	if err != nil {
@@ -40,11 +40,15 @@ func (e *Engine) Run(ctx context.Context, id, input string, options RunOptions) 
 }
 
 func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, budget *runBudget) (string, error) {
-	s, token, release, err := e.acquireAndRecover(ctx, id)
+	token, release, err := e.acquireSession(ctx, id)
 	if err != nil {
 		return "", err
 	}
 	defer release()
+	s, err := e.store.Get(ctx, id)
+	if err != nil {
+		return "", err
+	}
 	b, err := e.resolve(s.Model)
 	if err != nil {
 		return "", err
@@ -53,11 +57,17 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 	for _, diagnostic := range diagnostics {
 		options.emit(Event{Type: "info", Text: "Skill skipped: " + diagnostic.Error()})
 	}
-	registry := e.registry(s, options, catalog, budget)
-	input, err = e.expand(input, catalog)
+	input, err = e.expandInput(input, catalog)
 	if err != nil {
 		return "", err
 	}
+	if input == "" {
+		return "", errMessageRequired
+	}
+	if err := e.recoverToolResults(ctx, s, token); err != nil {
+		return "", err
+	}
+	registry := e.registry(s, options, catalog, budget)
 	if _, err = e.store.AppendWithLease(ctx, id, token, providerapi.Message{Role: providerapi.RoleUser, Content: input}, providerapi.Usage{}); err != nil {
 		return "", err
 	}
@@ -65,11 +75,11 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 	defs := registry.Definitions(env)
 	toolTokens := contextpack.EstimateTools(defs)
 	inputWindow := contextpack.UsableWindow(b.config.ContextWindow, b.config.MaxTokens, 0)
+	system := e.systemMessages(s, catalog, skillCatalogBudget(inputWindow, toolTokens))
 	key := calibrationKey{b.config.ProviderID, b.config.ModelID, requestMain}
 	if env.Child {
 		key.kind = requestChild
 	}
-	prefix := e.prefix(s, catalog)
 	var records []session.Record
 	after := s.SummaryThrough
 	last := ""
@@ -92,11 +102,11 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 					options.Inbox = nil
 					continue
 				}
-				text, err = e.expand(text, catalog)
+				text, err = e.expandInput(text, catalog)
 				if err != nil {
 					return last, err
 				}
-				if strings.TrimSpace(text) == "" {
+				if text == "" {
 					continue
 				}
 				if _, err = e.store.AppendWithLease(ctx, id, token, providerapi.Message{Role: providerapi.RoleUser, Content: text}, providerapi.Usage{}); err != nil {
@@ -127,7 +137,7 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 		for len(records) > 0 && records[0].ID <= s.SummaryThrough {
 			records = records[1:]
 		}
-		messages, historyStart := e.contextMessages(s, records, prefix, b.config)
+		messages, historyStart := appendHistory(system, s, records, b.config)
 		window := e.messageBudget(inputWindow, key, toolTokens)
 		if window.Known && window.Tokens == 0 {
 			return last, errors.New("output limit and tool definitions leave no input budget in the model context window")
@@ -147,7 +157,7 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 				for len(records) > 0 && records[0].ID <= s.SummaryThrough {
 					records = records[1:]
 				}
-				messages, historyStart = e.contextMessages(s, records, prefix, b.config)
+				messages, historyStart = appendHistory(system, s, records, b.config)
 				options.emit(Event{Type: "info", Text: "Context compacted"})
 			}
 		}
@@ -242,67 +252,4 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 			repeats.add(toolBatchSignature(assistant.ToolCalls, results))
 		}
 	}
-}
-
-func (e *Engine) prefix(s session.Session, catalog *skillcatalog.Catalog) string {
-	prefix := fmt.Sprintf("YunmengZe %s is a local coding agent. Complete the user's task using the available tools. Tool errors are observations; use them to correct your next step.\nMode: %s. Workspace: %s. Model: %s.\n", version.Version, s.Mode, s.Workspace, s.Model)
-	if s.Mode == session.Plan {
-		prefix += "Plan mode is read-only. Inspect and explain; do not try to bypass unavailable tools.\n"
-	} else {
-		prefix += "Agent tools execute directly without approval prompts. Work within the user's request.\n"
-	}
-	prefix += providerconfig.OverlayAgents(e.ConfigDir, s.Workspace)
-	skills := catalog.Skills()
-	if len(skills) > 0 {
-		prefix += "\nAvailable skills (load with skill_view):\n"
-		for _, sk := range skills {
-			prefix += sk.ID + ": " + sk.Description + "\n"
-		}
-	}
-	if e.Config.TaskEnabled() && s.ParentID == "" {
-		prefix += "\nUse task only when substantial independent work benefits from delegation. Set independent only for tasks with no dependencies and no overlapping files; never delegate routine small edits. The parent integrates results.\n"
-	}
-	prefix += "\nUTC date: " + time.Now().UTC().Format("2006-01-02")
-	return prefix
-}
-
-func (e *Engine) messages(s session.Session, records []session.Record, prefix string, model providerconfig.Resolved) []providerapi.Message {
-	messages, _ := e.contextMessages(s, records, prefix, model)
-	return messages
-}
-
-// contextMessages returns the provider view and the start of its stored history.
-func (e *Engine) contextMessages(s session.Session, records []session.Record, prefix string, model providerconfig.Resolved) ([]providerapi.Message, int) {
-	out := []providerapi.Message{{Role: providerapi.RoleSystem, Content: prefix}}
-	replayProtocol := string(model.Protocol)
-	switch model.Protocol {
-	case providerconfig.ProtocolAnthropicMessages:
-		replayProtocol = "anthropic"
-	case providerconfig.ProtocolGeminiGenerate:
-		replayProtocol = "gemini"
-	}
-	replayProvider := model.ProviderID + "/" + replayProtocol
-	native := model.Protocol == providerconfig.ProtocolOpenAIResponses && s.SummaryReplay != nil && s.SummaryReplay.Provider == replayProvider && s.SummaryReplay.Model == model.ModelID
-	if native {
-		out = append(out, providerapi.Message{Role: providerapi.RoleAssistant, Replay: s.SummaryReplay})
-	}
-	if !native && s.Summary != "" {
-		out = append(out, providerapi.Message{Role: providerapi.RoleSystem, Content: "Earlier conversation summary:\n" + s.Summary})
-	}
-	if !native && len(records) > 0 && records[0].Message.Role != providerapi.RoleUser {
-		out = append(out, providerapi.Message{Role: providerapi.RoleUser, Content: "Continue the current task described in the summary, observing all user constraints."})
-	}
-	historyStart := len(out)
-	for _, r := range records {
-		msg := r.Message
-		if msg.Replay != nil && !providerapi.HasReplayContent(msg.Replay) {
-			msg.Replay = nil
-		}
-		if msg.Role == providerapi.RoleAssistant && msg.Content == "" && len(msg.ToolCalls) == 0 &&
-			msg.ReplayFor(replayProvider, model.ModelID) == nil {
-			continue
-		}
-		out = append(out, msg)
-	}
-	return out, historyStart
 }
