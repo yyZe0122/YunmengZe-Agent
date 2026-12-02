@@ -112,7 +112,7 @@ The following switches default to `true`, including when omitted. Set a switch t
 | MCP integrations | `mcp.enabled` |
 | Automatic context compaction | `chat.compaction.enabled` |
 
-Manual `/compact` remains available when automatic compaction is off.
+Manual `/compact [focus]` remains available when automatic compaction is off. The session log stores the original transcript and publishes each summary with an anchor marking the last record it covers. [Context compaction](docs/wiki/architecture.md#上下文与压缩)
 
 Missing credential references block startup only for the main model or enabled capabilities. Other affected models appear unavailable and report the reason when selected. Configuration, resolved credentials and resolution errors are fixed at startup; restart after changing them. See [configuration](docs/wiki/configuration.md) for model roles, defaults and enabled-feature dependencies.
 

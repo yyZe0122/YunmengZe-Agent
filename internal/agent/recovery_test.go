@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/yyZe0122/yunmengze-agent/internal/contextpack"
 	"github.com/yyZe0122/yunmengze-agent/internal/providerconfig"
 	"github.com/yyZe0122/yunmengze-agent/internal/session"
 	"github.com/yyZe0122/yunmengze-agent/internal/tools"
@@ -174,54 +175,111 @@ func TestCompactKeepsPriorSummaryWhenModelDoesNotComplete(t *testing.T) {
 
 func TestNativeCompactRepairsMiddleToolBatchInWireInput(t *testing.T) {
 	type inputItem struct {
-		Type   string `json:"type"`
-		CallID string `json:"call_id"`
-		Output string `json:"output"`
+		Type      string `json:"type"`
+		Role      string `json:"role"`
+		Content   string `json:"content"`
+		CallID    string `json:"call_id"`
+		Output    string `json:"output"`
+		Encrypted string `json:"encrypted_content"`
+	}
+	type compactInput struct {
+		Input        []inputItem
+		Instructions string
 	}
 	var requests atomic.Int32
-	inputs := make(chan []inputItem, 1)
+	inputs := make(chan compactInput, 1)
 	b := httpTestBinding(t, providerconfig.ProtocolOpenAIResponses, func(w http.ResponseWriter, r *http.Request) {
 		if requests.Add(1) != 1 || r.URL.Path != "/v1/responses/compact" {
 			http.Error(w, "unexpected request "+r.URL.Path, http.StatusBadRequest)
 			return
 		}
-		var body struct{ Input []inputItem }
+		var body compactInput
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		inputs <- body.Input
+		inputs <- body
 		_, _ = io.WriteString(w, `{"output":[{"type":"compaction","encrypted_content":"window"}]}`)
 	})
 	b.config.NativeCompaction = true
 	engine, s := newTestEngine(t, b)
+	const focus = "保留完整 \"重点\"\n以及下一步"
+	const middle = "/keep/the/middle"
+	previous := strings.Repeat("旧", 1700) + middle + strings.Repeat("摘", 1700)
+	start := "start " + strings.Repeat("问", 240)
+	recorded := "saved result " + strings.Repeat("查", 240)
+	next := "next turn " + strings.Repeat("续", 240)
+	s = seedCompactionSummary(t, engine, s, previous, oldCompactionReplay())
 	missing := questionCall("missing")
-	appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleUser, Content: "start"})
+	appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleUser, Content: start})
+	appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleAssistant, Thinking: "empty assistant"})
 	appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleAssistant, ToolCalls: []providerapi.ToolCall{missing, questionCall("recorded")}})
-	appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleTool, ToolCallID: "recorded", Content: "saved result"})
+	appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleTool, ToolCallID: "recorded", Content: recorded})
 	appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleTool, ToolCallID: "stray", Content: "unmatched"})
-	appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleUser, Content: "next turn"})
-	through := appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleAssistant, Content: "reply"})
+	appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleUser, Content: next})
+	appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleAssistant, Content: "reply"})
+	through := appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleAssistant})
 	before := sessionRecords(t, engine, s.ID)
-	if err := engine.Compact(t.Context(), s.ID, "focus"); err != nil {
+	if err := engine.Compact(t.Context(), s.ID, focus); err != nil {
 		t.Fatal(err)
 	}
 	got, err := engine.GetSession(t.Context(), s.ID)
 	if err != nil || got.SummaryThrough != through || got.SummaryReplay == nil || !got.SummaryReplay.Canonical || requests.Load() != 1 {
 		t.Fatalf("native compact = %+v, %v, requests = %d", got, err, requests.Load())
 	}
+	wire := <-inputs
+	wantInput := []inputItem{
+		{Type: "compaction", Encrypted: "old-ciphertext"},
+		{Role: "user", Content: start},
+		{Type: "function_call", CallID: "missing"}, {Type: "function_call", CallID: "recorded"},
+		{Type: "function_call_output", CallID: "missing", Output: contextpack.UnknownToolResult(missing).Content},
+		{Type: "function_call_output", CallID: "recorded", Output: recorded},
+		{Role: "user", Content: next}, {Role: "assistant", Content: "reply"},
+	}
+	if !reflect.DeepEqual(wire.Input, wantInput) || !strings.HasSuffix(wire.Instructions, focus) {
+		t.Fatalf("native compaction input = %+v", wire)
+	}
 	var results []inputItem
-	for _, item := range <-inputs {
+	for _, item := range wire.Input {
 		if item.Type == "function_call_output" {
 			results = append(results, item)
 		}
 	}
-	if len(results) != 2 || results[0].CallID != "missing" || results[1].CallID != "recorded" || results[1].Output != "saved result" {
+	if len(results) != 2 || results[0].CallID != "missing" || results[1].CallID != "recorded" || results[1].Output != recorded {
 		t.Fatalf("native compaction tool results = %+v", results)
 	}
 	assertUnknownToolResult(t, providerapi.Message{Role: providerapi.RoleTool, ToolCallID: results[0].CallID, Content: results[0].Output}, missing)
 	if records := sessionRecords(t, engine, s.ID); !reflect.DeepEqual(records, before) {
 		t.Fatalf("native compaction modified original records: %+v", records)
+	}
+	if len(got.Summary) > 12000 || !strings.Contains(got.Summary, previous) || !strings.Contains(got.Summary, focus) ||
+		!strings.Contains(got.Summary, "assistant: reply") || strings.Contains(got.Summary, "old-ciphertext") ||
+		strings.Contains(got.Summary, "outcome_unknown") {
+		t.Fatalf("native text backup lost required text or included synthetic content (%d bytes)", len(got.Summary))
+	}
+	for _, dest := range []struct{ provider, model string }{{"other", "model"}, {"test", "other"}} {
+		switched := b
+		switched.config.ProviderID, switched.config.ModelID = dest.provider, dest.model
+		switched.provider = runTestProvider{stream: func(_ context.Context, req providerapi.CompletionRequest, h providerapi.StreamHandler) error {
+			if req.Model != dest.model || len(req.Messages) < 3 || req.Messages[1].Role != providerapi.RoleSystem ||
+				req.Messages[1].Content != "Earlier conversation summary:\n"+got.Summary {
+				t.Fatalf("request after switch to %s/%s did not use the text backup", dest.provider, dest.model)
+			}
+			for _, message := range req.Messages {
+				if message.Replay != nil || strings.Contains(message.Content, "old-ciphertext") {
+					t.Fatalf("native window leaked to %s/%s", dest.provider, dest.model)
+				}
+			}
+			return respond(h, "continued")
+		}}
+		ref := dest.provider + "/" + dest.model
+		engine.providers[ref] = switched
+		if err := engine.SetModel(t.Context(), got, ref); err != nil {
+			t.Fatal(err)
+		}
+		if answer, err := engine.Run(t.Context(), s.ID, "after model switch", RunOptions{}); err != nil || answer != "continued" {
+			t.Fatalf("Run after switch = %q, %v", answer, err)
+		}
 	}
 }
 

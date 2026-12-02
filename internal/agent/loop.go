@@ -67,7 +67,7 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 	var records []session.Record
 	after := s.SummaryThrough
 	last := ""
-	overflowRetried := false
+	overflowAttempted, retryingOverflow := false, false
 	repeats := repeatWindow{limit: e.Config.RepeatLimit}
 	if repeats.limit <= 0 {
 		repeats.limit = providerconfig.DefaultRepeatLimit
@@ -126,8 +126,12 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 		if window <= 0 {
 			return last, errors.New("tool definitions exceed the model context window")
 		}
-		if e.Config.CompactionEnabled() && contextpack.EstimateMessages(messages) > window*3/4 {
-			if changed, compactErr := e.compact(ctx, &s, token, records, "", options, budget); errors.Is(compactErr, session.ErrBusy) || isRunLimit(compactErr) {
+		if !retryingOverflow && e.Config.CompactionEnabled() && contextpack.EstimateMessages(messages) > window*3/4 {
+			changed, compactErr := e.compact(ctx, &s, token, records, "", options, budget)
+			if cause := context.Cause(ctx); cause != nil {
+				return last, cause
+			}
+			if errors.Is(compactErr, session.ErrBusy) || isRunLimit(compactErr) {
 				return last, compactErr
 			} else if compactErr != nil {
 				options.emit(Event{Type: "info", Text: "Compaction failed: " + compactErr.Error()})
@@ -139,6 +143,7 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 				options.emit(Event{Type: "info", Text: "Context compacted"})
 			}
 		}
+		retryingOverflow = false
 		packed := contextpack.Pack(messages, contextpack.PackOptions{Budget: window})
 		if packed.OverBudget {
 			return last, errors.New("current turn exceeds the model context window; use a model with a larger window")
@@ -148,11 +153,20 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 		}
 		response, partial, streamErr := e.stream(ctx, b, providerapi.CompletionRequest{Model: b.config.ModelID, Messages: packed.Messages, Tools: defs}, options)
 		if streamErr != nil {
-			if partial.Content == "" && partial.Thinking == "" && !overflowRetried && e.Config.CompactionEnabled() && providerapi.IsContextOverflow(streamErr) {
-				overflowRetried = true
-				if changed, ce := e.compact(ctx, &s, token, records, "", options, budget); errors.Is(ce, session.ErrBusy) || isRunLimit(ce) {
+			if partial.Content == "" && partial.Thinking == "" && !overflowAttempted && e.Config.CompactionEnabled() && providerapi.IsContextOverflow(streamErr) {
+				overflowAttempted = true
+				changed, ce := e.compact(ctx, &s, token, records, "", options, budget)
+				if cause := context.Cause(ctx); cause != nil {
+					return last, cause
+				}
+				if errors.Is(ce, session.ErrBusy) || isRunLimit(ce) {
 					return last, ce
-				} else if ce == nil && changed {
+				}
+				if ce != nil {
+					return partial.Content, errors.Join(streamErr, ce)
+				}
+				if changed {
+					retryingOverflow = true
 					continue
 				}
 			}
@@ -239,7 +253,14 @@ func (e *Engine) prefix(s session.Session, catalog *skillcatalog.Catalog) string
 	prefix += "\nUTC date: " + time.Now().UTC().Format("2006-01-02")
 	return prefix
 }
+
 func (e *Engine) messages(s session.Session, records []session.Record, prefix string, model providerconfig.Resolved) []providerapi.Message {
+	messages, _ := e.contextMessages(s, records, prefix, model)
+	return messages
+}
+
+// contextMessages returns the provider view and the start of its stored history.
+func (e *Engine) contextMessages(s session.Session, records []session.Record, prefix string, model providerconfig.Resolved) ([]providerapi.Message, int) {
 	out := []providerapi.Message{{Role: providerapi.RoleSystem, Content: prefix}}
 	replayProtocol := string(model.Protocol)
 	switch model.Protocol {
@@ -259,14 +280,17 @@ func (e *Engine) messages(s session.Session, records []session.Record, prefix st
 	if !native && len(records) > 0 && records[0].Message.Role != providerapi.RoleUser {
 		out = append(out, providerapi.Message{Role: providerapi.RoleUser, Content: "Continue the current task described in the summary, observing all user constraints."})
 	}
+	historyStart := len(out)
 	for _, r := range records {
-		if r.Message.Role == providerapi.RoleAssistant && r.Message.Content == "" && len(r.Message.ToolCalls) == 0 {
-			if r.Message.ReplayFor(replayProvider, model.ModelID) == nil || !providerapi.HasReplayContent(r.Message.Replay) {
-				// Keep the stored record and skip an empty assistant request message.
-				continue
-			}
+		msg := r.Message
+		if msg.Replay != nil && !providerapi.HasReplayContent(msg.Replay) {
+			msg.Replay = nil
 		}
-		out = append(out, r.Message)
+		if msg.Role == providerapi.RoleAssistant && msg.Content == "" && len(msg.ToolCalls) == 0 &&
+			msg.ReplayFor(replayProvider, model.ModelID) == nil {
+			continue
+		}
+		out = append(out, msg)
 	}
-	return out
+	return out, historyStart
 }

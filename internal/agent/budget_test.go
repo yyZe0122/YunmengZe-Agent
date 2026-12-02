@@ -489,11 +489,11 @@ func TestRunChargesNativeCompactionAndActualSummaryFallback(t *testing.T) {
 					t.Errorf("compaction request deadline = %v, %t", deadline, ok)
 				}
 			}
-			b := runBinding(nativeRunTestProvider{
+			b := nativeCompactionBinding(nativeRunTestProvider{
 				compact: func(ctx context.Context) error {
 					native++
 					checkDeadline(ctx)
-					return errors.New("native compaction rejected")
+					return &providerapi.ProviderError{Provider: "test", Kind: providerapi.ErrorProtocol, Err: errors.New("invalid compacted window")}
 				},
 				runTestProvider: runTestProvider{
 					complete: func(ctx context.Context) (providerapi.CompletionResponse, error) {
@@ -507,11 +507,12 @@ func TestRunChargesNativeCompactionAndActualSummaryFallback(t *testing.T) {
 					},
 				},
 			})
-			b.config.ContextWindow, b.config.MaxTokens, b.config.NativeCompaction = 8192, 1024, true
-			engine, s := newMemoryTestEngine(t, b)
+			engine, s := newTestEngine(t, b)
 			engine.Config.Compaction, engine.Config.MaxIterations = nil, test.steps
-			appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleUser, Content: strings.Repeat("earlier words ", 1800)})
-			appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleAssistant, Content: "old reply"})
+			s = seedCompactionSummary(t, engine, s, "prior summary", oldCompactionReplay())
+			want := snapshotCompactionState(s)
+			appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleUser, Content: strings.Repeat("earlier words ", 1050)})
+			through := appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleAssistant, Content: "old reply"})
 			current := strings.Repeat("new details ", 900)
 			var err error
 			if test.manual {
@@ -525,10 +526,19 @@ func TestRunChargesNativeCompactionAndActualSummaryFallback(t *testing.T) {
 			if !test.manual && test.stream == 0 {
 				wantErr = errMaxIterations
 			}
-			saved, readErr := engine.GetSession(t.Context(), s.ID)
-			if !errors.Is(err, wantErr) || readErr != nil || native != 1 || summary != test.summary || stream != test.stream ||
-				(saved.SummaryThrough > 0) != (test.summary > 0) {
-				t.Fatalf("run = %v, stored session = %+v (%v), model calls native=%d summary=%d stream=%d", err, saved, readErr, native, summary, stream)
+			if !errors.Is(err, wantErr) || native != 1 || summary != test.summary || stream != test.stream {
+				t.Errorf("run = %v, model calls native=%d summary=%d stream=%d", err, native, summary, stream)
+			}
+			if test.summary > 0 {
+				want.Summary, want.SummaryThrough, want.SummaryReplay = "short summary", through, nil
+			}
+			assertCompactionState(t, readCompactionSession(t, engine, s.ID), want)
+			if test.summary == 0 {
+				native, summary, stream = 0, 0, 0
+				assertBudgetStopsCompaction(t, engine, want, wantErr)
+				if native != 1 || summary != 0 || stream != 0 {
+					t.Errorf("direct compaction calls: native=%d summary=%d stream=%d", native, summary, stream)
+				}
 			}
 		})
 	}
@@ -570,7 +580,7 @@ func TestRunChargesSummaryAndNewStreamAfterOverflow(t *testing.T) {
 }
 
 func TestRunDurationInterruptsNativeCompactionWithoutSummaryFallback(t *testing.T) {
-	native, fallback := 0, 0
+	native, fallback, stream := 0, 0, 0
 	b := runBinding(nativeRunTestProvider{
 		compact: func(ctx context.Context) error {
 			native++
@@ -583,21 +593,43 @@ func TestRunDurationInterruptsNativeCompactionWithoutSummaryFallback(t *testing.
 				return providerapi.CompletionResponse{}, errors.New("unexpected summary")
 			},
 			stream: func(_ context.Context, _ providerapi.CompletionRequest, h providerapi.StreamHandler) error {
+				stream++
 				return respond(h, "unexpected stream")
 			},
 		},
 	})
 	b.config.ContextWindow, b.config.MaxTokens, b.config.NativeCompaction = 8192, 1024, true
-	engine, s := newMemoryTestEngine(t, b)
+	engine, s := newTestEngine(t, b)
 	engine.Config.Compaction, engine.Config.MaxDuration = nil, time.Second
+	s = seedCompactionSummary(t, engine, s, "prior summary", oldCompactionReplay())
+	want := snapshotCompactionState(s)
 	appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleUser, Content: strings.Repeat("earlier words ", 1800)})
 	appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleAssistant, Content: "old reply"})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	_, err := engine.Run(ctx, s.ID, strings.Repeat("new details ", 900), RunOptions{})
-	if !errors.Is(err, errMaxDuration) || native != 1 || fallback != 0 {
-		t.Fatalf("Run = %v, native requests = %d, fallback requests = %d", err, native, fallback)
+	if !errors.Is(err, errMaxDuration) || native != 1 || fallback != 0 || stream != 0 {
+		t.Fatalf("Run = %v, model calls native=%d summary=%d stream=%d", err, native, fallback, stream)
 	}
+	assertCompactionState(t, readCompactionSession(t, engine, s.ID), want)
+	native, fallback, stream = 0, 0, 0
+	assertBudgetStopsCompaction(t, engine, want, errMaxDuration)
+	if native != 1 || fallback != 0 || stream != 0 {
+		t.Errorf("direct compaction calls: native=%d summary=%d stream=%d", native, fallback, stream)
+	}
+}
+
+func assertBudgetStopsCompaction(t *testing.T, engine *Engine, want session.Session, wantErr error) {
+	t.Helper()
+	s, token, records, release := lockCompactionHistory(t, engine, want.ID)
+	defer release()
+	ctx, budget := newRunBudget(t.Context(), engine.Config)
+	defer budget.finish()
+	if changed, err := engine.compact(ctx, &s, token, records, "", RunOptions{}, budget); changed || !errors.Is(err, wantErr) {
+		t.Fatalf("compact = %t, %v, want no change and %v", changed, err, wantErr)
+	}
+	assertCompactionState(t, s, want)
+	assertCompactionState(t, readCompactionSession(t, engine, s.ID), want)
 }
 
 func TestRunDoesNotChargeSkippedCompaction(t *testing.T) {
