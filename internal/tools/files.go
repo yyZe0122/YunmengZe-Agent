@@ -35,24 +35,35 @@ func Path(workspace, p string) (string, error) {
 }
 func digest(b []byte) string { sum := sha256.Sum256(b); return hex.EncodeToString(sum[:]) }
 func ReadFile(path string, maxBytes int64) ([]byte, error) {
-	f, e := openReadFile(path)
+	f, _, e := openRegularReadFile(path)
 	if e != nil {
 		return nil, e
 	}
 	defer f.Close()
-	info, e := f.Stat()
-	if e != nil {
-		return nil, e
-	}
-	if !info.Mode().IsRegular() {
-		return nil, errors.New("path is not a regular file")
-	}
 	b, e := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if e == nil && int64(len(b)) > maxBytes {
 		return nil, fmt.Errorf("file exceeds %d bytes", maxBytes)
 	}
 	return b, e
 }
+
+func openRegularReadFile(path string) (*os.File, int64, error) {
+	f, err := openReadFile(path)
+	if err != nil {
+		return nil, 0, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, 0, err
+	}
+	if !info.Mode().IsRegular() {
+		f.Close()
+		return nil, 0, errors.New("path is not a regular file")
+	}
+	return f, info.Size(), nil
+}
+
 func atomicWrite(ctx context.Context, path string, b []byte, replace bool) (published bool, err error) {
 	mode := os.FileMode(0644)
 	if replace {
@@ -111,65 +122,7 @@ func renameOrLinkNewFile(source, target string, rename func(string, string) erro
 	}
 }
 
-func beginFileRead(versions *FileVersions, sessionID, path string) (*fileReadTicket, error) {
-	// A read snapshot and ticket are taken together relative to a publication.
-	fileMutation.Lock()
-	defer fileMutation.Unlock()
-	path, err := resolveFileTarget(path)
-	if err != nil {
-		return nil, err
-	}
-	target, err := snapshotFileTarget(path)
-	if err != nil {
-		return nil, err
-	}
-	return versions.beginRead(sessionID, target), nil
-}
-
 func (r *Registry) files(versions *FileVersions) {
-	r.Register(Tool{Name: "read", Description: "Read UTF-8 text with 1-based line offset. Returns the full file SHA-256 and records it for writes and edits in this session.", ReadOnly: true, Schema: Schema(`{"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1}}`, "path"), Handler: func(ctx context.Context, e Env, raw json.RawMessage) (any, error) {
-		var a struct {
-			Path   string `json:"path"`
-			Offset int    `json:"offset"`
-			Limit  int    `json:"limit"`
-		}
-		if err := Decode(raw, &a); err != nil {
-			return nil, err
-		}
-		p, err := Path(e.Workspace, a.Path)
-		if err != nil {
-			return nil, err
-		}
-		ticket, err := beginFileRead(versions, e.SessionID, p)
-		if err != nil {
-			return nil, err
-		}
-		defer versions.cancelRead(ticket)
-		b, err := ReadFile(ticket.target.exactPath, fileSizeLimit)
-		if err != nil {
-			return nil, err
-		}
-		if !utf8.Valid(b) {
-			return nil, errors.New("file is not UTF-8 text")
-		}
-		if err = ctx.Err(); err != nil {
-			return nil, err
-		}
-		lines := strings.Split(strings.ReplaceAll(strings.TrimPrefix(string(b), "\ufeff"), "\r\n", "\n"), "\n")
-		if a.Offset <= 0 {
-			a.Offset = 1
-		}
-		if a.Limit <= 0 || a.Limit > 2000 {
-			a.Limit = 2000
-		}
-		start := min(a.Offset-1, len(lines))
-		end := min(start+a.Limit, len(lines))
-		hash, content := digest(b), strings.Join(lines[start:end], "\n")
-		if err := versions.finishRead(ctx, ticket, hash); err != nil {
-			return nil, err
-		}
-		return map[string]any{"path": p, "sha256": hash, "total_lines": len(lines), "offset": a.Offset, "content": content}, nil
-	}})
 	const expectedSHA256Schema = `{"type":"string","description":"64 hexadecimal digits from a full file SHA-256"}`
 	for _, name := range []string{"write", "edit"} {
 		properties := `{"path":{"type":"string"},"expected_sha256":` + expectedSHA256Schema + `,"content":{"type":"string"}}`

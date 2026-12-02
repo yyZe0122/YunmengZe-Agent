@@ -125,6 +125,8 @@ Missing credential references block startup only for the main model or enabled c
 | `agent` — default | Executes tools with your current OS account's access, including file changes and shell commands, without approval prompts. |
 | `plan` | Allows inspection, search and discussion. The tool registry blocks file changes, shell and MCP. |
 
+`read` streams UTF-8 pages with a 16 KiB JSON cap. A default read scans files up to 8 MiB to record a full SHA-256. Use `page_only: true` for a fast page or start with `offset_bytes: 0` and follow `next_offset_bytes` to page through large files.
+
 The built-in `write` and `edit` tools check existing files against a SHA-256 from the current session or an explicit `expected_sha256`. With either proof, a missing file or parent directory causes a deletion conflict. New files are created exclusively, preserving any directory entry that another process creates first. [File tools](docs/wiki/tools.md#文件命令与网页)
 
 In the terminal UI, press **Tab** to switch modes while idle, **Ctrl+L** to choose a model, and **Ctrl+S** to resume a session. **Enter** sends a message or queues steering during a run; **Esc** cancels the turn. `/help` lists commands.

@@ -10,6 +10,8 @@ Disabled capabilities are omitted from the tool registry. The web switch governs
 
 Each tool call receives cancellation and a deadline. Shell cancellation terminates the process tree. Cancellation of an active MCP stdio call closes its pipes, terminates its process tree and waits for it to exit. The [tool reference](docs/wiki/tools.md) documents output and input limits.
 
+`read` accepts regular files. The default scan records a write proof only after it validates all raw bytes as UTF-8 and reaches EOF within 8 MiB. Fast pages, including those for oversized files, preserve any existing proof. Each page fits the registry limit and a 16 KiB cap on serialized JSON.
+
 The built-in `write` and `edit` tools recheck the raw bytes of existing files against a current-session proof or an explicit `expected_sha256`. When both are present, both must match. Proofs are kept in memory by the current Engine. A missing target with a proof causes a deletion conflict. A new `write` publishes exclusively, preserving a directory entry created first by a competing process. External editors and shell commands can still change existing files between the check and replacement.
 
 Rules and skills are instruction text. Injection scanning and linked-file containment apply at their respective loading paths. Tool permissions are checked separately. Skill discovery bounds frontmatter reads to 1 MiB and scans the ID, name and description. Skill bodies and linked files also have a 1 MiB read limit. Suspicious phrases produce diagnostics, while invalid encoding and hidden control characters fail validation. Phrase scanning is not a security boundary. Remote pages and MCP responses are external task data.

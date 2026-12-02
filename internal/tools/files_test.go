@@ -654,7 +654,7 @@ func readAcrossFileWrite(t *testing.T, r *Registry, env Env, name string, write 
 	resume <- struct{}{}
 	select {
 	case got := <-done:
-		if got.err != nil || got.value.(map[string]any)["sha256"] != fileFixtureHash("before") {
+		if got.err != nil || got.value.(readPage).SHA256 != fileFixtureHash("before") {
 			t.Fatalf("earlier read = %+v", got)
 		}
 	case <-ctx.Done():
@@ -777,7 +777,6 @@ func TestFileSizeLimits(t *testing.T) {
 	path := filepath.Join(env.Workspace, "large.txt")
 	oversized := strings.Repeat("x", fileSizeLimit+1)
 	writeFileFixture(t, path, oversized)
-	callFileTool(t, r, env, "read", `{"path":"large.txt","limit":1}`, "file exceeds 8388608 bytes")
 	for _, tool := range []string{"write", "edit"} {
 		callFileTool(t, r, env, tool, fileMutationArgs(tool, "large.txt", "x", "small", fileFixtureHash(oversized)), "file exceeds 8388608 bytes")
 	}

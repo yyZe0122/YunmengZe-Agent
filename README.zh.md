@@ -125,6 +125,8 @@ ymz run --json "总结当前工作区的修改"
 | `agent`，默认 | 使用当前操作系统账户的权限执行工具，包括修改文件和运行 shell，不弹出审批请求。 |
 | `plan` | 允许阅读、搜索与讨论。工具注册表阻止文件修改、shell 和 MCP。 |
 
+`read` 流式返回 UTF-8 文本，每页 JSON 最多 16 KiB。默认扫描至多 8 MiB 的文件并记录完整 SHA-256。用 `page_only: true` 快速取页，或用 `offset_bytes: 0` 开始，按 `next_offset_bytes` 翻阅大文件。
+
 内置 `write` 和 `edit` 修改已有文件前，会校验本会话记录的 SHA-256 或显式传入的 `expected_sha256`。带证明的文件或父目录已删除时，修改会报删除冲突。新文件采用排他发布，若其他进程抢先创建则保留对方的文件。[文件工具](docs/wiki/tools.md#文件命令与网页)
 
 TUI 空闲时按 **Tab** 切换模式，**Ctrl+L** 选择模型，**Ctrl+S** 恢复会话。**Enter** 发送消息，运行中则排队补充要求；**Esc** 取消本轮。输入 `/help` 查看命令。

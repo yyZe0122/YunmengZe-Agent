@@ -61,6 +61,7 @@ func New() *Registry {
 // NewWithFileVersions shares file proofs with other registries using versions.
 func NewWithFileVersions(versions *FileVersions) *Registry {
 	r := &Registry{tools: map[string]Tool{}, Timeout: 10 * time.Minute, MaxOutput: 64000}
+	r.registerRead(versions)
 	r.files(versions)
 	r.search()
 	r.Register(Tool{Name: "shell", Description: "Execute a shell command in the workspace. Includes stdout, stderr and exit code.", Schema: Schema(`{"command":{"type":"string"},"timeout_seconds":{"type":"integer","minimum":1,"maximum":600}}`, "command"), Handler: runShell})

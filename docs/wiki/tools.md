@@ -10,7 +10,7 @@
 
 | 工具 | 参数 | 模式 | 行为 |
 | --- | --- | --- | --- |
-| `read` | `path`；（`offset`、`limit`） | 两者 | 完整读取最多 8 MiB 的 UTF-8 普通文件。返回指定行范围、总行数和原始字节 SHA-256。`offset` 从 1 开始，`limit` 默认且最多 2000 行 |
+| `read` | `path`（可选 `offset`、`limit`、`page_only`、`offset_bytes`） | 两者 | 流式读取 UTF-8 普通文件，支持按行或原始字节分页 |
 | `write` | `path`、`content`；（`expected_sha256`） | agent | 排他新建或经哈希校验后替换，最多 8 MiB。新建时自动创建父目录，返回新哈希和有界差异预览 |
 | `edit` | `path`、`old_text`、`new_text`；（`expected_sha256`、`all`） | agent | 经哈希校验后精确替换。`old_text` 不能为空，零匹配或多匹配且未设 `all` 时失败。匹配兼容 LF / CRLF，保留 BOM 和未修改区域的换行 |
 | `glob` / `grep` | `pattern`；（`path`、`limit`、`respect_gitignore`） | 两者 | 仅搜索会话工作区，默认遵循 `.gitignore`。glob 支持 `*`、`?`、`**`，grep 使用 Go 正则 |
@@ -20,11 +20,21 @@
 
 `read`、`write`、`edit` 的相对路径基于会话工作区，绝对路径可在工作区外，由 OS 权限决定。文件证明按规范化的目标目录项记录，父目录符号链接的别名共用证明。读取跟随末级符号链接，替换发布到链接所在的目录项，因此链接名和目标名各自取证。
 
-修改已有文件需要同一会话中成功 `read`、`write` 或 `edit` 留下的 SHA-256，或者显式提供 `expected_sha256`。提供 `expected_sha256` 时须使用 64 位十六进制字符，大小写均可，空串会报错。两种证明同时存在时，都必须与锁内重读的原始字节匹配。`read` 的行范围只裁剪返回正文，哈希始终覆盖整个文件。进程重启或证明被淘汰后，重新读取或显式传入哈希。
+修改已有文件需要同一会话中默认 `read` 完整扫描或成功 `write`、`edit` 留下的 SHA-256，或者显式提供 `expected_sha256`。提供 `expected_sha256` 时须使用 64 位十六进制字符，大小写均可，空串会报错。两种证明同时存在时，都必须与锁内重读的原始字节匹配。进程重启或证明被淘汰后，重新完整读取或显式传入哈希。
 
 带证明的目标或其父目录已删除时，修改报删除冲突并保留原证明。悬空的末级符号链接视为已有目录项。无证明且目标不存在时，`write` 以 `0644` 权限排他发布完整文件，竞争者抢先创建时调用报冲突并保留对方的内容。`edit` 要求文件存在。已有文件通过同目录临时文件替换并沿用权限。内置文件修改在进程内串行，外部编辑器和 shell 仍可在检查与发布之间改动文件。
 
 `edit` 在构造替换结果前计算最终字节数，换行转换和 BOM 计入 8 MiB 上限。修改预览最多各 40 行删除和新增，最多 12000 字节。
+
+### 读取与续页
+
+`offset` 是从 1 开始的行号，默认 1。`limit` 是行数，默认且最多 2000，两个参数都接受正整数。`offset_bytes` 是从 0 开始的原始字节位置，与 `offset` 互斥。使用 `offset_bytes` 时，`page_only` 可省略或设为 `true`。正文移除文件头 BOM，将 CRLF 显示为 LF。
+
+- **默认行页**。至多 8 MiB 的文件会从头扫描到 EOF，校验全部 UTF-8 字节，返回 `sha256`、`total_lines`、`offset` 和指定行的 `content`，并登记本会话的完整读证明。总行数等于 LF 数加一，空文件计一行，末尾换行后也计一行。正文以 LF 连接所选各行。有后续内容时，用 `next_offset` 续读整行，用 `next_offset_bytes` 从行内继续。
+- **快页**。`page_only: true` 扫描到指定行，再读取一页。传 `offset_bytes` 时直接定位。快页返回 `page_only: true`、`content`、`next_offset_bytes` 和 `eof`，省略哈希和总行数并保留已有证明。以 `offset_bytes: 0` 开始，逐页传回 `next_offset_bytes` 直到 `eof: true`，可直接拼接正文，页面包含已消费的换行。文件大小处的游标返回空终页，超出文件或落在 BOM、UTF-8 字符、CRLF 内部的游标会报错。
+- **超大文件**。超过 8 MiB 时，默认从文件头返回快页。扫描时增长并超过该上限也会切为快页，显式行号大于 1 时须改用 `offset_bytes: 0` 开始翻页。
+
+每页的最终 JSON 最多 16 KiB，并受注册表输出上限约束。路径、转义和续读字段计入预算。预算无法容纳元数据或推进页游标时会报错。
 
 ### 工作区搜索
 
@@ -44,7 +54,7 @@ shell 在 Windows 优先用 pwsh，回退 powershell.exe；其他系统用 sh。
 
 HTTP 读取超限会返回明确错误，搜索响应必须完整。web_extract 允许提取已读取的网页前缀，响应超限或正文被裁剪时返回 `truncated: true`；这是提取结果的一部分，与 Registry 对最终工具输出的限额分别生效。
 
-源码见[文件](../../internal/tools/files.go)、[工作区搜索](../../internal/tools/search.go)、[忽略规则](../../internal/tools/gitignore.go)、[shell](../../internal/tools/shell.go)、[网页](../../internal/tools/web.go)、[网页搜索后端](../../internal/tools/web_helpers.go)和 [HTTP 请求](../../internal/tools/http.go)。
+源码见[文件读取](../../internal/tools/read.go)、[文件修改](../../internal/tools/files.go)、[工作区搜索](../../internal/tools/search.go)、[忽略规则](../../internal/tools/gitignore.go)、[shell](../../internal/tools/shell.go)、[网页](../../internal/tools/web.go)、[网页搜索后端](../../internal/tools/web_helpers.go)和 [HTTP 请求](../../internal/tools/http.go)。
 
 ## 技能、问答与子任务
 
