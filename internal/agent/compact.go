@@ -42,14 +42,33 @@ func (e *Engine) Compact(ctx context.Context, id, focus string) error {
 	return err
 }
 
-func (e *Engine) compact(ctx context.Context, s *session.Session, token string, records []session.Record, focus string, options RunOptions, budget *runBudget) (_ bool, err error) {
-	defer func() { err = runBudgetError(ctx, err) }()
+func (e *Engine) compact(ctx context.Context, s *session.Session, token string, records []session.Record, focus string, options RunOptions, budget *runBudget) (bool, error) {
 	if len(records) == 0 {
 		return false, nil
 	}
 	main, err := e.resolve(s.Model)
 	if err != nil {
 		return false, err
+	}
+	window := contextpack.UsableWindow(main.config.ContextWindow, main.config.MaxTokens, 0)
+	return e.compactWithTail(ctx, s, token, records, main, compactionTailBudget(window, records), focus, options, budget)
+}
+
+func compactionTailBudget(window contextpack.Budget, records []session.Record) int64 {
+	if window.Known {
+		return window.Tokens / 3
+	}
+	var tokens int64
+	for _, record := range records {
+		tokens += contextpack.EstimateMessage(record.Message)
+	}
+	return tokens / 3
+}
+
+func (e *Engine) compactWithTail(ctx context.Context, s *session.Session, token string, records []session.Record, main binding, tailBudget int64, focus string, options RunOptions, budget *runBudget) (_ bool, err error) {
+	defer func() { err = runBudgetError(ctx, err) }()
+	if len(records) == 0 {
+		return false, nil
 	}
 	var nativeErr error
 	if main.config.NativeCompaction {
@@ -75,7 +94,7 @@ func (e *Engine) compact(ctx context.Context, s *session.Session, token string, 
 		nativeErr = err
 		options.emit(Event{Type: "info", Text: "Native compaction unavailable; using summary: " + err.Error()})
 	}
-	changed, err := e.compactText(ctx, s, token, records, main.config, focus, options, budget)
+	changed, err := e.compactText(ctx, s, token, records, tailBudget, focus, options, budget)
 	if !changed && nativeErr != nil {
 		if err == nil {
 			return false, nativeErr
@@ -85,12 +104,12 @@ func (e *Engine) compact(ctx context.Context, s *session.Session, token string, 
 	return changed, err
 }
 
-func (e *Engine) compactText(ctx context.Context, s *session.Session, token string, records []session.Record, main providerconfig.Resolved, focus string, options RunOptions, budget *runBudget) (bool, error) {
+func (e *Engine) compactText(ctx context.Context, s *session.Session, token string, records []session.Record, tailBudget int64, focus string, options RunOptions, budget *runBudget) (bool, error) {
 	messages := make([]providerapi.Message, len(records))
 	for i, r := range records {
 		messages[i] = r.Message
 	}
-	head, _ := contextpack.SplitTokenTail(messages, max(1024, contextpack.UsableWindow(main.ContextWindow, main.MaxTokens, 0)/3))
+	head, _ := contextpack.SplitTokenTail(messages, tailBudget)
 	var ends []int
 	for start := 0; start < len(head); {
 		size := summaryUnitSize(head[start:])
@@ -111,7 +130,13 @@ func (e *Engine) compactText(ctx context.Context, s *session.Session, token stri
 	if err != nil {
 		return false, err
 	}
-	request, count, err := textCompactionRequest(b.config, head, ends, s.Summary, focus)
+	output := int64(2048)
+	if b.config.MaxTokens > 0 {
+		output = min(output, b.config.MaxTokens)
+	}
+	key := calibrationKey{b.config.ProviderID, b.config.ModelID, requestCompactText}
+	window := e.messageBudget(contextpack.UsableWindow(b.config.ContextWindow, output, 0), key, 0)
+	request, count, err := textCompactionRequest(b.config.ModelID, output, window, head, ends, s.Summary, focus)
 	if err != nil {
 		return false, err
 	}
@@ -121,6 +146,7 @@ func (e *Engine) compactText(ctx context.Context, s *session.Session, token stri
 	if err := budget.claim(requestCtx); err != nil {
 		return false, err
 	}
+	estimate := contextpack.EstimateMessages(request.Messages)
 	result, err := b.provider.Complete(requestCtx, request)
 	if cause := context.Cause(requestCtx); cause != nil {
 		return false, cause
@@ -128,13 +154,15 @@ func (e *Engine) compactText(ctx context.Context, s *session.Session, token stri
 	if err != nil {
 		return false, err
 	}
-	options.emit(Event{Type: "usage", Purpose: "compact", Usage: &result.Usage})
+	usage := result.Usage
+	options.emit(Event{Type: "usage", Purpose: "compact", Usage: &usage})
 	if result.Outcome != providerapi.CompletionComplete {
 		return false, fmt.Errorf("compaction response did not complete normally (finish reason %q)", result.FinishReason)
 	}
 	if strings.TrimSpace(result.Content) == "" {
 		return false, errors.New("empty compaction summary")
 	}
+	e.recordPromptUsage(key, estimate, result.Usage)
 	return e.publishSummary(requestCtx, s, token, result.Content, through, nil)
 }
 
@@ -169,27 +197,21 @@ func summaryUnitSize(messages []providerapi.Message) int {
 	return size
 }
 
-func textCompactionRequest(model providerconfig.Resolved, head []providerapi.Message, ends []int, summary, focus string) (providerapi.CompletionRequest, int, error) {
-	output := int64(2048)
-	if model.MaxTokens > 0 {
-		output = min(output, model.MaxTokens)
-	}
+func textCompactionRequest(modelID string, output int64, window contextpack.Budget, head []providerapi.Message, ends []int, summary, focus string) (providerapi.CompletionRequest, int, error) {
 	prefix := "Previous summary:\n" + summary + "\nConversation:\n"
 	suffix := "\nFocus:\n" + focus
-	request := providerapi.CompletionRequest{Model: model.ModelID, MaxOutputTokens: output, Messages: []providerapi.Message{
+	request := providerapi.CompletionRequest{Model: modelID, MaxOutputTokens: output, Messages: []providerapi.Message{
 		{Role: providerapi.RoleSystem, Content: summaryInstruction},
 		{Role: providerapi.RoleUser, Content: prefix + "[]" + suffix},
 	}}
-	knownWindow := model.ContextWindow > 0
-	window := min(contextpack.UsableWindow(model.ContextWindow, output, 0), model.ContextWindow-output)
-	if knownWindow && contextpack.EstimateMessages(request.Messages) > window {
+	if window.Known && contextpack.EstimateMessages(request.Messages) > window.Tokens {
 		return request, 0, errors.New("compaction instructions, previous summary and focus exceed the model context window")
 	}
 	// Adding records can only increase the estimate of the final JSON prompt.
 	count := 0
 	for low, high := 0, len(ends); low < high; {
 		mid := low + (high-low)/2
-		if !knownWindow {
+		if !window.Known {
 			mid = high - 1
 		}
 		raw, err := json.Marshal(head[:ends[mid]])
@@ -198,7 +220,7 @@ func textCompactionRequest(model providerconfig.Resolved, head []providerapi.Mes
 		}
 		previous := request.Messages[1].Content
 		request.Messages[1].Content = prefix + string(raw) + suffix
-		if knownWindow && contextpack.EstimateMessages(request.Messages) > window {
+		if window.Known && contextpack.EstimateMessages(request.Messages) > window.Tokens {
 			request.Messages[1].Content = previous
 			high = mid
 			continue

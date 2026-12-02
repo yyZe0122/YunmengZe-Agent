@@ -33,11 +33,12 @@ func (p textCompactionProvider) Complete(ctx context.Context, req providerapi.Co
 type nativeCompactionProvider struct {
 	providerapi.Provider
 	compact func(context.Context, providerapi.CompletionRequest, string) (*providerapi.Replay, error)
+	usage   providerapi.Usage
 }
 
 func (p nativeCompactionProvider) Compact(ctx context.Context, req providerapi.CompletionRequest, focus string) (*providerapi.Replay, providerapi.Usage, error) {
 	replay, err := p.compact(ctx, req, focus)
-	return replay, providerapi.Usage{}, err
+	return replay, p.usage, err
 }
 
 func summaryResponse(content string) providerapi.CompletionResponse {
@@ -99,7 +100,7 @@ func TestTextCompactKeepsLargestContinuousPrefix(t *testing.T) {
 	if got := summaryPromptRecords(t, request, previous, focus); !reflect.DeepEqual(got, []providerapi.Message{a}) {
 		t.Fatalf("summary prefix = %+v", got)
 	}
-	if request.Model != "summary-model" || request.MaxOutputTokens != 2048 || contextpack.EstimateMessages(request.Messages) > 2048 {
+	if request.Model != "summary-model" || request.MaxOutputTokens != 2048 || contextpack.EstimateMessages(request.Messages) > 3072 {
 		t.Fatalf("summary model = %q, output = %d, estimated input = %d", request.Model, request.MaxOutputTokens, contextpack.EstimateMessages(request.Messages))
 	}
 	saved := readCompactionSession(t, engine, s.ID)
@@ -139,7 +140,9 @@ func TestTextCompactIncludesExactRequestAndOutputInBudget(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			var request providerapi.CompletionRequest
 			engine, s := newMemoryTestEngine(t, compactionBinding(runTestProvider{}))
-			setCompactModel(engine, capturedSummary(&request), input+2*output+test.extra, output)
+			wantInput := input + test.extra
+			window := output + wantInput + min(output, wantInput/3)
+			setCompactModel(engine, capturedSummary(&request), window, output)
 			s = seedCompactionSummary(t, engine, s, old, oldCompactionReplay())
 			for _, m := range head {
 				appendTestMessage(t, engine, s.ID, m)
@@ -158,6 +161,89 @@ func TestTextCompactIncludesExactRequestAndOutputInBudget(t *testing.T) {
 			assertCompactionState(t, readCompactionSession(t, engine, s.ID),
 				session.Session{Summary: "new summary", SummaryThrough: s.SummaryThrough + int64(test.want)})
 		})
+	}
+}
+
+func TestTextCompactUsesResolvedOutputLimit(t *testing.T) {
+	for _, tc := range []struct {
+		window, configured, output int64
+		first                      string
+	}{
+		{1024, 768, 768, "first question"},
+		{4500, 4096, 2048, strings.Repeat("old ", 400)},
+		{3072, 0, 2048, "first question"},
+	} {
+		t.Run(fmt.Sprint(tc.configured), func(t *testing.T) {
+			var request providerapi.CompletionRequest
+			main := compactionBinding(runTestProvider{})
+			main.config.ContextWindow, main.config.MaxTokens = 1024, 768
+			engine, s := newMemoryTestEngine(t, main)
+			setCompactModel(engine, capturedSummary(&request), tc.window, tc.configured)
+			appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleUser, Content: tc.first})
+			through := appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleAssistant, Content: "old answer"})
+			// A manual compaction uses 192/3 tokens for the tail of the main model.
+			appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleUser, Content: strings.Repeat("tail", 64)})
+			if err := engine.Compact(t.Context(), s.ID, ""); err != nil {
+				t.Fatal(err)
+			}
+			limit := contextpack.UsableWindow(tc.window, tc.output, 0).Tokens
+			if got := summaryPromptRecords(t, request, "", ""); len(got) != 2 || request.MaxOutputTokens != tc.output || contextpack.EstimateMessages(request.Messages) > limit {
+				t.Fatalf("summary records = %d, output limit = %d, input estimate = %d (limit %d)", len(got), request.MaxOutputTokens, contextpack.EstimateMessages(request.Messages), limit)
+			}
+			assertCompactionState(t, readCompactionSession(t, engine, s.ID), session.Session{Summary: "new summary", SummaryThrough: through})
+		})
+	}
+}
+
+func TestTextCompactCalibratesFromFinalPromptAndKeepsMainMultiplier(t *testing.T) {
+	main := compactionBinding(runTestProvider{})
+	main.config.ModelID = "summary-model" // Both request kinds use the same provider and model IDs.
+	engine, s := newMemoryTestEngine(t, main)
+	mainKey := calibrationKey{main.config.ProviderID, main.config.ModelID, requestMain}
+	textKey := mainKey
+	textKey.kind = requestCompactText
+	engine.recordPromptUsage(mainKey, 100, providerapi.Usage{InputTokens: 200})
+	calls := 0
+	var wantRatio promptRatio
+	setCompactModel(engine, textCompactionProvider{summarize: func(_ context.Context, req providerapi.CompletionRequest) (providerapi.CompletionResponse, error) {
+		calls++
+		got := summaryPromptRecords(t, req, "", "")
+		if calls > 2 || len(got) != 3-calls || got[0].Content != "first" {
+			t.Fatalf("summary request %d contains %d records", calls, len(got))
+		}
+		result := summaryResponse("new summary")
+		if calls == 1 {
+			estimate := contextpack.EstimateMessages(req.Messages)
+			input := providerapi.TokenCount(estimate)
+			result.Usage = providerapi.Usage{InputTokens: input, CacheReadTokens: input / 2, TotalTokens: input * 4}
+			wantRatio = promptRatio{estimate, int64(result.Usage.PromptTokens())}
+		} else {
+			result.Usage = providerapi.Usage{TotalTokens: 50_000}
+		}
+		return result, nil
+	}}, 3072, 2048)
+	next, err := engine.NewSession(t.Context(), s.Mode, s.Model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, current := range []session.Session{s, next} {
+		first := appendTestMessage(t, engine, current.ID, providerapi.Message{Role: providerapi.RoleUser, Content: "first"})
+		second := appendTestMessage(t, engine, current.ID, providerapi.Message{Role: providerapi.RoleAssistant, Content: strings.Repeat("B", 2000)})
+		appendTestMessage(t, engine, current.ID, providerapi.Message{Role: providerapi.RoleUser, Content: strings.Repeat("tail", 2500)})
+		if err := engine.Compact(t.Context(), current.ID, ""); err != nil {
+			t.Fatal(err)
+		}
+		through := first
+		if current.ID == s.ID {
+			through = second
+		}
+		assertCompactionState(t, readCompactionSession(t, engine, current.ID), session.Session{Summary: "new summary", SummaryThrough: through})
+		if got := engine.promptRatio(textKey); got != wantRatio {
+			t.Fatalf("text ratio = %+v, want %+v", got, wantRatio)
+		}
+	}
+	if got := engine.promptRatio(mainKey); calls != 2 || got != (promptRatio{1, 2}) {
+		t.Fatalf("summary requests = %d, main ratio = %+v", calls, got)
 	}
 }
 
@@ -254,9 +340,10 @@ func TestTextCompactDoesNotCallOrChargeWhenPromptCannotFit(t *testing.T) {
 		name, old, focus, first, want string
 		window                        int64
 	}{
-		{"fixed prompt", strings.Repeat("旧", 950), strings.Repeat("点", 150), "short", "previous summary and focus", 4096},
-		{"first record", "old", "focus", strings.Repeat("large", 1000), "first compaction record", 4096},
-		{"floor would overbook context", "old", "focus", strings.Repeat("a", 2100), "first compaction record", 2560},
+		{"fixed prompt", strings.Repeat("旧", 950), strings.Repeat("点", 150), "short", "previous summary and focus", 3456},
+		{"hard zero", "old", "focus", "short", "previous summary and focus", 2048},
+		{"first record", "old", "focus", strings.Repeat("large", 1600), "first compaction record", 4096},
+		{"small window", "old", "focus", strings.Repeat("a", 2100), "first compaction record", 2560},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			engine, s := newTestEngine(t, compactionBinding(runTestProvider{}))
@@ -479,10 +566,11 @@ func TestRunOverflowRetriesOnlyAfterCompactionProgress(t *testing.T) {
 			streamCalls, nativeCalls, textCalls := 0, 0, 0
 			var mainWindow int64
 			p := nativeCompactionProvider{
+				usage: providerapi.Usage{InputTokens: 50_000},
 				Provider: textCompactionProvider{
 					runTestProvider: runTestProvider{stream: func(_ context.Context, req providerapi.CompletionRequest, h providerapi.StreamHandler) error {
 						streamCalls++
-						mainWindow = contextpack.UsableWindow(8192, 1024, 0) - contextpack.EstimateTools(req.Tools)
+						mainWindow = contextpack.UsableWindow(8192, 1024, 0).Tokens - contextpack.EstimateTools(req.Tools)
 						if streamCalls == 2 {
 							estimate := contextpack.EstimateMessages(req.Messages)
 							if estimate <= mainWindow*3/4 || estimate > mainWindow || len(req.Messages) < 2 || req.Messages[1].Replay == nil {
@@ -512,7 +600,12 @@ func TestRunOverflowRetriesOnlyAfterCompactionProgress(t *testing.T) {
 			b.config.NativeCompaction = test.native
 			engine, s := newMemoryTestEngine(t, b)
 			engine.Config.Compaction, engine.Config.MaxIterations = nil, 5
-			_, err := engine.Run(t.Context(), s.ID, "start", RunOptions{})
+			var nativeUsage providerapi.Usage
+			_, err := engine.Run(t.Context(), s.ID, "start", RunOptions{Emit: func(event Event) {
+				if event.Type == "usage" && event.Purpose == "compact" {
+					nativeUsage = *event.Usage
+				}
+			}})
 			if !errors.Is(err, overflow) || streamCalls != test.wantStream || nativeCalls != test.wantNative || textCalls != 0 {
 				t.Fatalf("Run = %v, %d inference calls, %d native calls, %d text calls", err, streamCalls, nativeCalls, textCalls)
 			}
@@ -521,9 +614,177 @@ func TestRunOverflowRetriesOnlyAfterCompactionProgress(t *testing.T) {
 				if saved.SummaryThrough != 1 || saved.SummaryReplay == nil {
 					t.Fatalf("retry failure lost the committed summary: %+v", saved)
 				}
+				if nativeUsage != p.usage || len(engine.promptRatios) != 0 {
+					t.Fatalf("native usage = %+v, calibration entries = %d", nativeUsage, len(engine.promptRatios))
+				}
 			} else {
 				assertCompactionState(t, saved, s)
 			}
+		})
+	}
+}
+
+func TestUnknownWindowCompactionUsesEstimatedTail(t *testing.T) {
+	for _, manual := range []bool{false, true} {
+		t.Run(fmt.Sprintf("manual=%t", manual), func(t *testing.T) {
+			const continued = "continue"
+			oldAnswer := strings.Repeat("retained answer ", 100)
+			calls := 0
+			b := runBinding(runTestProvider{stream: func(_ context.Context, req providerapi.CompletionRequest, h providerapi.StreamHandler) error {
+				calls++
+				if calls == 1 {
+					return errors.New("context_length_exceeded")
+				}
+				if len(req.Messages) < 3 || req.Messages[len(req.Messages)-2].Content != oldAnswer {
+					t.Fatal("the retry lost the retained assistant message")
+				}
+				return respond(h, "done")
+			}})
+			b.config.ContextWindow = 0
+			engine, s := newMemoryTestEngine(t, b)
+			engine.Config.Compaction, engine.Config.MaxIterations = nil, 3
+			var request providerapi.CompletionRequest
+			setCompactModel(engine, capturedSummary(&request), 8192, 2048)
+			through := appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleUser, Content: "start"})
+			appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleAssistant, Content: oldAnswer})
+			if manual {
+				appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleUser, Content: continued})
+				if err := engine.Compact(t.Context(), s.ID, ""); err != nil || calls != 0 {
+					t.Fatalf("Compact = %v, inference calls = %d", err, calls)
+				}
+			} else if answer, err := engine.Run(t.Context(), s.ID, continued, RunOptions{}); err != nil || answer != "done" || calls != 2 {
+				t.Fatalf("Run = %q, %v, inference calls = %d", answer, err, calls)
+			}
+			if got := summaryPromptRecords(t, request, "", ""); len(got) != 1 || got[0].Content != "start" {
+				t.Fatalf("summarized records = %d, want just the oldest user message", len(got))
+			}
+			assertCompactionState(t, readCompactionSession(t, engine, s.ID), session.Session{Summary: "new summary", SummaryThrough: through})
+		})
+	}
+}
+
+func TestRunUnknownWindowOverflowEstimatesOnlyUnarchivedHistory(t *testing.T) {
+	const previous = "prior summary"
+	head := []providerapi.Message{
+		{Role: providerapi.RoleUser, Content: strings.Repeat("q", 192)},
+		{Role: providerapi.RoleAssistant, Content: strings.Repeat("a", 192)},
+	}
+	current := providerapi.Message{Role: providerapi.RoleUser, Content: strings.Repeat("n", 192)}
+	var request providerapi.CompletionRequest
+	calls := 0
+	b := runBinding(runTestProvider{stream: func(_ context.Context, req providerapi.CompletionRequest, h providerapi.StreamHandler) error {
+		calls++
+		if calls == 1 {
+			if len(request.Messages) != 0 || len(req.Messages) != 5 ||
+				contextpack.EstimateMessage(req.Messages[0]) < 324 || contextpack.EstimateMessages(req.Messages[2:]) != 162 {
+				t.Fatal("expected the long system prefix, previous summary and all three unarchived messages before overflow")
+			}
+			return errors.New("context_length_exceeded")
+		}
+		if len(req.Messages) != 3 || !reflect.DeepEqual(req.Messages[1:], []providerapi.Message{
+			{Role: providerapi.RoleSystem, Content: "Earlier conversation summary:\nnew summary"},
+			current,
+		}) {
+			t.Fatal("retry did not use the updated summary and the retained current turn")
+		}
+		return respond(h, "done")
+	}})
+	b.config.ContextWindow = 0
+	engine, s := newTestEngine(t, b)
+	engine.Config.Compaction, engine.Config.MaxIterations = nil, 3
+	setCompactModel(engine, capturedSummary(&request), 8192, 2048)
+	rules := strings.Repeat("Test guidance for a long system prefix.\n", 40)
+	if err := os.WriteFile(filepath.Join(engine.ConfigDir, providerconfig.AgentsFilename), []byte(rules), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s = seedCompactionSummary(t, engine, s, previous, nil)
+	var through int64
+	for _, msg := range head {
+		through = appendTestMessage(t, engine, s.ID, msg)
+	}
+	if answer, err := engine.Run(t.Context(), s.ID, current.Content, RunOptions{}); err != nil || answer != "done" || calls != 2 {
+		t.Fatalf("Run = %q, %v, inference calls = %d", answer, err, calls)
+	}
+	if got := summaryPromptRecords(t, request, previous, ""); !reflect.DeepEqual(got, head) {
+		t.Fatalf("summarized %d records, want the two earlier records", len(got))
+	}
+	assertCompactionState(t, readCompactionSession(t, engine, s.ID), session.Session{Summary: "new summary", SummaryThrough: through})
+}
+
+func TestRunAutomaticCompactionUsesStrictCalibratedThresholdAndTail(t *testing.T) {
+	for _, extra := range []int64{0, 1} {
+		t.Run(fmt.Sprintf("tokens past threshold=%d", extra), func(t *testing.T) {
+			const oldAnswer = "old answer"
+			b := compactionBinding(runTestProvider{stream: func(_ context.Context, req providerapi.CompletionRequest, h providerapi.StreamHandler) error {
+				if req.MaxOutputTokens != 1024 {
+					t.Fatalf("main output limit = %d, want 1024", req.MaxOutputTokens)
+				}
+				return respond(h, "done")
+			}})
+			engine, s := newMemoryTestEngine(t, b)
+			engine.Config.Compaction = nil
+			var request providerapi.CompletionRequest
+			setCompactModel(engine, capturedSummary(&request), 8192, 2048)
+			engine.recordPromptUsage(calibrationKey{b.config.ProviderID, b.config.ModelID, requestMain}, 100, providerapi.Usage{InputTokens: 150})
+			messageBudget := 4096 - compactionTestToolTokens(engine, s) // 6144 / 1.5 minus tools.
+			current := strings.Repeat("x", int(4*(messageBudget/3+1-contextpack.PerMessageOverhead)))
+			catalog, _ := engine.Skills(s.Workspace)
+			fixed := contextpack.EstimateMessages([]providerapi.Message{
+				{Role: providerapi.RoleSystem, Content: engine.prefix(s, catalog)},
+				{Role: providerapi.RoleUser},
+				{Role: providerapi.RoleAssistant, Content: oldAnswer},
+				{Role: providerapi.RoleUser, Content: current},
+			})
+			oldQuestion := strings.Repeat("o", int(4*(messageBudget*3/4+extra-fixed)))
+			appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleUser, Content: oldQuestion})
+			through := appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleAssistant, Content: oldAnswer})
+			if answer, err := engine.Run(t.Context(), s.ID, current, RunOptions{}); err != nil || answer != "done" {
+				t.Fatalf("Run = %q, %v", answer, err)
+			}
+			want := s
+			if extra == 0 {
+				if len(request.Messages) != 0 {
+					t.Fatal("automatically compacted at exactly 75 percent")
+				}
+			} else {
+				if got := summaryPromptRecords(t, request, "", ""); len(got) != 2 || got[1].Content != oldAnswer {
+					t.Fatalf("summarized records = %d, want the old question and answer", len(got))
+				}
+				want.Summary, want.SummaryThrough = "new summary", through
+			}
+			assertCompactionState(t, readCompactionSession(t, engine, s.ID), want)
+		})
+	}
+}
+
+func TestRunRejectsOversizedContextAfterCompaction(t *testing.T) {
+	for _, reactive := range []bool{false, true} {
+		t.Run(fmt.Sprintf("after provider overflow=%t", reactive), func(t *testing.T) {
+			streamCalls, compactCalls := 0, 0
+			b := compactionBinding(runTestProvider{stream: func(context.Context, providerapi.CompletionRequest, providerapi.StreamHandler) error {
+				streamCalls++
+				return errors.New("context_length_exceeded")
+			}})
+			engine, s := newMemoryTestEngine(t, b)
+			engine.Config.Compaction, engine.Config.MaxIterations = nil, 3
+			budget := 6144 - compactionTestToolTokens(engine, s)
+			inputTokens, wantStreams := budget, 0
+			summary := "short summary"
+			if reactive {
+				inputTokens, wantStreams = budget*2/3, 1
+				summary = strings.Repeat("S", 8000)
+			}
+			setCompactModel(engine, textCompactionProvider{summarize: func(context.Context, providerapi.CompletionRequest) (providerapi.CompletionResponse, error) {
+				compactCalls++
+				return summaryResponse(summary), nil
+			}}, 8192, 2048)
+			appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleUser, Content: "old question"})
+			through := appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleAssistant, Content: "old answer"})
+			_, err := engine.Run(t.Context(), s.ID, strings.Repeat("x", int(4*inputTokens)), RunOptions{})
+			if err == nil || !strings.Contains(err.Error(), "current turn exceeds") || streamCalls != wantStreams || compactCalls != 1 {
+				t.Fatalf("Run = %v, calls = %d inference and %d summary", err, streamCalls, compactCalls)
+			}
+			assertCompactionState(t, readCompactionSession(t, engine, s.ID), session.Session{Summary: summary, SummaryThrough: through})
 		})
 	}
 }
@@ -556,9 +817,7 @@ func TestRunPacksOldContextAfterPreventiveCompactionFails(t *testing.T) {
 			s = seedCompactionSummary(t, engine, s, "old summary", oldCompactionReplay())
 			appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleUser, Content: strings.Repeat("old ", 650)})
 			appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleAssistant, Content: "earlier reply"})
-			catalog, _ := engine.Skills(s.Workspace)
-			defs := engine.registry(s, RunOptions{}, catalog, nil).Definitions(tools.Env{Workspace: s.Workspace, SessionID: s.ID})
-			window := contextpack.UsableWindow(b.config.ContextWindow, b.config.MaxTokens, 0) - contextpack.EstimateTools(defs)
+			window := contextpack.UsableWindow(b.config.ContextWindow, b.config.MaxTokens, 0).Tokens - compactionTestToolTokens(engine, s)
 			input := strings.Repeat("now ", int(window*3/4))
 			if test.overBudget {
 				input = strings.Repeat("now ", int(window+1))
@@ -580,6 +839,12 @@ func TestRunPacksOldContextAfterPreventiveCompactionFails(t *testing.T) {
 			assertCompactionState(t, readCompactionSession(t, engine, s.ID), s)
 		})
 	}
+}
+
+func compactionTestToolTokens(engine *Engine, s session.Session) int64 {
+	catalog, _ := engine.Skills(s.Workspace)
+	defs := engine.registry(s, RunOptions{}, catalog, nil).Definitions(tools.Env{Workspace: s.Workspace, SessionID: s.ID})
+	return contextpack.EstimateTools(defs)
 }
 
 func oldCompactionReplay() *providerapi.Replay {

@@ -63,6 +63,12 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 	}
 	env := tools.Env{Workspace: s.Workspace, SessionID: id, ReadOnly: s.Mode == session.Plan, Child: s.ParentID != ""}
 	defs := registry.Definitions(env)
+	toolTokens := contextpack.EstimateTools(defs)
+	inputWindow := contextpack.UsableWindow(b.config.ContextWindow, b.config.MaxTokens, 0)
+	key := calibrationKey{b.config.ProviderID, b.config.ModelID, requestMain}
+	if env.Child {
+		key.kind = requestChild
+	}
 	prefix := e.prefix(s, catalog)
 	var records []session.Record
 	after := s.SummaryThrough
@@ -121,13 +127,15 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 		for len(records) > 0 && records[0].ID <= s.SummaryThrough {
 			records = records[1:]
 		}
-		messages := e.messages(s, records, prefix, b.config)
-		window := contextpack.UsableWindow(b.config.ContextWindow, b.config.MaxTokens, 0) - contextpack.EstimateTools(defs)
-		if window <= 0 {
-			return last, errors.New("tool definitions exceed the model context window")
+		messages, historyStart := e.contextMessages(s, records, prefix, b.config)
+		window := e.messageBudget(inputWindow, key, toolTokens)
+		if window.Known && window.Tokens == 0 {
+			return last, errors.New("output limit and tool definitions leave no input budget in the model context window")
 		}
-		if !retryingOverflow && e.Config.CompactionEnabled() && contextpack.EstimateMessages(messages) > window*3/4 {
-			changed, compactErr := e.compact(ctx, &s, token, records, "", options, budget)
+		// Compute floor(3*B/4) without overflowing a large window.
+		threshold := window.Tokens/4*3 + window.Tokens%4*3/4
+		if window.Known && !retryingOverflow && e.Config.CompactionEnabled() && contextpack.EstimateMessages(messages) > threshold {
+			changed, compactErr := e.compactWithTail(ctx, &s, token, records, b, window.Tokens/3, "", options, budget)
 			if cause := context.Cause(ctx); cause != nil {
 				return last, cause
 			}
@@ -139,23 +147,26 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 				for len(records) > 0 && records[0].ID <= s.SummaryThrough {
 					records = records[1:]
 				}
-				messages = e.messages(s, records, prefix, b.config)
+				messages, historyStart = e.contextMessages(s, records, prefix, b.config)
 				options.emit(Event{Type: "info", Text: "Context compacted"})
 			}
 		}
 		retryingOverflow = false
-		packed := contextpack.Pack(messages, contextpack.PackOptions{Budget: window})
+		packed := contextpack.Pack(messages, contextpack.PackOptions{Budget: window, HistoryStart: historyStart})
 		if packed.OverBudget {
 			return last, errors.New("current turn exceeds the model context window; use a model with a larger window")
 		}
 		if err := budget.claim(ctx); err != nil {
 			return last, err
 		}
-		response, partial, streamErr := e.stream(ctx, b, providerapi.CompletionRequest{Model: b.config.ModelID, Messages: packed.Messages, Tools: defs}, options)
+		response, partial, streamErr := e.stream(ctx, b, providerapi.CompletionRequest{
+			Model: b.config.ModelID, Messages: packed.Messages, Tools: defs, MaxOutputTokens: b.config.MaxTokens,
+		}, options)
 		if streamErr != nil {
 			if partial.Content == "" && partial.Thinking == "" && !overflowAttempted && e.Config.CompactionEnabled() && providerapi.IsContextOverflow(streamErr) {
 				overflowAttempted = true
-				changed, ce := e.compact(ctx, &s, token, records, "", options, budget)
+				tailBudget := compactionTailBudget(window, records)
+				changed, ce := e.compactWithTail(ctx, &s, token, records, b, tailBudget, "", options, budget)
 				if cause := context.Cause(ctx); cause != nil {
 					return last, cause
 				}
@@ -204,6 +215,7 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 		}
 		if terminalErr == nil {
 			assistant.ToolCalls, assistant.Replay = response.ToolCalls, response.Replay
+			e.recordPromptUsage(key, packed.EstimateTokens+toolTokens, response.Usage)
 		}
 		if terminalErr == nil || assistant.Content != "" || assistant.Thinking != "" || response.Usage != (providerapi.Usage{}) {
 			if _, saveErr := e.store.AppendWithLease(ctx, id, token, assistant, response.Usage); saveErr != nil {

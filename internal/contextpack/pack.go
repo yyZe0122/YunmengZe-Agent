@@ -17,8 +17,11 @@ const (
 
 // PackOptions controls deterministic provider-view packing.
 type PackOptions struct {
-	// Budget is the max estimated tokens for the packed message list (0 = no budget).
-	Budget int64
+	// Budget limits the estimated tokens of the packed message list when known.
+	Budget Budget
+	// HistoryStart is the index of the first stored message for counting dropped turns.
+	// Preceding messages have no tool calls or results, so repair preserves this index.
+	HistoryStart int
 	// MaxToolResultRunes caps single tool/assistant content (L1). 0 uses 32*1024.
 	MaxToolResultRunes int
 	// ToolProtectTokens keeps newest tool result tokens before L2 clear. 0 = default.
@@ -29,12 +32,12 @@ type PackOptions struct {
 
 // PackResult is the packed provider view plus diagnostics.
 type PackResult struct {
-	Messages        []providerapi.Message
-	EstimateTokens  int64
-	TrimmedBodies   int
-	ClearedTools    int
-	DroppedMessages int
-	OverBudget      bool
+	Messages       []providerapi.Message
+	EstimateTokens int64
+	TrimmedBodies  int
+	ClearedTools   int
+	DroppedTurns   int // Complete old user turns removed by L3.
+	OverBudget     bool
 }
 
 // Pack builds a non-destructive provider view: L1 body trim → L2 old tool clear → L3 drop oldest turns.
@@ -73,24 +76,21 @@ func Pack(messages []providerapi.Message, opt PackOptions) PackResult {
 	}
 
 	result.EstimateTokens = EstimateMessages(out)
-	if opt.Budget > 0 {
+	if opt.Budget.Known && result.EstimateTokens > opt.Budget.Tokens {
+		budget := opt.Budget.Tokens
 		// L2: clear older tool results if reclaim is worthwhile.
-		cleared := 0
-		if result.EstimateTokens > opt.Budget {
-			cleared = clearOldToolResults(out, min(opt.ToolProtectTokens, opt.Budget/3), min(opt.ToolReclaimMin, opt.Budget/4))
-		}
-		result.ClearedTools = cleared
-		if cleared > 0 {
+		result.ClearedTools = clearOldToolResults(out, min(opt.ToolProtectTokens, budget/3), min(opt.ToolReclaimMin, budget/4))
+		if result.ClearedTools > 0 {
 			result.EstimateTokens = EstimateMessages(out)
 		}
 
 		// L3: drop oldest complete turns while over budget (keep system prefix).
-		if result.EstimateTokens > opt.Budget {
-			out, result.DroppedMessages, result.EstimateTokens = dropOldestTurns(out, opt.Budget, result.EstimateTokens)
+		if result.EstimateTokens > budget {
+			out, result.DroppedTurns, result.EstimateTokens = dropOldestTurns(out, budget, result.EstimateTokens, opt.HistoryStart)
 		}
 	}
 
-	result.OverBudget = opt.Budget > 0 && result.EstimateTokens > opt.Budget
+	result.OverBudget = opt.Budget.Known && result.EstimateTokens > opt.Budget.Tokens
 	result.Messages = out
 	return result
 }
@@ -163,7 +163,7 @@ func clearOldToolResults(messages []providerapi.Message, protect, reclaimMin int
 
 // dropOldestTurns removes complete turns in one pass, keeping the prefix and last user turn.
 // messages belongs to the packed view, so its backing array can be compacted in place.
-func dropOldestTurns(messages []providerapi.Message, budget, tokens int64) ([]providerapi.Message, int, int64) {
+func dropOldestTurns(messages []providerapi.Message, budget, tokens int64, historyStart int) ([]providerapi.Message, int, int64) {
 	start := 0
 	for start < len(messages) && (messages[start].Role == providerapi.RoleSystem || messages[start].Replay != nil && messages[start].Replay.Canonical) {
 		start++
@@ -178,10 +178,12 @@ func dropOldestTurns(messages []providerapi.Message, budget, tokens int64) ([]pr
 			break
 		}
 		tokens -= EstimateMessages(messages[cut:end])
+		if cut >= historyStart {
+			dropped++
+		}
 		cut = end
-		dropped++
 	}
-	if dropped > 0 {
+	if cut > start {
 		end := start + copy(messages[start:], messages[cut:])
 		clear(messages[end:])
 		messages = messages[:end]

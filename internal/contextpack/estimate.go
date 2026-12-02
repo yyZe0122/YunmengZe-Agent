@@ -150,26 +150,24 @@ func truncateRunes(s string, max int) string {
 	return string(r[:max]) + "…"
 }
 
-// UsableWindow is context capacity left for prompt after output and reserve.
-// Zero contextWindow means unknown → no hard pack limit (callers should pass DefaultContextWindow).
-func UsableWindow(contextWindow, maxOutput, reserve int64) int64 {
+// Budget is a limit on estimated input tokens. Its zero value is unknown;
+// a known budget with zero tokens is a hard limit.
+type Budget struct {
+	Known  bool
+	Tokens int64
+}
+
+// UsableWindow is the context capacity left for input after output and reserve.
+func UsableWindow(contextWindow, maxOutput, reserve int64) Budget {
 	if contextWindow <= 0 {
-		return 0
+		return Budget{}
 	}
-	if maxOutput < 0 {
-		maxOutput = 0
+	output := max(0, maxOutput)
+	available := max(0, contextWindow-output)
+	if reserve <= 0 {
+		reserve = min(defaultReserve(output), available/4)
 	}
-	if reserve < 0 {
-		reserve = 0
-	}
-	if reserve == 0 {
-		reserve = defaultReserve(maxOutput)
-	}
-	usable := contextWindow - maxOutput - reserve
-	if usable < 1024 {
-		usable = 1024
-	}
-	return usable
+	return Budget{Known: true, Tokens: available - min(reserve, available)}
 }
 
 func defaultReserve(maxOutput int64) int64 {
@@ -186,26 +184,18 @@ func defaultReserve(maxOutput int64) int64 {
 // SplitTokenTail permits compaction inside a single long user turn. Cuts occur
 // only between complete assistant/tool batches; the newest batch is retained.
 func SplitTokenTail(messages []providerapi.Message, tailBudget int64) (head, tail []providerapi.Message) {
-	if len(messages) < 3 {
+	if len(messages) == 0 || (len(messages) < 3 && tailBudget > 0) {
 		return nil, cloneMessages(messages)
 	}
-	var size int64
-	cut := len(messages)
+	cut := len(messages) - 1
+	size := EstimateMessage(messages[cut])
 	for cut > 0 && size < tailBudget {
 		cut--
 		size += EstimateMessage(messages[cut])
 	}
-	if cut == 0 {
-		return nil, cloneMessages(messages)
-	}
 	// A cut before a tool result must include its whole originating batch.
-	if messages[cut].Role == providerapi.RoleTool {
-		for cut > 0 && messages[cut].Role == providerapi.RoleTool {
-			cut--
-		}
-	}
-	if cut <= 0 {
-		return nil, cloneMessages(messages)
+	for cut > 0 && messages[cut].Role == providerapi.RoleTool {
+		cut--
 	}
 	return cloneMessages(messages[:cut]), cloneMessages(messages[cut:])
 }

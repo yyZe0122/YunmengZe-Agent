@@ -18,7 +18,6 @@
 | [TUI 会话恢复](../../internal/tui/tui.go) | 用 `Store.PageBefore` 先加载最近一页，上翻时增量加载旧消息 | 保留消息、思考和工具结果的显示顺序及折叠行为。 |
 | [Agent 装配](../../internal/agent/engine.go)、[主循环](../../internal/agent/loop.go) | 收拢可选能力的初始化、提示、运行结束与关闭接入点 | 使用具体结构体和显式调用；保留执行、持久化和压缩顺序。 |
 | [模板与技能展开](../../internal/agent/feature_skills.go) | 分开公共配置模板与技能展开 | 移除技能后仍可使用 chat.commands 和运行规则，关闭技能不扫描目录。 |
-| [上下文统计](../../internal/contextpack/pack.go) | 将 DroppedMessages 的名称与“删除轮次”的实际统计单位统一 | 需同步现有调用和相关断言；测试文件修改另行确认。 |
 | [Provider 传输](../../internal/providers/) | 评估 SSE 读取机制中可直接共享的部分 | 只归并相同机制，保留各协议的事件、错误、缓存用量、思考签名、消息回放和兼容回退行为。 |
 
 后续代码变更在同批直接同步相关 Wiki 和必要的 README，保留用户数据。测试执行、测试代码修改和真实服务验证按用户明确要求安排。

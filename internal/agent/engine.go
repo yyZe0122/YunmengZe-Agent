@@ -32,6 +32,7 @@ type Engine struct {
 	mcp              providerconfig.MCPConfig
 	mu               sync.Mutex
 	providers        map[string]binding
+	promptRatios     map[calibrationKey]promptRatio
 }
 type binding struct {
 	provider providerapi.Provider
