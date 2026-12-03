@@ -26,7 +26,7 @@ protocol 推荐使用上表规范名，与 JSON Schema 一致。运行时 protoc
 
 [启动快照](../../internal/providerconfig/snapshot.go)一次解析 provider 的密钥和请求头，并记录解析错误；[工厂](../../internal/providers/factory.go)把已解析的 `APIKey` 和 headers 直接交给适配器。请求期间不再读取 env 或密钥文件，首次使用其他模型也沿用同一快照。主模型和已启用功能的角色依赖必须通过本地配置解析，其他受影响模型选择时返回原因；修改配置或密钥后需重启。
 
-Engine 启动时创建主模型适配器，其余按需创建并复用。`ymz config validate` 不创建适配器、不请求服务，因此不能确认远端认证、模型能力或服务兼容性。
+Engine 启动时创建主模型适配器，其余按需创建并复用。`starscode config validate` 不创建适配器、不请求服务，因此不能确认远端认证、模型能力或服务兼容性。
 
 工厂依赖 providerconfig 的已解析配置，各适配器使用 providerapi 消息与协议类型，不依赖 tools。四种协议共用 providerhttp 的路径、请求头、有界读取、SSE 帧读取、网络错误分类和 Retry-After 解析。Chat 的服务错误诊断包含 param，用于 responseFormat 回退。Anthropic 查询 modelcatalog 作为输出预算的回退来源。
 

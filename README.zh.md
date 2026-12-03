@@ -1,8 +1,8 @@
-# 云梦泽 Agent
+# StarsCode
 
 用 Go 编写的纯文本终端编程 Agent。通过交互式界面或命令行，理解项目、编辑文件并执行命令。
 
-[English](README.md) · [使用文档](docs/wiki/README.md) · [下载发布包](https://github.com/yyZe0122/YunmengZe-Agent/releases) · [参与贡献](CONTRIBUTING.md)
+[English](README.md) · [使用文档](docs/wiki/README.md) · [下载发布包](https://github.com/yyZe0122/StarsCode/releases) · [参与贡献](CONTRIBUTING.md)
 
 ## 功能
 
@@ -12,7 +12,7 @@
 - **自由选择模型**：支持 OpenAI 兼容 Chat Completions、Responses、Anthropic Messages 和 Gemini，也可连接兼容协议的本地服务。
 - **本地与临时会话**：默认将对话和压缩后的上下文保存在本地文件。使用 `--ephemeral` 时，会话只保留在本进程内存中，退出即释放。
 - **可选功能**包括文件技能、MCP 服务、子任务和网页搜索，均可通过配置单独关闭。最多并行执行两个独立子任务。
-- **单个可执行文件**：`ymz` 支持 Windows、Linux 和 macOS，无需单独启动后台服务。
+- **单个可执行文件**：`starscode` 支持 Windows、Linux 和 macOS，无需单独启动后台服务。
 
 会话数据保存在本地。模型调用以及启用的网页和 MCP 工具会访问所配置的服务。
 
@@ -23,31 +23,31 @@
 **Windows — [Scoop](https://scoop.sh)：**
 
 ```powershell
-scoop bucket add ymz https://github.com/yyZe0122/scoop-bucket
-scoop install ymz/ymz
+scoop bucket add starscode https://github.com/yyZe0122/scoop-bucket
+scoop install starscode/starscode
 ```
 
 **macOS — [Homebrew](https://brew.sh)：**
 
 ```sh
-brew install --cask yyZe0122/tap/ymz
+brew install --cask yyZe0122/tap/starscode
 ```
 
 **Linux / macOS — 用户安装脚本：**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/yyZe0122/YunmengZe-Agent/main/packaging/scripts/install-user.sh | sh
+curl -fsSL https://raw.githubusercontent.com/yyZe0122/StarsCode/main/packaging/scripts/install-user.sh | sh
 ```
 
 **Windows PowerShell — 不使用 Scoop 的安装方式：**
 
 ```powershell
-irm https://raw.githubusercontent.com/yyZe0122/YunmengZe-Agent/main/packaging/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/yyZe0122/StarsCode/main/packaging/scripts/install.ps1 | iex
 ```
 
-用户安装脚本下载最新正式版、校验 SHA-256，并保留已有配置。安装后重新打开终端，运行 `ymz version` 确认版本。
+用户安装脚本下载选定版本、校验 SHA-256，并保留目标配置目录中的已有文件。安装后重新打开终端，运行 `starscode version` 确认版本。
 
-也可以在 [Releases](https://github.com/yyZe0122/YunmengZe-Agent/releases) 下载压缩包，使用 `checksums.txt` 校验后，将 `ymz`（Windows 为 `ymz.exe`）放入 `PATH`。
+也可以在 [Releases](https://github.com/yyZe0122/StarsCode/releases) 下载压缩包，使用 `checksums.txt` 校验后，将 `starscode`（Windows 为 `starscode.exe`）放入 `PATH`。
 
 <details>
 <summary>从源码构建</summary>
@@ -55,50 +55,50 @@ irm https://raw.githubusercontent.com/yyZe0122/YunmengZe-Agent/main/packaging/sc
 从当前源码构建需要 **Go 1.26+**。先克隆仓库：
 
 ```sh
-git clone https://github.com/yyZe0122/YunmengZe-Agent.git
-cd YunmengZe-Agent
+git clone https://github.com/yyZe0122/StarsCode.git
+cd StarsCode
 ```
 
 Linux / macOS：
 
 ```sh
 make build
-./bin/ymz
+./bin/starscode
 ```
 
 Windows PowerShell：
 
 ```powershell
 ./scripts/dev.ps1 -Action build
-./bin/ymz.exe
+./bin/starscode.exe
 ```
 
 </details>
 
-更新命令、安装目录和版本选择见[安装说明](docs/wiki/installation.md)。升级已有安装前，请先阅读对应版本的发布说明。
+更新命令、安装目录和版本选择见[安装说明](docs/wiki/installation.md)。升级已有安装前，请先阅读[迁移说明](docs/wiki/installation.md#从旧版迁移)和对应版本的发布说明。
 
 ## 快速开始
 
-1. 在交互式终端运行 `ymz`，在 `~/.yunmengze` 创建配置文件，Windows 对应 `$env:USERPROFILE\.yunmengze`。无交互式终端时可用 `ymz config validate` 初始化。
+1. 在交互式终端运行 `starscode`，在 `~/.starscode` 创建配置文件，Windows 对应 `$env:USERPROFILE\.starscode`。无交互式终端时可用 `starscode config validate` 初始化。
 2. 编辑 `agent.json`，选择 provider 和模型，并在 `env` 文件中填写密钥。默认示例使用 `deepseek1/deepseek-chat` 和 `DEEPSEEK1_API_KEY`；密钥未填写时，首次启动会报缺少环境变量。
-3. 执行 `ymz config validate` 检查本地配置，再在项目目录启动 `ymz`，输入需要完成的任务。该检查不会请求模型服务。
+3. 执行 `starscode config validate` 检查本地配置，再在项目目录启动 `starscode`，输入需要完成的任务。该检查不会请求模型服务。
 
 ```sh
-ymz
-ymz --mode plan
-ymz --continue
-ymz run --mode plan "解释这个项目的结构"
-ymz run --ephemeral --mode plan "总结当前工作区的修改"
-ymz run --json "总结当前工作区的修改"
+starscode
+starscode --mode plan
+starscode --continue
+starscode run --mode plan "解释这个项目的结构"
+starscode run --ephemeral --mode plan "总结当前工作区的修改"
+starscode run --json "总结当前工作区的修改"
 ```
 
-使用 `ymz models` 列出配置的主模型、角色模型和 provider 目录模型，不要求密钥齐全。
+使用 `starscode models` 列出配置的主模型、角色模型和 provider 目录模型，不要求密钥齐全。
 
 ## 配置
 
-通过 `YMZ_HOME` 可以更换配置目录。对话保存在其中的 `sessions/`，可用 `ymz sessions check` 检查文件完整性。`agent.local.json` 优先于 `agent.json`，两者不合并。其他 provider 和模型可参照[配置示例](configs/agent.json.example)填写。
+通过 `STARSCODE_HOME` 可以更换配置目录。对话保存在其中的 `sessions/`，可用 `starscode sessions check` 检查文件完整性。`agent.local.json` 优先于 `agent.json`，两者不合并。其他 provider 和模型可参照[配置示例](configs/agent.json.example)填写。
 
-长期偏好和工作习惯写入全局 `<config>/AGENTS.md`，项目专用规则写入 `<workspace>/.yunmengze/AGENTS.md`。见[运行规则](docs/wiki/skills.md#运行规则)。
+长期偏好和工作习惯写入全局 `<config>/AGENTS.md`，项目专用规则写入 `<workspace>/.starscode/AGENTS.md`。见[运行规则](docs/wiki/skills.md#运行规则)。
 
 模型提示词中的技能目录只列有限数量的 ID 和描述，正文按需加载。关闭文件技能后，运行规则和 `chat.commands` 模板仍可用。见[规则、技能与模板](docs/wiki/skills.md)。
 
@@ -133,7 +133,7 @@ ymz run --json "总结当前工作区的修改"
 
 TUI 空闲时按 **Tab** 切换模式，**Ctrl+L** 选择模型，**Ctrl+S** 恢复会话。**Enter** 发送消息，运行中则排队补充要求；**Esc** 取消本轮。输入 `/help` 查看命令。
 
-TUI 要求输入和输出都连接到终端。脚本调用使用 `ymz run`，参数放在任务文本之前，`--json` 逐行输出 JSON 事件。用 `--session` 续接时须提供非空 ID。`run` 和 `tui` 加 `--ephemeral` 可只读使用已有配置，跳过模板、会话文件和 TUI 日志写入，包括 Bubble Tea 的追踪和崩溃日志。工具权限继续由 `--mode` 控制。 [CLI 与 TUI 使用说明](docs/wiki/usage.md) · [执行边界](SECURITY.md)
+TUI 要求输入和输出都连接到终端。脚本调用使用 `starscode run`，参数放在任务文本之前，`--json` 逐行输出 JSON 事件。用 `--session` 续接时须提供非空 ID。`run` 和 `tui` 加 `--ephemeral` 可只读使用已有配置，跳过模板、会话文件和 TUI 日志写入，包括 Bubble Tea 的追踪和崩溃日志。工具权限继续由 `--mode` 控制。 [CLI 与 TUI 使用说明](docs/wiki/usage.md) · [执行边界](SECURITY.md)
 
 ## 文档
 

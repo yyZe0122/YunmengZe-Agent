@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="description" content="YunmengZe Agent 的使用与实现文档">
-  <title>YunmengZe Agent</title>
+  <meta name="description" content="StarsCode 的使用与实现文档">
+  <title>StarsCode</title>
   <link rel="stylesheet" href="assets/docsify-core.min.css">
   <link rel="stylesheet" href="assets/site.css">
 </head>
@@ -13,7 +13,7 @@
   <noscript>网页目录和搜索需要 JavaScript，也可直接阅读 Wiki 目录中的 Markdown 文件。</noscript>
   <script>
     window.$docsify = {
-      name: 'YunmengZe Agent',
+      name: 'StarsCode',
       nameLink: '#/',
       homepage: 'README.md',
       loadSidebar: true,
@@ -31,7 +31,7 @@
       search: {
         paths: 'auto',
         maxAge: 0,
-        namespace: 'yunmengze-agent-wiki',
+        namespace: 'starscode-wiki',
         placeholder: '搜索 Wiki',
         noData: '没有找到相关内容',
         depth: 3,
@@ -49,7 +49,7 @@
             if (target.pathname.startsWith(wikiRoot.pathname)) continue;
 
             const view = target.pathname.endsWith('/') ? 'tree' : 'blob';
-            link.href = 'https://github.com/yyZe0122/YunmengZe-Agent/' + view + '/main'
+            link.href = 'https://github.com/yyZe0122/StarsCode/' + view + '/main'
               + target.pathname + target.search + target.hash;
           }
         });

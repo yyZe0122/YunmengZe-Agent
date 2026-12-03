@@ -4,16 +4,16 @@
 
 ## 加载与密钥
 
-- 配置目录为 `YMZ_HOME` 或 `~/.yunmengze`，相对路径基于启动目录；不从项目目录读取 provider 配置。
+- `STARSCODE_HOME` 指定配置目录，默认使用 `~/.starscode`。相对路径基于启动目录。provider 配置只从配置目录加载。
 - 优先 `agent.local.json`，其次 `agent.json`，两者不合并。JSON 解码最多读取 1 MiB，拒绝未知字段和多个顶层值。
 - 可选 `env` 使用 `KEY=value`，支持行首注释、`export ` 和一层引号，不执行 shell 展开；非空进程环境变量优先。
-- 常规启动与 `ymz config validate` 补齐缺失的配置模板，并复用探测到的配置路径和已加载的 `env`。`--ephemeral` 只读加载已有配置和 `env`，缺少 `agent.local.json` 和 `agent.json` 时启动报错。
+- 常规启动与 `starscode config validate` 补齐缺失的配置模板，并复用探测到的配置路径和已加载的 `env`。`--ephemeral` 只读加载已有配置和 `env`，缺少 `agent.local.json` 和 `agent.json` 时启动报错。
 - provider 的 `apiKey` / `headers`、MCP 的 `env` / `headers`、当前搜索后端的 `searxng_url` / `tavily_key` 支持整个值为 `{env:NAME}` 或 `{file:path}`。相对文件基于配置目录，主模型或已启用功能的引用值缺失或为空时阻止启动；其他模型记录为不可用，选择时明确报错。不支持嵌入字符串。认证头的引用值应包含完整 `Bearer ...`。
 - 修改 JSON 或密钥后重启。启动一次读取 JSON、环境和密钥引用，固定为 Engine 快照；以后首次使用其他模型也不重读文件，启动时记录的解析失败也不会重试读取。禁用的 web / MCP 不解析专用密钥引用；未知 JSON 字段仍拒绝。适配器按模型引用惰性创建。[规则和已启用技能](skills.md)在每次运行开始发现，正文按需读取。
 
-`ymz config validate` 使用同一套启动快照规则。主模型和已启用功能依赖通过时返回成功，其他模型的不可用原因写入 stderr；这只确认本地配置解析，不验证远端认证或模型能力，也不逐个创建适配器。未使用模型的缺失凭证可以保留，但 JSON 结构错误、未知字段、非法角色名或角色引用格式错误仍会拒绝加载。
+`starscode config validate` 使用同一套启动快照规则。主模型和已启用功能依赖通过时返回成功，其他模型的不可用原因写入 stderr；这只确认本地配置解析，不验证远端认证或模型能力，也不逐个创建适配器。未使用模型的缺失凭证可以保留，但 JSON 结构错误、未知字段、非法角色名或角色引用格式错误仍会拒绝加载。
 
-运行快照在构建模型列表时解析模型引用，主模型与已启用角色的校验复用同一结果。离线 `ymz models` 使用模型引用列表，涵盖主模型、角色模型和 provider 目录模型，无需解析密钥。角色模型包括仅由角色引用的透传模型。 [ListModelRefs](../../internal/providerconfig/load.go)
+运行快照在构建模型列表时解析模型引用，主模型与已启用角色的校验复用同一结果。离线 `starscode models` 使用模型引用列表，涵盖主模型、角色模型和 provider 目录模型，无需解析密钥。角色模型包括仅由角色引用的透传模型。 [ListModelRefs](../../internal/providerconfig/load.go)
 
 ## 顶层与 provider
 
@@ -108,6 +108,6 @@
 
 ## 模型元数据
 
-启动从 `<config>/cache/models.dev.json` 或内嵌快照读取窗口等限制，不联网刷新。内嵌快照保留模型 ID、上下文窗口和输出上限，旧版全量缓存可继续使用。缓存须能解析、大小不超过 2 MiB、条目数不少于内嵌目录。`ymz models refresh` 显式下载并尝试保存缓存，不改 provider 模型配置、不验证密钥。`ymz models` 与启动快照共用模型引用收集，按 ID 去重排序。列出模型时无需密钥，也不加载完整启动快照。 [模型引用列表](../../internal/providerconfig/load.go)
+启动从 `<config>/cache/models.dev.json` 或内嵌快照读取窗口等限制，不联网刷新。内嵌快照保留模型 ID、上下文窗口和输出上限，旧版全量缓存可继续使用。缓存须能解析、大小不超过 2 MiB、条目数不少于内嵌目录。`starscode models refresh` 显式下载并尝试保存缓存，不改 provider 模型配置、不验证密钥。`starscode models` 与启动快照共用模型引用收集，按 ID 去重排序。列出模型时无需密钥，也不加载完整启动快照。 [模型引用列表](../../internal/providerconfig/load.go)
 
 内嵌快照刷新脚本保留 `id`、`limit.context` 和 `limit.output`，校验模型 ID 和 `int64` 上限。最终目录至少有一个正上下文窗口才会原子替换快照。零窗口条目也会保留，查询未命中正窗口时回退默认值。 [刷新脚本](../../scripts/refresh-modelcatalog.sh) · [模型目录](../../internal/modelcatalog/) · [刷新运行时缓存](../../internal/modelcatalog/refresh.go)

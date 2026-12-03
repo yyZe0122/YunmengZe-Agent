@@ -13,19 +13,19 @@
 
 ## 临时会话
 
-`ymz run --ephemeral` 和 `ymz tui --ephemeral` 使用进程内的会话存储，在退出时释放。临时模式不打开 `sessions/`，也不创建日志、锁文件或配置模板。TUI 可用 `/new` 新建会话，并通过 Ctrl+S 或 `/resume` 切换本进程的会话。`--session` 和 `--continue` 只用于常规模式。工作区工具权限由 `--mode` 控制。 [内存存储](../../internal/session/memory.go)
+`starscode run --ephemeral` 和 `starscode tui --ephemeral` 使用进程内的会话存储，在退出时释放。临时模式不打开 `sessions/`，也不创建日志、锁文件或配置模板。TUI 可用 `/new` 新建会话，并通过 Ctrl+S 或 `/resume` 切换本进程的会话。`--session` 和 `--continue` 只用于常规模式。工作区工具权限由 `--mode` 控制。 [内存存储](../../internal/session/memory.go)
 
 ## 写入、恢复与检查
 
 文件存储和内存存储在写入前校验文本的 UTF-8 以及回放数据的 JSON，文件存储还会校验编码后的事件行。新会话先在临时目录写入并同步日志和锁文件。Linux 和 macOS 准备 `sessions/` 时从内到外同步新建目录和最近已存在的祖先目录，`sessions/` 已存在时同步自身和父目录。重命名发布前同步临时会话目录，发布后再次同步 `sessions/`。Windows 使用带 `MOVEFILE_WRITE_THROUGH` 的 `MoveFileEx` 在 `sessions/` 内重命名发布目录。
 
-上述断电耐久性要求单机本地文件系统正常执行同步，且配置根目录及其祖先目录已经稳定落盘。首次新建多级配置目录（如嵌套 `YMZ_HOME`）后随即发生整机掉电时，首个会话目录项可能丢失。
+上述断电耐久性要求单机本地文件系统正常执行同步，且配置根目录及其祖先目录已经稳定落盘。首次新建多级配置目录（如嵌套 `STARSCODE_HOME`）后随即发生整机掉电时，首个会话目录项可能丢失。
 
 写入先追加并同步日志。上下文仍有效时，再通过同目录临时文件原子发布缓存。缓存缺失或失配时从日志重建内存视图。缓存落后且边界有效时只重放后续记录。缓存发布失败或跳过时，已同步的记录可继续读取。完整摘要和回放保存在日志中，按缓存偏移读取。
 
 写者持有 `io.lock` 排他锁，直到追加并同步成功，或完成失败后的截断和同步。修复无换行的尾部片段也在此锁下进行。读者持共享锁测量到最后一个完整换行，随后释放锁并读取该范围。缺少 `io.lock` 的旧会话仍可只读检查，首次追加或截断时创建锁文件。
 
-读取遇到完整坏行、CRC32C 失配或越序消息时返回会话和字节偏移。`ymz sessions check` 只读扫描全部会话，校验事件版本、CRC32C、JSON、消息顺序、摘要锚点与缓存偏移，并报告残缺尾行。缺失缓存或一致但落后的缓存可由日志恢复，完整性检查通过。
+读取遇到完整坏行、CRC32C 失配或越序消息时返回会话和字节偏移。`starscode sessions check` 只读扫描全部会话，校验事件版本、CRC32C、JSON、消息顺序、摘要锚点与缓存偏移，并报告残缺尾行。缺失缓存或一致但落后的缓存可由日志恢复，完整性检查通过。
 
 主循环按消息 ID 读取摘要锚点后的历史。`PageBefore` 从日志末尾或上翻游标反向分块读取，返回按消息 ID 升序排列的一页记录。TUI 恢复时仍加载全量历史。
 
@@ -38,5 +38,11 @@ Linux 和 macOS 使用 `flock`，Windows 使用 `LockFileEx`。同一会话的�
 ## 备份
 
 退出所有使用该配置目录的进程后，复制整个配置目录，包括 `sessions/`、配置、规则和技能。
+
+## 从旧版迁移
+
+从旧版 `YunmengZe-Agent`（`ymz`）切换时，`events.jsonl` 和 `meta.json` 格式兼容。用 `STARSCODE_HOME` 沿用旧配置目录，或把配置目录和 `sessions/` 一起迁到 `~/.starscode`。操作步骤见[安装与启动](installation.md#从旧版迁移)。
+
+工作区目录改名后，`--continue` 按当前目录匹配会话。`--session ID` 仍按会话记录中的旧工作区路径运行。
 
 源码入口 [会话 Store](../../internal/session/store.go)、[文件日志](../../internal/session/file.go)、[元数据缓存](../../internal/session/meta.go)、[会话锁](../../internal/agent/lease.go)。

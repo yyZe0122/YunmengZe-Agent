@@ -1,12 +1,12 @@
-# YunmengZe Agent Wiki
+# StarsCode Wiki
 
-当前代码的简明使用与实现说明。功能变更时直接更新对应页面；每页提供源码入口，不保留旧版说明、历史 ADR 或升级记录。
+当前代码的简明使用与实现说明。功能变更时直接更新对应页面，各主题页提供源码入口。
 
 双击 `docs/wiki/index.html` 可离线阅读和搜索。在仓库根目录运行 `start-wiki.cmd` 或 `python scripts/serve_wiki.py` 可本地预览。
 
 | 页面 | 内容 |
 | --- | --- |
-| [安装与启动](installation.md) | 发布包、构建、安装目录和首次配置 |
+| [安装与启动](installation.md) | 发布包、构建、安装目录、旧版迁移和首次配置 |
 | [CLI 与 TUI](usage.md) | 命令、参数、快捷键、会话和事件输出 |
 | [配置与模型](configuration.md) | 配置字段、功能开关、启动校验、模型角色和 MCP |
 | [工具](tools.md) | 全部工具、参数、启用条件和模式限制 |

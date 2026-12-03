@@ -20,7 +20,7 @@ These commands are references. Coding agents must run or add tests only when the
 
 After dependency changes, keep `go.mod` and `go.sum` consistent. Keep credentials, user configs, session files, logs and build output out of Git.
 
-Keep personal release plans, notes and backups under the ignored `.cache/` directory. Root `env`, `agent.json`, `.yunmengze/`, `sessions/` and legacy database files are ignored. Share sanitized examples under `configs/`. Before committing, use `git diff --cached --check` and `git ls-files --cached --ignored --exclude-standard` to catch whitespace errors and tracked local files. Ignore rules do not remove files already tracked by Git.
+Keep personal release plans, notes and backups under the ignored `.cache/` directory. Root `env`, `agent.json`, `.starscode/`, `sessions/` and legacy database files are ignored. Share sanitized examples under `configs/`. Before committing, use `git diff --cached --check` and `git ls-files --cached --ignored --exclude-standard` to catch whitespace errors and tracked local files. Ignore rules do not remove files already tracked by Git.
 
 A tool must declare its plan availability and execute through `tools.Registry.Execute`. Apply mode restrictions to child sessions and external integrations as well as the advertised tool list. Preserve cancellation, timeouts and the limits documented for each tool.
 

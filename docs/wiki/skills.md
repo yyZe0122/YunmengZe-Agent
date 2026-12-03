@@ -4,13 +4,13 @@
 
 ## 运行规则
 
-把通用偏好和工作习惯写入 `<config>/AGENTS.md`，把项目专用规则写入 `<workspace>/.yunmengze/AGENTS.md`。每次运行开始按此顺序读取两份文件，每份读取最多 128 KiB、注入最多 8000 字符。`ymz` 只自动创建缺失的 `<config>/AGENTS.md`。仓库根目录的 `AGENTS.md` 不会自动加载。
+把通用偏好和工作习惯写入 `<config>/AGENTS.md`，把项目专用规则写入 `<workspace>/.starscode/AGENTS.md`。每次运行开始按此顺序读取两份文件，每份读取最多 128 KiB、注入最多 8000 字符。`starscode` 只自动创建缺失的 `<config>/AGENTS.md`。仓库根目录的 `AGENTS.md` 不会自动加载。
 
 启动准备时，已有的 `<config>/AGENTS.md` 为目录、符号链接等非普通文件会报错并中止启动。每轮读取时，非普通文件、直接符号链接、越界路径、读取或指令扫描失败的规则会被跳过。规则不改变 plan 的工具限制。
 
 ## 文件技能
 
-用户技能在 `<config>/skills/<id>/SKILL.md`，项目技能在 `<workspace>/.yunmengze/skills/<id>/SKILL.md`；项目同 ID 优先。只发现一层目录，目录名就是调用 ID。最小示例：
+用户技能在 `<config>/skills/<id>/SKILL.md`，项目技能在 `<workspace>/.starscode/skills/<id>/SKILL.md`；项目同 ID 优先。只发现一层目录，目录名就是调用 ID。最小示例：
 
 ```markdown
 ---
@@ -29,7 +29,7 @@ Read the changed files and report concrete defects.
 | 入口 | 用法 |
 | --- | --- |
 | `/skills` / `skills_list` | 查看技能目录 |
-| `/<id> [参数]` | 把技能正文与参数展开为用户消息；CLI 可用 `ymz run "/review 当前修改"` |
+| `/<id> [参数]` | 把技能正文与参数展开为用户消息；CLI 可用 `starscode run "/review 当前修改"` |
 | `skill_view` | `{"id":"review"}` 读取去掉 frontmatter 的正文；加 `"file_path":"references/checklist.md"` 读取目录内文件 |
 
 关联文件必须是技能目录内的相对普通文件，不要求预先登记。拒绝越界、目标符号链接及 `SKILL.md`、`SKILL.md.draft`、`SKILL.md.bak.*`；技能目录和 SKILL.md 的直接符号链接也被跳过。正文与关联文件经过文本校验；可疑指令词只产生诊断，不因普通文本中出现 system 等词自动拒绝。模式限制和路径包含检查由代码独立执行。

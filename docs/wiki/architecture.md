@@ -1,12 +1,12 @@
 # 架构与上下文
 
-`ymz` 是唯一程序。CLI / TUI 在同一进程直接调用 `agent.Engine`。Engine 组合模型、工具和会话，默认使用 `<config>/sessions/` 保存对话，也支持通过 `OpenOptions.Ephemeral` 使用内存会话存储。
+`starscode` 是唯一程序。CLI / TUI 在同一进程直接调用 `agent.Engine`。Engine 组合模型、工具和会话，默认使用 `<config>/sessions/` 保存对话，也支持通过 `OpenOptions.Ephemeral` 使用内存会话存储。
 
 ## 代码对应关系
 
 | 源码 | 职责 |
 | --- | --- |
-| [cmd/ymz](../../cmd/ymz/main.go) | CLI、配置目录、信号与 Engine 生命周期 |
+| [cmd/starscode](../../cmd/starscode/main.go) | CLI、配置目录、信号与 Engine 生命周期 |
 | [internal/tui](../../internal/tui/) | 输入、选择器、问答与消息呈现 |
 | [internal/agent](../../internal/agent/) | 装配、模型循环、可选功能、子会话与压缩 |
 | [internal/session](../../internal/session/store.go) | 会话、消息、摘要与独占会话锁 |
@@ -22,7 +22,7 @@
 
 ## 模块边界与可选能力
 
-Engine 的会话 Store 为私有成员，CLI / TUI 通过 Engine 管理会话。`ymz sessions` 与 `ymz sessions check` 直接只读打开会话存储，无需模型密钥。源码见[会话操作](../../internal/agent/sessions.go)。
+Engine 的会话 Store 为私有成员，CLI / TUI 通过 Engine 管理会话。`starscode sessions` 与 `starscode sessions check` 直接只读打开会话存储，无需模型密钥。源码见[会话操作](../../internal/agent/sessions.go)。
 
 [features.go](../../internal/agent/features.go)是显式装配入口；文件和 shell 是基础工具，其余能力分别装配。关闭开关时仍保留已保存会话与 plan 的执行限制。
 

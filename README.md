@@ -1,8 +1,8 @@
-# YunmengZe Agent
+# StarsCode
 
 A text-based coding agent for your terminal, written in Go. Explore a codebase, edit files and run commands through an interactive UI or a scriptable CLI.
 
-[简体中文](README.zh.md) · [Documentation](docs/wiki/README.md) · [Releases](https://github.com/yyZe0122/YunmengZe-Agent/releases) · [Contributing](CONTRIBUTING.md)
+[简体中文](README.zh.md) · [Documentation](docs/wiki/README.md) · [Releases](https://github.com/yyZe0122/StarsCode/releases) · [Contributing](CONTRIBUTING.md)
 
 ## Features
 
@@ -12,7 +12,7 @@ A text-based coding agent for your terminal, written in Go. Explore a codebase, 
 - **Your choice of model** — connect OpenAI-compatible Chat Completions, Responses, Anthropic Messages or Gemini services, including compatible local endpoints.
 - **Local and ephemeral sessions** — Files hold conversation history and compacted context by default. Use `--ephemeral` to keep conversations in memory until exit.
 - **Optional capabilities** — load file-based skills and MCP servers, run up to two independent child tasks and search the web. Each capability can be disabled in configuration.
-- **One executable** — `ymz` runs on Windows, Linux and macOS; no separate service is needed.
+- **One executable** — `starscode` runs on Windows, Linux and macOS; no separate service is needed.
 
 Conversation storage is local. Model calls and enabled web and MCP tools use the services you configure.
 
@@ -23,31 +23,31 @@ Prebuilt releases support Windows, Linux and macOS on amd64 and arm64. Go is onl
 **Windows — [Scoop](https://scoop.sh):**
 
 ```powershell
-scoop bucket add ymz https://github.com/yyZe0122/scoop-bucket
-scoop install ymz/ymz
+scoop bucket add starscode https://github.com/yyZe0122/scoop-bucket
+scoop install starscode/starscode
 ```
 
 **macOS — [Homebrew](https://brew.sh):**
 
 ```sh
-brew install --cask yyZe0122/tap/ymz
+brew install --cask yyZe0122/tap/starscode
 ```
 
 **Linux / macOS — user installer:**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/yyZe0122/YunmengZe-Agent/main/packaging/scripts/install-user.sh | sh
+curl -fsSL https://raw.githubusercontent.com/yyZe0122/StarsCode/main/packaging/scripts/install-user.sh | sh
 ```
 
 **Windows PowerShell — user installer without Scoop:**
 
 ```powershell
-irm https://raw.githubusercontent.com/yyZe0122/YunmengZe-Agent/main/packaging/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/yyZe0122/StarsCode/main/packaging/scripts/install.ps1 | iex
 ```
 
-The user installers download the latest stable release, verify SHA-256 and preserve existing configuration. Reopen your terminal after installation, then run `ymz version`.
+The user installers download the selected release, verify SHA-256 and preserve existing files in the target configuration directory. Reopen your terminal after installation, then run `starscode version`.
 
-You can also download an archive from [Releases](https://github.com/yyZe0122/YunmengZe-Agent/releases), verify it against `checksums.txt`, and place `ymz` (`ymz.exe` on Windows) on your `PATH`.
+You can also download an archive from [Releases](https://github.com/yyZe0122/StarsCode/releases), verify it against `checksums.txt`, and place `starscode` (`starscode.exe` on Windows) on your `PATH`.
 
 <details>
 <summary>Build from source</summary>
@@ -55,50 +55,50 @@ You can also download an archive from [Releases](https://github.com/yyZe0122/Yun
 To build the current checkout, install **Go 1.26+** and clone the repository:
 
 ```sh
-git clone https://github.com/yyZe0122/YunmengZe-Agent.git
-cd YunmengZe-Agent
+git clone https://github.com/yyZe0122/StarsCode.git
+cd StarsCode
 ```
 
 Linux / macOS:
 
 ```sh
 make build
-./bin/ymz
+./bin/starscode
 ```
 
 Windows PowerShell:
 
 ```powershell
 ./scripts/dev.ps1 -Action build
-./bin/ymz.exe
+./bin/starscode.exe
 ```
 
 </details>
 
-See [installation](docs/wiki/installation.md) for updates, install locations and version selection. Check the version's release notes before upgrading an existing installation.
+See [installation](docs/wiki/installation.md) for updates, install locations and version selection. Before upgrading an existing installation, read the [migration instructions](docs/wiki/installation.md#从旧版迁移) and the version's release notes.
 
 ## Quick start
 
-1. Run `ymz` in an interactive terminal to create the configuration files in `~/.yunmengze` (`$env:USERPROFILE\.yunmengze` on Windows). For headless setup, run `ymz config validate`.
+1. Run `starscode` in an interactive terminal to create the configuration files in `~/.starscode` (`$env:USERPROFILE\.starscode` on Windows). For headless setup, run `starscode config validate`.
 2. Edit `agent.json` to select your provider and model, and add the API key to the `env` file. The generated example uses `deepseek1/deepseek-chat` and `DEEPSEEK1_API_KEY`; the first launch reports a missing key until it is set.
-3. Run `ymz config validate` to check local configuration, then start `ymz` from the project directory and enter a task. This check does not contact model services.
+3. Run `starscode config validate` to check local configuration, then start `starscode` from the project directory and enter a task. This check does not contact model services.
 
 ```sh
-ymz
-ymz --mode plan
-ymz --continue
-ymz run --mode plan "Explain how this project is organized"
-ymz run --ephemeral --mode plan "Summarize the working tree"
-ymz run --json "Summarize the changes in this workspace"
+starscode
+starscode --mode plan
+starscode --continue
+starscode run --mode plan "Explain how this project is organized"
+starscode run --ephemeral --mode plan "Summarize the working tree"
+starscode run --json "Summarize the changes in this workspace"
 ```
 
-Use `ymz models` to list the configured main model, role models and provider catalog entries without requiring complete API credentials.
+Use `starscode models` to list the configured main model, role models and provider catalog entries without requiring complete API credentials.
 
 ## Configuration
 
-`YMZ_HOME` changes the configuration directory, which holds transcripts under `sessions/`. Use `ymz sessions check` to verify them. `agent.local.json` takes precedence over `agent.json`; the two files are not merged. Start from the [configuration example](configs/agent.json.example) to use another provider or model.
+`STARSCODE_HOME` changes the configuration directory, which holds transcripts under `sessions/`. Use `starscode sessions check` to verify them. `agent.local.json` takes precedence over `agent.json`; the two files are not merged. Start from the [configuration example](configs/agent.json.example) to use another provider or model.
 
-Put long-term preferences and work habits in the global `<config>/AGENTS.md` or the project-specific `<workspace>/.yunmengze/AGENTS.md`. See [runtime rules](docs/wiki/skills.md#运行规则).
+Put long-term preferences and work habits in the global `<config>/AGENTS.md` or the project-specific `<workspace>/.starscode/AGENTS.md`. See [runtime rules](docs/wiki/skills.md#运行规则).
 
 The model gets a bounded list of skill IDs and descriptions and can load skill bodies on demand. Runtime rules and `chat.commands` templates remain available when file skills are off. See [rules, skills and templates](docs/wiki/skills.md).
 
@@ -133,7 +133,7 @@ The built-in `write` and `edit` tools check existing files against a SHA-256 fro
 
 In the terminal UI, press **Tab** to switch modes while idle, **Ctrl+L** to choose a model, and **Ctrl+S** to resume a session. **Enter** sends a message or queues steering during a run; **Esc** cancels the turn. `/help` lists commands.
 
-The TUI requires terminal input and output. For scripts, use `ymz run` and put flags before the task text. `--json` emits one JSON event per line. Resuming with `--session` requires a non-empty ID. Add `--ephemeral` to `run` or `tui` to use existing configuration and skip templates, session files and TUI logs, including Bubble Tea diagnostics. `--mode` still controls tool access. [CLI and TUI usage](docs/wiki/usage.md) · [Execution boundaries](SECURITY.md)
+The TUI requires terminal input and output. For scripts, use `starscode run` and put flags before the task text. `--json` emits one JSON event per line. Resuming with `--session` requires a non-empty ID. Add `--ephemeral` to `run` or `tui` to use existing configuration and skip templates, session files and TUI logs, including Bubble Tea diagnostics. `--mode` still controls tool access. [CLI and TUI usage](docs/wiki/usage.md) · [Execution boundaries](SECURITY.md)
 
 ## Documentation
 
