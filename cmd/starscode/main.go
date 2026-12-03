@@ -28,33 +28,33 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	if err := run(ctx, os.Args[1:], os.Stdout, os.Stderr); err != nil {
-		fmt.Fprintln(os.Stderr, "ymz:", err)
+		fmt.Fprintln(os.Stderr, "starscode:", err)
 		os.Exit(1)
 	}
 }
 func homeDir() (string, error) {
-	if dir := strings.TrimSpace(os.Getenv("YMZ_HOME")); dir != "" {
+	if dir := strings.TrimSpace(os.Getenv("STARSCODE_HOME")); dir != "" {
 		return filepath.Abs(dir)
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, ".yunmengze"), nil
+	return filepath.Join(home, ".starscode"), nil
 }
 
-const usage = `ymz — local coding agent
+const usage = `starscode — local coding agent
 
-  ymz [tui] [--mode agent|plan] [--model provider/model] [--session ID|--continue|--ephemeral]
-  ymz run [same flags] [--json] "objective"
-  ymz sessions
-  ymz sessions check
-  ymz models [refresh]
-  ymz config validate
-  ymz paths
-  ymz version
+  starscode [tui] [--mode agent|plan] [--model provider/model] [--session ID|--continue|--ephemeral]
+  starscode run [same flags] [--json] "objective"
+  starscode sessions
+  starscode sessions check
+  starscode models [refresh]
+  starscode config validate
+  starscode paths
+  starscode version
 
-Configuration: $YMZ_HOME or ~/.yunmengze. No daemon is required.
+Configuration: $STARSCODE_HOME or ~/.starscode. No daemon is required.
 agent executes tools directly; plan is read-only. /help lists TUI commands.
 `
 
@@ -69,7 +69,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 		return err
 	}
 	if command == "version" {
-		_, err := fmt.Fprintf(out, "ymz %s (%s, %s)\n", version.Version, version.Commit, version.Date)
+		_, err := fmt.Fprintf(out, "starscode %s (%s, %s)\n", version.Version, version.Commit, version.Date)
 		return err
 	}
 	if command == "tui" || command == "run" {
@@ -88,7 +88,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 		return json.NewEncoder(out).Encode(map[string]string{"config": dir, "sessions": filepath.Join(dir, "sessions"), "workspace": cwd})
 	case "config":
 		if len(args) != 1 || args[0] != "validate" {
-			return errors.New("usage: ymz config validate")
+			return errors.New("usage: starscode config validate")
 		}
 		snapshot, err := providerconfig.PrepareSnapshot(dir)
 		if err != nil {
@@ -103,7 +103,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 		return nil
 	case "models":
 		if len(args) > 1 || len(args) == 1 && args[0] != "refresh" {
-			return errors.New("usage: ymz models [refresh]")
+			return errors.New("usage: starscode models [refresh]")
 		}
 		if len(args) == 1 {
 			if err = modelcatalog.Refresh(ctx, dir); err != nil {
@@ -118,12 +118,12 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 	case "sessions", "db":
 		if command == "db" {
 			if len(args) != 1 || args[0] != "check" {
-				return errors.New("usage: ymz db check")
+				return errors.New("usage: starscode db check")
 			}
-			fmt.Fprintln(errOut, `warning: "ymz db check" is deprecated; use "ymz sessions check"`)
+			fmt.Fprintln(errOut, `warning: "starscode db check" is deprecated; use "starscode sessions check"`)
 		}
 		if len(args) > 1 || len(args) == 1 && args[0] != "check" {
-			return errors.New("usage: ymz sessions [check]")
+			return errors.New("usage: starscode sessions [check]")
 		}
 		store, err := session.Open(filepath.Join(dir, "sessions"))
 		if err != nil {
@@ -143,7 +143,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 		}
 		return json.NewEncoder(out).Encode(items)
 	default:
-		return fmt.Errorf("unknown command %q; use ymz help", command)
+		return fmt.Errorf("unknown command %q; use starscode help", command)
 	}
 }
 
@@ -165,7 +165,7 @@ type agentRunOptions struct {
 
 func parseAgentOptions(command string, args []string, errOut io.Writer) (agentRunOptions, error) {
 	options := agentRunOptions{mode: session.Agent}
-	flags := flag.NewFlagSet("ymz "+command, flag.ContinueOnError)
+	flags := flag.NewFlagSet("starscode "+command, flag.ContinueOnError)
 	flags.SetOutput(errOut)
 	var valueErr error
 	rejectValue := func(err error) error {
@@ -222,10 +222,10 @@ func parseAgentOptions(command string, args []string, errOut io.Writer) (agentRu
 	}
 	options.objective = strings.TrimSpace(strings.Join(flags.Args(), " "))
 	if command == "run" && options.objective == "" {
-		return agentRunOptions{}, errors.New("usage: ymz run [flags] objective")
+		return agentRunOptions{}, errors.New("usage: starscode run [flags] objective")
 	}
 	if command == "tui" && flags.NArg() != 0 {
-		return agentRunOptions{}, errors.New("use ymz run for a command-line objective")
+		return agentRunOptions{}, errors.New("use starscode run for a command-line objective")
 	}
 	return options, nil
 }
@@ -238,7 +238,7 @@ func runAgent(ctx context.Context, command string, args []string, out, errOut io
 	if command == "tui" {
 		output, ok := out.(*os.File)
 		if !ok || !isTerminal(os.Stdin) || !isTerminal(output) {
-			return errors.New("TUI requires an interactive terminal; use ymz run for scripts")
+			return errors.New("TUI requires an interactive terminal; use starscode run for scripts")
 		}
 	}
 	dir, err := homeDir()
@@ -360,7 +360,7 @@ func withTUILogging(dir string, ephemeral bool, run func() error) error {
 			}
 		}
 	} else {
-		logFile, err := os.OpenFile(filepath.Join(dir, "ymz.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		logFile, err := os.OpenFile(filepath.Join(dir, "starscode.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 		if err != nil {
 			return err
 		}

@@ -23,7 +23,7 @@ func TestTUIRejectsNonTerminalBeforePreparingConfig(t *testing.T) {
 	for _, args := range [][]string{nil, {"tui"}} {
 		t.Run(fmt.Sprint(args), func(t *testing.T) {
 			home := filepath.Join(t.TempDir(), "uninitialized")
-			t.Setenv("YMZ_HOME", home)
+			t.Setenv("STARSCODE_HOME", home)
 			reader, writer, err := os.Pipe()
 			if err != nil {
 				t.Fatal(err)
@@ -31,7 +31,7 @@ func TestTUIRejectsNonTerminalBeforePreparingConfig(t *testing.T) {
 			defer reader.Close()
 			defer writer.Close()
 			err = run(t.Context(), args, writer, io.Discard)
-			if err == nil || !strings.Contains(err.Error(), "TUI requires an interactive terminal; use ymz run for scripts") {
+			if err == nil || !strings.Contains(err.Error(), "TUI requires an interactive terminal; use starscode run for scripts") {
 				t.Fatalf("%v error = %v", args, err)
 			}
 			if _, err := os.Stat(home); !errors.Is(err, os.ErrNotExist) {
@@ -57,11 +57,11 @@ func TestTUIRejectsEitherNonTerminalStream(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			home := filepath.Join(t.TempDir(), "uninitialized")
-			t.Setenv("YMZ_HOME", home)
+			t.Setenv("STARSCODE_HOME", home)
 			err := runAgent(t.Context(), "tui", nil, writer, io.Discard, func(file *os.File) bool {
 				return file == test.terminal
 			})
-			if err == nil || err.Error() != "TUI requires an interactive terminal; use ymz run for scripts" {
+			if err == nil || err.Error() != "TUI requires an interactive terminal; use starscode run for scripts" {
 				t.Fatalf("TUI error = %v", err)
 			}
 			if _, err := os.Stat(home); !errors.Is(err, os.ErrNotExist) {
@@ -101,12 +101,12 @@ func TestRunAgentRejectsInvalidFlagsBeforePreparingConfig(t *testing.T) {
 		{[]string{"run", "--model", "invalid-without-slash", "objective"}, badModel},
 		{[]string{"run", "--model", "openai/", "objective"}, badModel},
 		{[]string{"run", "--model", "/gpt-5", "objective"}, badModel},
-		{[]string{"run", "--mode", "plan", " \t"}, "usage: ymz run [flags] objective"},
-		{[]string{"tui", "--", "-objective"}, "use ymz run for a command-line objective"},
+		{[]string{"run", "--mode", "plan", " \t"}, "usage: starscode run [flags] objective"},
+		{[]string{"tui", "--", "-objective"}, "use starscode run for a command-line objective"},
 	} {
 		t.Run(fmt.Sprintf("%q", test.args), func(t *testing.T) {
 			home := filepath.Join(t.TempDir(), "uninitialized")
-			t.Setenv("YMZ_HOME", home)
+			t.Setenv("STARSCODE_HOME", home)
 			err := run(t.Context(), test.args, io.Discard, io.Discard)
 			if err == nil || err.Error() != test.want {
 				t.Fatalf("%v error = %v, want %q", test.args, err, test.want)
@@ -201,10 +201,10 @@ func TestWithTUILoggingRestoresLoggers(t *testing.T) {
 			if output.Len() != 0 {
 				t.Fatalf("previous logger received TUI logs: %q", &output)
 			}
-			path := filepath.Join(dir, "ymz.log")
+			path := filepath.Join(dir, "starscode.log")
 			if ephemeral {
 				if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-					t.Fatalf("ephemeral TUI touched ymz.log: %v", err)
+					t.Fatalf("ephemeral TUI touched starscode.log: %v", err)
 				}
 			} else {
 				contents, err := os.ReadFile(path)
@@ -268,7 +268,7 @@ func TestWithTUILoggingTeaDiagnosticsLifetime(t *testing.T) {
 
 func TestRunEphemeralRequiresExistingConfig(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "uninitialized")
-	t.Setenv("YMZ_HOME", home)
+	t.Setenv("STARSCODE_HOME", home)
 	err := run(t.Context(), []string{"run", "--ephemeral", "objective"}, io.Discard, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "provider config not found") || !strings.Contains(err.Error(), home) {
 		t.Fatalf("missing config error = %v", err)
@@ -280,7 +280,7 @@ func TestRunEphemeralRequiresExistingConfig(t *testing.T) {
 
 func TestRunEphemeralWithReadOnlyConfig(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("YMZ_HOME", home)
+	t.Setenv("STARSCODE_HOME", home)
 	t.Chdir(t.TempDir())
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/v1/chat/completions" {
@@ -322,7 +322,7 @@ data: [DONE]
 
 func TestConfigValidateSkipsSessionStore(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("YMZ_HOME", home)
+	t.Setenv("STARSCODE_HOME", home)
 	if err := os.WriteFile(filepath.Join(home, "agent.json"), []byte(`{"model":"test/model","provider":{"test":{"options":{"baseURL":"http://127.0.0.1"}}}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -337,9 +337,9 @@ func TestConfigValidateSkipsSessionStore(t *testing.T) {
 
 func TestOfflineSessionCommands(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "uninitialized")
-	t.Setenv("YMZ_HOME", home)
+	t.Setenv("STARSCODE_HOME", home)
 	ctx := t.Context()
-	warning := "warning: \"ymz db check\" is deprecated; use \"ymz sessions check\"\n"
+	warning := "warning: \"starscode db check\" is deprecated; use \"starscode sessions check\"\n"
 	for _, test := range []struct {
 		args   []string
 		stdout string
@@ -376,7 +376,7 @@ func TestOfflineSessionCommands(t *testing.T) {
 
 func TestSessionsListIncludesCurrentWorkspaceRoots(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("YMZ_HOME", home)
+	t.Setenv("STARSCODE_HOME", home)
 	ctx := t.Context()
 	store, err := session.Open(filepath.Join(home, "sessions"))
 	if err != nil {
