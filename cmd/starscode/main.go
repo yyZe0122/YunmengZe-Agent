@@ -17,6 +17,8 @@ import (
 
 	"github.com/mattn/go-isatty"
 	"github.com/yyZe0122/starscode/v2/internal/agent"
+	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/native"
 	"github.com/yyZe0122/starscode/v2/internal/modelcatalog"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/session"
@@ -305,6 +307,10 @@ func runAgent(ctx context.Context, command string, args []string, out, errOut io
 		}
 	}
 
+	runner, err := native.NewTurnRunner(engine)
+	if err != nil {
+		return err
+	}
 	encoder := json.NewEncoder(out)
 	if options.jsonMode {
 		if err = encoder.Encode(map[string]string{"type": "session", "id": s.ID}); err != nil {
@@ -314,7 +320,8 @@ func runAgent(ctx context.Context, command string, args []string, out, errOut io
 	var writeErr error
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
-	_, err = engine.Run(runCtx, s.ID, options.objective, agent.RunOptions{Emit: func(event agent.Event) {
+	request := driver.TurnRequest{SessionID: s.ID, Input: options.objective}
+	_, err = runner.RunTurn(runCtx, request, driver.TurnOptions{Emit: func(event driver.Event) {
 		if writeErr != nil {
 			return
 		}

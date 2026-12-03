@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/providers"
 	"github.com/yyZe0122/starscode/v2/internal/session"
@@ -53,14 +54,8 @@ type Question struct {
 	Options  []string `json:"options,omitempty"`
 	Multiple bool     `json:"multiple,omitempty"`
 }
-type Event struct {
-	TaskID  string             `json:"task_id,omitempty"`
-	Purpose string             `json:"purpose,omitempty"`
-	Type    string             `json:"type"`
-	Text    string             `json:"text,omitempty"`
-	Tool    string             `json:"tool,omitempty"`
-	Usage   *providerapi.Usage `json:"usage,omitempty"`
-}
+type Event = driver.Event
+
 type RunOptions struct {
 	Emit  func(Event)
 	Ask   func(context.Context, Question) (string, error)

@@ -1,12 +1,14 @@
 # 架构与上下文
 
-`starscode` 是唯一程序。CLI / TUI 在同一进程直接调用 `agent.Engine`。Engine 组合模型、工具和会话，默认使用 `<config>/sessions/` 保存对话，也支持通过 `OpenOptions.Ephemeral` 使用内存会话存储。
+`starscode` 是唯一程序。`starscode run` 通过 Native Driver 适配器调用进程内的 `agent.Engine`，TUI 仍直接调用进程内的 Engine。Engine 组合模型、工具和会话，默认使用 `<config>/sessions/` 保存对话，也支持通过 `OpenOptions.Ephemeral` 使用内存会话存储。
 
 ## 代码对应关系
 
 | 源码 | 职责 |
 | --- | --- |
 | [cmd/starscode](../../cmd/starscode/main.go) | CLI、配置目录、信号与 Engine 生命周期 |
+| [internal/driver](../../internal/driver/turn.go) | 轮次接口、请求和统一事件 |
+| [internal/driver/native](../../internal/driver/native/turn.go) | 将 `run` 的单轮请求交给已打开的 Engine |
 | [internal/tui](../../internal/tui/) | 输入、选择器、问答与消息呈现 |
 | [internal/agent](../../internal/agent/) | 装配、模型循环、可选功能、子会话与压缩 |
 | [internal/session](../../internal/session/store.go) | 会话、消息、摘要与独占会话锁 |

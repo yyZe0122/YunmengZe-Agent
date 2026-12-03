@@ -14,9 +14,12 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/session"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 func TestTUIRejectsNonTerminalBeforePreparingConfig(t *testing.T) {
@@ -281,7 +284,8 @@ func TestRunEphemeralRequiresExistingConfig(t *testing.T) {
 func TestRunEphemeralWithReadOnlyConfig(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("STARSCODE_HOME", home)
-	t.Chdir(t.TempDir())
+	workspace := t.TempDir()
+	t.Chdir(workspace)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/v1/chat/completions" {
 			t.Errorf("unexpected provider request: %s %s", r.Method, r.URL.Path)
@@ -318,6 +322,256 @@ data: [DONE]
 	if contents, err := os.ReadFile(path); err != nil || string(contents) != config {
 		t.Fatalf("reading original config after run: %q, %v", contents, err)
 	}
+	if entries, err := os.ReadDir(workspace); err != nil || len(entries) != 0 {
+		t.Fatalf("ephemeral run changed the workspace: %v, %v", entries, err)
+	}
+}
+
+func TestRunTurnOutputAndResume(t *testing.T) {
+	var calls atomic.Int32
+	home, workspace := configureRunTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		var request struct{ Model string }
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.Model != "saved" {
+			t.Errorf("provider request = %+v, %v", request, err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		switch step := calls.Add(1); step {
+		case 1, 5:
+			writeRunTestStream(w, `{"content":"root starts ","tool_calls":[{"index":0,"id":"child","function":{"name":"task","arguments":"{\"prompt\":\"inspect\"}"}}]}`, "tool_calls")
+		case 2, 6:
+			writeRunTestStream(w, `{"content":"child starts ","tool_calls":[{"index":0,"id":"write","function":{"name":"write","arguments":"{\"path\":\"denied.txt\",\"content\":\"denied\"}"}}]}`, "tool_calls")
+		case 3, 7:
+			writeRunTestStream(w, `{"content":"child response"}`, "stop")
+		case 4, 8:
+			writeRunTestStream(w, `{"content":"root finishes"}`, "stop")
+		default:
+			t.Errorf("unexpected provider call %d", step)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	})
+	skill := filepath.Join(workspace, ".starscode", "skills", "invalid", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(skill), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(skill, []byte("missing header\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	skillPath, err := filepath.EvalSymlinks(skill)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := "Skill skipped: " + skillPath + ": invalid skill: missing frontmatter"
+
+	var out, errOut bytes.Buffer
+	ctx := t.Context()
+	if err := run(ctx, []string{"run", "--json", "--mode", "plan", "--model", "test/saved", "first objective"}, &out, &errOut); err != nil || errOut.Len() != 0 {
+		t.Fatalf("JSON turn = %v, stderr = %q", err, errOut.String())
+	}
+	events := readRunJSONLines(t, out.String())
+	const taskStart = 6
+	if len(events) <= taskStart {
+		t.Fatalf("JSON turn output ended before task_start: %s", out.String())
+	}
+	id, _ := events[0]["id"].(string)
+	childID, _ := events[taskStart]["task_id"].(string)
+	if id == "" || childID == "" || id == childID {
+		t.Fatalf("session ID = %q, child task ID = %q", id, childID)
+	}
+	usage := map[string]any{
+		"input_tokens": float64(5), "output_tokens": float64(3), "total_tokens": float64(10),
+		"cache_read_tokens": float64(2), "cost": map[string]any{"currency": "", "micros": float64(0)},
+	}
+	wantEvents := []map[string]any{
+		{"type": "session", "id": id},
+		{"type": "info", "text": info},
+		{"type": "delta", "text": "root starts "},
+		{"type": "usage", "usage": usage},
+		{"type": "assistant_end"},
+		{"type": "tool_start", "tool": "task", "text": `{"prompt":"inspect"}`},
+		{"type": "task_start", "task_id": childID, "text": "general"},
+		{"type": "info", "task_id": childID, "text": info},
+		{"type": "delta", "task_id": childID, "text": "child starts "},
+		{"type": "usage", "task_id": childID, "usage": usage},
+		{"type": "assistant_end", "task_id": childID},
+		{"type": "tool_start", "task_id": childID, "tool": "write", "text": `{"path":"denied.txt","content":"denied"}`},
+		{"type": "tool_end", "task_id": childID, "tool": "write", "text": `{"error":"write is unavailable in plan mode"}`},
+		{"type": "delta", "task_id": childID, "text": "child response"},
+		{"type": "usage", "task_id": childID, "usage": usage},
+		{"type": "assistant_end", "task_id": childID},
+		{"type": "task_end", "task_id": childID, "text": "completed"},
+		{"type": "tool_end", "tool": "task", "text": fmt.Sprintf(`{"result":"child response","task_id":%q}`, childID)},
+		{"type": "delta", "text": "root finishes"},
+		{"type": "usage", "usage": usage},
+		{"type": "assistant_end"},
+		{"type": "done", "session_id": id},
+	}
+	if len(events) != len(wantEvents) {
+		t.Fatalf("JSON turn output has %d lines, want %d: %s", len(events), len(wantEvents), out.String())
+	}
+	for i, want := range wantEvents {
+		if !reflect.DeepEqual(events[i], want) {
+			t.Fatalf("JSON output line %d = %#v, want %#v", i+1, events[i], want)
+		}
+	}
+
+	out.Reset()
+	if err := run(ctx, []string{"run", "--session", id, "second objective"}, &out, &errOut); err != nil || out.String() != "root starts root finishes\n" {
+		t.Fatalf("resumed text turn = %v, stdout = %q, stderr = %q", err, out.String(), errOut.String())
+	}
+	if want := info + "\n[task]\n" + info + "\n[write]\n"; errOut.String() != want {
+		t.Fatalf("text stderr = %q, want %q", errOut.String(), want)
+	}
+	if count := calls.Load(); count != 8 {
+		t.Fatalf("two turns made %d requests, want 8", count)
+	}
+	if _, err := os.Stat(filepath.Join(workspace, "denied.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("child plan write reached the filesystem: %v", err)
+	}
+	store, err := session.Open(filepath.Join(home, "sessions"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	items, err := store.List(ctx, workspace)
+	if err != nil || len(items) != 1 || items[0].ID != id || items[0].Mode != session.Plan || items[0].Model != "test/saved" {
+		t.Fatalf("sessions after resume = %+v, %v", items, err)
+	}
+	records, err := store.Records(ctx, id, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var objectives []string
+	for _, record := range records {
+		if record.Message.Role == "user" {
+			objectives = append(objectives, record.Message.Content)
+		}
+	}
+	if !reflect.DeepEqual(objectives, []string{"first objective", "second objective"}) {
+		t.Fatalf("saved user inputs = %q", objectives)
+	}
+}
+
+func TestRunTurnJSONReportsProviderFailure(t *testing.T) {
+	const message = "fixture rejected input"
+	configureRunTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprintf(w, `{"error":{"message":%q}}`, message)
+	})
+	var out bytes.Buffer
+	err := run(t.Context(), []string{"run", "--json", "--ephemeral", "objective"}, &out, io.Discard)
+	const wantError = "provider test: invalid_request (status 400): " + message
+	if providerErr, ok := err.(*providerapi.ProviderError); !ok || providerErr.Error() != wantError {
+		t.Fatalf("run error = %T %v, want original ProviderError %q", err, err, wantError)
+	}
+	events := readRunJSONLines(t, out.String())
+	if len(events) != 2 {
+		t.Fatalf("failed JSON turn has %d lines, want 2: %s", len(events), out.String())
+	}
+	id, _ := events[0]["id"].(string)
+	want := []map[string]any{
+		{"type": "session", "id": id},
+		{"type": "done", "session_id": id, "error": wantError},
+	}
+	if id == "" || !reflect.DeepEqual(events, want) {
+		t.Fatalf("failed JSON turn output = %s, want %#v", out.String(), want)
+	}
+}
+
+func TestRunCancelsOnStdoutWriteFailure(t *testing.T) {
+	canceled := make(chan bool, 1)
+	configureRunTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"first delta\"}}]}\n\n")
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+			canceled <- true
+		case <-time.After(5 * time.Second):
+			canceled <- false
+		}
+	})
+	stop := errors.New("stdout failed")
+	out := &failingRunWriter{allow: 1, err: stop} // The session line succeeds.
+	err := run(t.Context(), []string{"run", "--json", "--ephemeral", "objective"}, out, io.Discard)
+	if err != stop || out.calls != 2 {
+		t.Fatalf("write failure = %v, stdout writes = %d", err, out.calls)
+	}
+	select {
+	case aborted := <-canceled:
+		if !aborted {
+			t.Fatal("the provider stream remained open after stdout failed")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the provider did not report cancellation")
+	}
+}
+
+func TestRunCancelsBeforeToolOnStderrWriteFailure(t *testing.T) {
+	var calls atomic.Int32
+	_, workspace := configureRunTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) != 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		writeRunTestStream(w, `{"tool_calls":[{"index":0,"id":"write","function":{"name":"write","arguments":"{\"path\":\"canceled.txt\",\"content\":\"canceled\"}"}}]}`, "tool_calls")
+	})
+	stop := errors.New("stderr failed")
+	errOut := &failingRunWriter{err: stop}
+	var out bytes.Buffer
+	err := run(t.Context(), []string{"run", "--ephemeral", "objective"}, &out, errOut)
+	if err != stop || calls.Load() != 1 || errOut.calls != 1 || out.Len() != 0 {
+		t.Fatalf("write failure = %v, provider calls = %d, stderr writes = %d, stdout = %q", err, calls.Load(), errOut.calls, out.String())
+	}
+	if _, err := os.Stat(filepath.Join(workspace, "canceled.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("tool ran after stderr failed: %v", err)
+	}
+}
+
+func readRunJSONLines(t *testing.T, stdout string) []map[string]any {
+	t.Helper()
+	lines := strings.Split(strings.TrimSuffix(stdout, "\n"), "\n")
+	events := make([]map[string]any, len(lines))
+	for i, line := range lines {
+		if err := json.Unmarshal([]byte(line), &events[i]); err != nil {
+			t.Fatalf("JSON output line %d = %q, %v", i+1, line, err)
+		}
+	}
+	return events
+}
+
+func configureRunTestProvider(t *testing.T, handler http.HandlerFunc) (home, workspace string) {
+	t.Helper()
+	home, workspace = t.TempDir(), t.TempDir()
+	t.Setenv("STARSCODE_HOME", home)
+	t.Chdir(workspace)
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	config := fmt.Sprintf(`{"model":"test/default","provider":{"test":{"options":{"baseURL":%q}}},"chat":{"web":{"enabled":false}}}`, server.URL+"/v1")
+	if err := os.WriteFile(filepath.Join(home, "agent.json"), []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return home, workspace
+}
+
+func writeRunTestStream(w http.ResponseWriter, delta, finish string) {
+	const usage = `{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10,"prompt_tokens_details":{"cached_tokens":2}}`
+	w.Header().Set("Content-Type", "text/event-stream")
+	fmt.Fprintf(w, "data: {\"choices\":[{\"index\":0,\"delta\":%s,\"finish_reason\":%q}],\"usage\":%s}\n\ndata: [DONE]\n\n", delta, finish, usage)
+}
+
+type failingRunWriter struct {
+	allow int
+	calls int
+	err   error
+}
+
+func (w *failingRunWriter) Write(p []byte) (int, error) {
+	w.calls++
+	if w.calls > w.allow {
+		return 0, w.err
+	}
+	return len(p), nil
 }
 
 func TestConfigValidateSkipsSessionStore(t *testing.T) {

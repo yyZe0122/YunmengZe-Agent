@@ -144,7 +144,7 @@ Double-click `docs/wiki/index.html` to read the wiki offline, or run `start-wiki
 - [Architecture](docs/wiki/architecture.md), [provider adapters](docs/wiki/provider-protocols.md) and [session storage](docs/wiki/database.md)
 - [Contributing](CONTRIBUTING.md) and [release process](docs/release.md)
 
-CLI and TUI share one in-process Engine. Optional capabilities use explicit composition and startup switches; source removal also requires updating their configuration, prompts and UI entries. See the [module boundaries](docs/wiki/architecture.md#模块边界与可选能力) and [current review and optimization plan](docs/backlog/current.md).
+`starscode run` calls `agent.Engine` in-process through `internal/driver` and its Native adapter, and the TUI calls the Engine directly in-process. Optional capabilities use explicit composition and startup switches; source removal also requires updating their configuration, prompts and UI entries. See the [module boundaries](docs/wiki/architecture.md#模块边界与可选能力) and [current review and optimization plan](docs/backlog/current.md).
 
 The wiki describes the current checkout. For a packaged release, use the documentation at its matching Git tag.
 
