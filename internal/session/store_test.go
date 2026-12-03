@@ -713,12 +713,12 @@ func TestFileStoreCheckReadsArchivedPrefix(t *testing.T) {
 }
 
 func TestFileStoreCrossProcessLock(t *testing.T) {
-	if dir := os.Getenv("YMZ_TEST_LOCK_DIR"); dir != "" {
+	if dir := os.Getenv("STARSCODE_TEST_LOCK_DIR"); dir != "" {
 		store, err := Open(dir)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := store.Acquire(t.Context(), os.Getenv("YMZ_TEST_LOCK_ID")); err != nil {
+		if _, err := store.Acquire(t.Context(), os.Getenv("STARSCODE_TEST_LOCK_ID")); err != nil {
 			t.Fatal(err)
 		}
 		fmt.Fprintln(os.Stdout, "locked")
@@ -733,7 +733,7 @@ func TestFileStoreCrossProcessLock(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestFileStoreCrossProcessLock$")
-	cmd.Env = append(os.Environ(), "YMZ_TEST_LOCK_DIR="+store.dir, "YMZ_TEST_LOCK_ID="+item.ID)
+	cmd.Env = append(os.Environ(), "STARSCODE_TEST_LOCK_DIR="+store.dir, "STARSCODE_TEST_LOCK_ID="+item.ID)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	stdout, err := cmd.StdoutPipe()

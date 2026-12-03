@@ -43,7 +43,7 @@ func snapshotFileTarget(path string) (fileTarget, error) {
 	return target, nil
 }
 
-func createStagedFile(dir string) (*os.File, error) { return os.CreateTemp(dir, ".ymz-write-*") }
+func createStagedFile(dir string) (*os.File, error) { return os.CreateTemp(dir, ".starscode-write-*") }
 
 func publishStagedFile(f *os.File, target string, replace bool) (bool, error) {
 	if err := f.Close(); err != nil {

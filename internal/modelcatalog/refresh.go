@@ -68,7 +68,7 @@ func Refresh(ctx context.Context, configDir string) error {
 	if err != nil {
 		return err
 	}
-	req.Header.Set("User-Agent", "YunmengZe/0")
+	req.Header.Set("User-Agent", "StarsCode/0")
 	client := &http.Client{
 		Timeout: timeout,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {

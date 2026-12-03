@@ -37,11 +37,11 @@ func TestShellDrainStopsAtTightenedRunDeadline(t *testing.T) {
 	ready := filepath.Join(t.TempDir(), "holding-stdout")
 	const helper = "-test.run=^TestAgentTeardownProcessHelper$"
 	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
-	command := "YMZ_TEARDOWN_HELPER=shell-launch YMZ_TEARDOWN_PATH=" + quote(ready) +
+	command := "STARSCODE_TEARDOWN_HELPER=shell-launch STARSCODE_TEARDOWN_PATH=" + quote(ready) +
 		" exec " + quote(os.Args[0]) + " " + quote(helper)
 	if runtime.GOOS == "windows" {
 		quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
-		command = "$env:YMZ_TEARDOWN_HELPER='shell-launch'; $env:YMZ_TEARDOWN_PATH=" + quote(ready) +
+		command = "$env:STARSCODE_TEARDOWN_HELPER='shell-launch'; $env:STARSCODE_TEARDOWN_PATH=" + quote(ready) +
 			"; & " + quote(os.Args[0]) + " " + quote(helper) + "; exit $LASTEXITCODE"
 	}
 	args, err := json.Marshal(map[string]string{"command": command})
@@ -780,7 +780,7 @@ func TestEngineCloseReapsMCPProcessDuringHandshake(t *testing.T) {
 	engine, item := newMemoryTestEngine(t, runBinding(p))
 	ready := filepath.Join(t.TempDir(), "initializing")
 	config := teardownMCPConfig(ready)
-	config.Env["YMZ_TEARDOWN_HELPER"] = "mcp-initialize"
+	config.Env["STARSCODE_TEARDOWN_HELPER"] = "mcp-initialize"
 	engine.mcp.Servers = map[string]providerconfig.MCPServer{"test": config}
 	done := make(chan error, 1)
 	go func() {
@@ -907,7 +907,7 @@ func teardownMCPConfig(path string) providerconfig.MCPServer {
 	return providerconfig.MCPServer{
 		Type: providerconfig.MCPTypeStdio, Command: os.Args[0],
 		Args: []string{"-test.run=^TestAgentTeardownProcessHelper$"},
-		Env:  map[string]string{"YMZ_TEARDOWN_HELPER": "mcp", "YMZ_TEARDOWN_PATH": path},
+		Env:  map[string]string{"STARSCODE_TEARDOWN_HELPER": "mcp", "STARSCODE_TEARDOWN_PATH": path},
 	}
 }
 
@@ -935,7 +935,7 @@ func startAgentIOLockProcess(t *testing.T, path string) func() {
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 	t.Cleanup(cancel)
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAgentTeardownProcessHelper$")
-	cmd.Env = append(os.Environ(), "YMZ_TEARDOWN_HELPER=io", "YMZ_TEARDOWN_PATH="+path)
+	cmd.Env = append(os.Environ(), "STARSCODE_TEARDOWN_HELPER=io", "STARSCODE_TEARDOWN_PATH="+path)
 	cmd.Stderr = os.Stderr
 	input, err := cmd.StdinPipe()
 	if err != nil {
@@ -966,8 +966,8 @@ func startAgentIOLockProcess(t *testing.T, path string) func() {
 }
 
 func TestAgentTeardownProcessHelper(t *testing.T) {
-	path := os.Getenv("YMZ_TEARDOWN_PATH")
-	switch os.Getenv("YMZ_TEARDOWN_HELPER") {
+	path := os.Getenv("STARSCODE_TEARDOWN_PATH")
+	switch os.Getenv("STARSCODE_TEARDOWN_HELPER") {
 	case "io":
 		file, err := acquireAgentTestIOLock(path)
 		if err != nil {
@@ -987,7 +987,7 @@ func TestAgentTeardownProcessHelper(t *testing.T) {
 	case "shell-launch":
 		cmd := exec.Command(os.Args[0], "-test.run=^TestAgentTeardownProcessHelper$")
 		cmd.Dir = os.TempDir()
-		cmd.Env = append(os.Environ(), "YMZ_TEARDOWN_HELPER=shell-hold")
+		cmd.Env = append(os.Environ(), "STARSCODE_TEARDOWN_HELPER=shell-hold")
 		cmd.Stdout = os.Stdout
 		if runtime.GOOS != "windows" {
 			// The holder keeps stdout, while the process sentinel closes with the launcher.

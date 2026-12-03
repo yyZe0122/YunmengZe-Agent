@@ -11,9 +11,9 @@ import (
 
 func TestSnapshotUsesConfigDirLocalFirst(t *testing.T) {
 	root := t.TempDir()
-	t.Setenv("YMZ_TEST_SNAPSHOT_KEY", "process-key")
-	t.Setenv("YMZ_TEST_SNAPSHOT_HEADER", "")
-	if err := os.WriteFile(filepath.Join(root, EnvFilename), []byte("YMZ_TEST_SNAPSHOT_KEY=file-key\nYMZ_TEST_SNAPSHOT_HEADER=file-header\n"), 0o600); err != nil {
+	t.Setenv("STARSCODE_TEST_SNAPSHOT_KEY", "process-key")
+	t.Setenv("STARSCODE_TEST_SNAPSHOT_HEADER", "")
+	if err := os.WriteFile(filepath.Join(root, EnvFilename), []byte("STARSCODE_TEST_SNAPSHOT_KEY=file-key\nSTARSCODE_TEST_SNAPSHOT_HEADER=file-header\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	writeConfig(t, filepath.Join(root, Filename), "user-provider/user-model", "https://user.example")
@@ -21,8 +21,8 @@ func TestSnapshotUsesConfigDirLocalFirst(t *testing.T) {
 		"model":"deepseek/deepseek-v4-flash",
 		"models":{"subagent":"deepseek/deepseek-v4-flash"},
 		"provider":{"deepseek":{"options":{
-			"baseURL":"https://local.example", "apiKey":"{env:YMZ_TEST_SNAPSHOT_KEY}",
-			"headers":{"X-Test":"{env:YMZ_TEST_SNAPSHOT_HEADER}"}
+			"baseURL":"https://local.example", "apiKey":"{env:STARSCODE_TEST_SNAPSHOT_KEY}",
+			"headers":{"X-Test":"{env:STARSCODE_TEST_SNAPSHOT_HEADER}"}
 		}}}
 	}`
 	if err := os.WriteFile(filepath.Join(root, LocalFilename), []byte(config), 0o600); err != nil {
@@ -401,13 +401,13 @@ func TestEnsureConfigWritesDefaultWhenEmpty(t *testing.T) {
 
 func TestPreparedSnapshotReusesConfigPathAndEnv(t *testing.T) {
 	root := t.TempDir()
-	t.Setenv("YMZ_TEST_PREPARED_KEY", "")
+	t.Setenv("STARSCODE_TEST_PREPARED_KEY", "")
 	envPath := filepath.Join(root, EnvFilename)
-	if err := os.WriteFile(envPath, []byte("YMZ_TEST_PREPARED_KEY=prepared-key\n"), 0o600); err != nil {
+	if err := os.WriteFile(envPath, []byte("STARSCODE_TEST_PREPARED_KEY=prepared-key\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	const config = `{"model":"test/model","provider":{"test":{"options":{
-		"baseURL":"https://test.example", "apiKey":"{env:YMZ_TEST_PREPARED_KEY}"
+		"baseURL":"https://test.example", "apiKey":"{env:STARSCODE_TEST_PREPARED_KEY}"
 	}}}}`
 	if err := os.WriteFile(filepath.Join(root, Filename), []byte(config), 0o600); err != nil {
 		t.Fatal(err)
@@ -501,7 +501,7 @@ func TestResolveProtocolRejectsConflictingFields(t *testing.T) {
 
 func TestSnapshotResolvesHeaderPlaceholders(t *testing.T) {
 	root := t.TempDir()
-	t.Setenv("YMZ_TEST_HEADER", "header-secret")
+	t.Setenv("STARSCODE_TEST_HEADER", "header-secret")
 	config := `{
   "model": "custom/model",
   "provider": {
@@ -509,7 +509,7 @@ func TestSnapshotResolvesHeaderPlaceholders(t *testing.T) {
       "type": "anthropic",
       "options": {
         "baseURL": "https://provider.example",
-        "headers": {"X-Custom-Token": "{env:YMZ_TEST_HEADER}"}
+        "headers": {"X-Custom-Token": "{env:STARSCODE_TEST_HEADER}"}
       },
       "models": {"model": {}}
     }
@@ -613,8 +613,8 @@ func TestSnapshotChatWeb(t *testing.T) {
 	if snapshot.Chat.WebSearchBackend() != WebSearchSearxNG || snapshot.Chat.Web.SearxNGURL != "http://127.0.0.1:8888" {
 		t.Fatalf("searxng = %+v", snapshot.Chat.Web)
 	}
-	t.Setenv("YMZ_TEST_TAVILY", "tvly-test")
-	write(`{"search": "tavily", "tavily_key": "{env:YMZ_TEST_TAVILY}"}`)
+	t.Setenv("STARSCODE_TEST_TAVILY", "tvly-test")
+	write(`{"search": "tavily", "tavily_key": "{env:STARSCODE_TEST_TAVILY}"}`)
 	snapshot, err = LoadSnapshot(root)
 	if err != nil {
 		t.Fatal(err)

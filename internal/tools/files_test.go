@@ -950,7 +950,7 @@ func stagedFileExists(t *testing.T, dir string) bool {
 		t.Fatal(err)
 	}
 	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), ".ymz-write-") {
+		if strings.HasPrefix(entry.Name(), ".starscode-write-") {
 			return true
 		}
 	}

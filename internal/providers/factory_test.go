@@ -71,7 +71,7 @@ func TestNewConfiguredUsesSelectedProtocol(t *testing.T) {
 				if got := request.Header.Get(test.expectedHeader); got == "" {
 					t.Errorf("missing %s", test.expectedHeader)
 				}
-				if got := request.Header.Get("X-YunmengZe-Test"); got != "configured" {
+				if got := request.Header.Get("X-StarsCode-Test"); got != "configured" {
 					t.Errorf("custom header = %q", got)
 				}
 				var body map[string]any
@@ -87,7 +87,7 @@ func TestNewConfiguredUsesSelectedProtocol(t *testing.T) {
 
 			provider, err := NewConfigured(providerconfig.Resolved{
 				ProviderID: "test", Protocol: test.protocol, ModelID: "test-model", BaseURL: server.URL,
-				APIKey: "secret", Headers: map[string]string{"X-YunmengZe-Test": "configured"},
+				APIKey: "secret", Headers: map[string]string{"X-StarsCode-Test": "configured"},
 			})
 			if err != nil {
 				t.Fatal(err)

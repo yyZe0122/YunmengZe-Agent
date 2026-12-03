@@ -27,7 +27,7 @@ type webSearchHit struct {
 const (
 	ddgSearchURL    = "https://html.duckduckgo.com/html/"
 	tavilySearchURL = "https://api.tavily.com/search"
-	webSearchUA     = "Mozilla/5.0 (compatible; YunmengZe/0; +https://github.com/yyZe0122/yunmengze-agent)"
+	webSearchUA     = "Mozilla/5.0 (compatible; StarsCode/0; +https://github.com/yyZe0122/StarsCode)"
 )
 
 func (t *webSearchTool) search(ctx context.Context, query string, limit int) ([]webSearchHit, error) {

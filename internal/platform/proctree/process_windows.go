@@ -151,7 +151,7 @@ func newPipe(parentReads bool) (parent, child *os.File, err error) {
 	if parentReads {
 		mode, childAccess = windows.PIPE_ACCESS_INBOUND, windows.GENERIC_WRITE
 	}
-	return openPipe(`\\.\pipe\ymz-`+rand.Text(), mode, childAccess)
+	return openPipe(`\\.\pipe\starscode-`+rand.Text(), mode, childAccess)
 }
 
 func openPipe(name string, mode, childAccess uint32) (parent, child *os.File, err error) {

@@ -171,7 +171,7 @@ func TestWindowsPipeDACLAllowsOnlyCurrentUser(t *testing.T) {
 }
 
 func TestWindowsPipeConnectFailureClosesParentHandle(t *testing.T) {
-	name := `\\.\pipe\ymz-test-` + rand.Text()
+	name := `\\.\pipe\starscode-test-` + rand.Text()
 	// An inbound server cannot accept a read-only client.
 	parent, child, err := openPipe(name, windows.PIPE_ACCESS_INBOUND, windows.GENERIC_READ)
 	if err == nil || parent != nil || child != nil {

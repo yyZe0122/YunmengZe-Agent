@@ -15,7 +15,7 @@ import (
 func openReadFile(path string) (*os.File, error) { return os.Open(path) }
 
 func createStagedFile(dir string) (*os.File, error) {
-	path := filepath.Join(dir, ".ymz-write-"+rand.Text())
+	path := filepath.Join(dir, ".starscode-write-"+rand.Text())
 	name, err := windows.UTF16PtrFromString(pathsecurity.Win32Path(path))
 	if err != nil {
 		return nil, err

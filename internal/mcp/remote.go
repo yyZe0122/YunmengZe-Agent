@@ -225,7 +225,7 @@ func (c *RemoteClient) initializeStreamable(ctx context.Context) error {
 	if err := c.callStreamable(ctx, "initialize", map[string]any{
 		"protocolVersion": "2024-11-05",
 		"capabilities":    map[string]any{},
-		"clientInfo":      map[string]any{"name": "yunmengze", "version": "0"},
+		"clientInfo":      map[string]any{"name": "starscode", "version": "0"},
 	}, &result); err != nil {
 		return err
 	}
@@ -237,7 +237,7 @@ func (c *RemoteClient) initializeLegacy(ctx context.Context) error {
 	if err := c.callLegacy(ctx, "initialize", map[string]any{
 		"protocolVersion": "2024-11-05",
 		"capabilities":    map[string]any{},
-		"clientInfo":      map[string]any{"name": "yunmengze", "version": "0"},
+		"clientInfo":      map[string]any{"name": "starscode", "version": "0"},
 	}, &result); err != nil {
 		return err
 	}

@@ -167,7 +167,7 @@ func TestWindowsStagedFileCleanupWithDeleteDenied(t *testing.T) {
 	}
 	checkFileFixture(t, path, "before")
 	if stagedFileExists(t, dir) {
-		t.Fatal("failed replacement left a .ymz-write-* file")
+		t.Fatal("failed replacement left a .starscode-write-* file")
 	}
 	t.Log("real inherited ACL denied deletion; zero staged files remained")
 }

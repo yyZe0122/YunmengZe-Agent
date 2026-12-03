@@ -281,7 +281,7 @@ func startIOLockProcess(t *testing.T, path string) func() {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	t.Cleanup(cancel)
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestIOLockProcessHelper$")
-	cmd.Env = append(os.Environ(), "YMZ_TEST_IO_LOCK="+path)
+	cmd.Env = append(os.Environ(), "STARSCODE_TEST_IO_LOCK="+path)
 	cmd.Stderr = os.Stderr
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -315,7 +315,7 @@ func startIOLockProcess(t *testing.T, path string) func() {
 }
 
 func TestIOLockProcessHelper(t *testing.T) {
-	path := os.Getenv("YMZ_TEST_IO_LOCK")
+	path := os.Getenv("STARSCODE_TEST_IO_LOCK")
 	if path == "" {
 		return
 	}
