@@ -113,7 +113,7 @@ func (m *model) command(text string) (bool, tea.Cmd) {
 			lines = append(lines, "/"+sk.ID+" · "+sk.Description)
 		}
 		if len(lines) == 0 {
-			lines = append(lines, "没有发现技能：添加 <config>/skills/<id>/SKILL.md 或 .yunmengze/skills/<id>/SKILL.md")
+			lines = append(lines, "没有发现技能：添加 <config>/skills/<id>/SKILL.md 或 .starscode/skills/<id>/SKILL.md")
 		}
 		m.entries = append(m.entries, entry{role: "info", text: strings.Join(lines, "\n")})
 	case "compact":

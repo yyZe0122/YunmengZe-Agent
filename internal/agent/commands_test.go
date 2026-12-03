@@ -23,7 +23,7 @@ func TestRunTemplatesAndRulesWithSkillsDisabled(t *testing.T) {
 	engine.Config.Commands = map[string]providerconfig.ChatCommandConfig{
 		"review": {Template: "Review $ARGUMENTS"},
 	}
-	project := filepath.Join(s.Workspace, ".yunmengze")
+	project := filepath.Join(s.Workspace, ".starscode")
 	for _, dir := range []string{engine.ConfigDir, project} {
 		writePromptFixture(t, filepath.Join(dir, "skills", "invalid", skillcatalog.SkillFileName), "missing frontmatter")
 	}

@@ -58,7 +58,7 @@ func ReadAgentsFile(dir, label string) string {
 	return "### " + label + "\n" + text
 }
 
-// OverlayAgents joins global ConfigDir and project .yunmengze AGENTS.md.
+// OverlayAgents joins global ConfigDir and project .starscode AGENTS.md.
 func OverlayAgents(configDir, workspace string) string {
 	var parts []string
 	if block := ReadAgentsFile(configDir, "global"); block != "" {
@@ -66,7 +66,7 @@ func OverlayAgents(configDir, workspace string) string {
 	}
 	workspace = strings.TrimSpace(workspace)
 	if workspace != "" {
-		if block := ReadAgentsFile(filepath.Join(workspace, ".yunmengze"), "project"); block != "" {
+		if block := ReadAgentsFile(filepath.Join(workspace, ".starscode"), "project"); block != "" {
 			parts = append(parts, block)
 		}
 	}

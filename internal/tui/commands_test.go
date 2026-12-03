@@ -23,7 +23,7 @@ func TestCommandCompletionSkipsDisabledSkillRoots(t *testing.T) {
 	}
 	for _, root := range []struct{ path, id string }{
 		{filepath.Join(engine.ConfigDir, "skills"), "local-user"},
-		{filepath.Join(engine.Workspace, ".yunmengze", "skills"), "local-project"},
+		{filepath.Join(engine.Workspace, ".starscode", "skills"), "local-project"},
 	} {
 		for id, body := range map[string]string{
 			"invalid": "missing frontmatter",

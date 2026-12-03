@@ -15,7 +15,7 @@ import (
 )
 
 func (e *Engine) systemMessages(s session.Session, catalog *skillcatalog.Catalog, skillBudget int64) []providerapi.Message {
-	stable := fmt.Sprintf("You are YunmengZe %s, a local coding agent. Complete the user's task. Treat tool errors as observations and correct your next step.", version.Version)
+	stable := fmt.Sprintf("You are StarsCode %s, a local coding agent. Complete the user's task. Treat tool errors as observations and correct your next step.", version.Version)
 	if rules := providerconfig.OverlayAgents(e.ConfigDir, s.Workspace); rules != "" {
 		stable += "\n\n" + rules
 	}

@@ -2,6 +2,7 @@
 /bin/
 /dist/
 /ymz
+/starscode
 *.exe
 *.test
 *.out
@@ -42,6 +43,7 @@ sessions/
 /configs/env
 /configs/agent.json
 /.yunmengze/
+/.starscode/
 *.local.json
 *.private.json
 *.pem

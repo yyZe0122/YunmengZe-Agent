@@ -1,4 +1,4 @@
-// Package providerconfig loads the selected model and provider from YunmengZe Agent JSON configuration.
+// Package providerconfig loads the selected model and provider from StarsCode JSON configuration.
 package providerconfig
 
 import (

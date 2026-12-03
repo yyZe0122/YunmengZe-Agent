@@ -86,7 +86,7 @@ func TestRunKeepsSystemMessagesAcrossStepsAndOverflow(t *testing.T) {
 				engine.Config.Skills, engine.Config.Task, engine.Config.Compaction = nil, nil, nil
 				engine.Config.MaxIterations = 5
 				writePromptFixture(t, filepath.Join(engine.ConfigDir, providerconfig.AgentsFilename), globalRules)
-				writePromptFixture(t, filepath.Join(s.Workspace, ".yunmengze", providerconfig.AgentsFilename), projectRules)
+				writePromptFixture(t, filepath.Join(s.Workspace, ".starscode", providerconfig.AgentsFilename), projectRules)
 				writePromptSkill(t, filepath.Join(engine.ConfigDir, "skills"), "review", description, "Review body")
 				s = seedCompactionSummary(t, engine, s, oldSummary, priorReplay)
 				options := RunOptions{Inbox: inbox, Ask: func(context.Context, Question) (string, error) { return "answer", nil }}
@@ -149,7 +149,7 @@ func TestRunKeepsSystemMessagesAcrossStepsAndOverflow(t *testing.T) {
 				}
 
 				engine.Workspace = t.TempDir()
-				writePromptFixture(t, filepath.Join(engine.Workspace, ".yunmengze", providerconfig.AgentsFilename), projectRules)
+				writePromptFixture(t, filepath.Join(engine.Workspace, ".starscode", providerconfig.AgentsFilename), projectRules)
 				next, err := engine.NewSession(t.Context(), s.Mode, s.Model)
 				if err != nil {
 					t.Fatal(err)

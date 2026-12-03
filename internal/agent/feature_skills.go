@@ -42,7 +42,7 @@ func (e *Engine) Skills(workspace string) (*skillcatalog.Catalog, []skillcatalog
 	if !e.Config.SkillsEnabled() {
 		return &skillcatalog.Catalog{}, nil
 	}
-	return skillcatalog.Discover([]skillcatalog.Root{{Path: filepath.Join(e.ConfigDir, "skills"), Source: skillcatalog.SourceUser}, {Path: filepath.Join(workspace, ".yunmengze", "skills"), Source: skillcatalog.SourceProject}})
+	return skillcatalog.Discover([]skillcatalog.Root{{Path: filepath.Join(e.ConfigDir, "skills"), Source: skillcatalog.SourceUser}, {Path: filepath.Join(workspace, ".starscode", "skills"), Source: skillcatalog.SourceProject}})
 }
 
 func expandSkill(catalog *skillcatalog.Catalog, command, id string) (string, error) {

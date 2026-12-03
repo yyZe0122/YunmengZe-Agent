@@ -128,7 +128,7 @@ func (m *model) refresh(bottom bool) {
 	}
 }
 func (m model) View() tea.View {
-	head := accent.Render("ymz "+version.Version) + " · " + string(m.mode) + " · " + cleanText(m.modelRef)
+	head := accent.Render("StarsCode "+version.Version) + " · " + string(m.mode) + " · " + cleanText(m.modelRef)
 	head = ansi.Truncate(head, m.width, "…") + "\n" + muted.Render(strings.Repeat("─", max(1, m.width)))
 	before := head + "\n" + m.viewport.View() + "\n"
 	if overlay := m.overlay(); overlay != "" {
