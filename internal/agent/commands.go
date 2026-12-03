@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/yyZe0122/yunmengze-agent/internal/providerconfig"
-	"github.com/yyZe0122/yunmengze-agent/internal/skillcatalog"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/internal/skillcatalog"
 )
 
 func (e *Engine) expandInput(text string, catalog *skillcatalog.Catalog) (string, error) {

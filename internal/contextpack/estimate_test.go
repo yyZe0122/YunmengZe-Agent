@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/yyZe0122/yunmengze-agent/pkg/providerapi"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 func TestEstimateText(t *testing.T) {

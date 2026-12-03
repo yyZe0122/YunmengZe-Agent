@@ -1,4 +1,4 @@
-module github.com/yyZe0122/yunmengze-agent
+module github.com/yyZe0122/starscode/v2
 
 go 1.26.0
 

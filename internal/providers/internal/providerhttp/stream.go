@@ -7,7 +7,7 @@ import (
 	"io"
 	"strings"
 
-	"github.com/yyZe0122/yunmengze-agent/pkg/providerapi"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 // ErrStreamEOF marks a clean EOF before the handler accepted a terminal frame.

@@ -4,8 +4,8 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/yyZe0122/yunmengze-agent/internal/modelcatalog"
-	"github.com/yyZe0122/yunmengze-agent/pkg/providerapi"
+	"github.com/yyZe0122/starscode/v2/internal/modelcatalog"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 func TestRequestBodyUsesCatalogOrDefaultMaxTokens(t *testing.T) {

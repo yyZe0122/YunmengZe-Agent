@@ -7,9 +7,9 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/yyZe0122/yunmengze-agent/internal/contextpack"
-	"github.com/yyZe0122/yunmengze-agent/internal/skillcatalog"
-	"github.com/yyZe0122/yunmengze-agent/internal/tools"
+	"github.com/yyZe0122/starscode/v2/internal/contextpack"
+	"github.com/yyZe0122/starscode/v2/internal/skillcatalog"
+	"github.com/yyZe0122/starscode/v2/internal/tools"
 )
 
 func (e *Engine) registerSkills(r *tools.Registry, catalog *skillcatalog.Catalog) {

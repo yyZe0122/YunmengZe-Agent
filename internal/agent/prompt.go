@@ -7,11 +7,11 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/yyZe0122/yunmengze-agent/internal/providerconfig"
-	"github.com/yyZe0122/yunmengze-agent/internal/session"
-	"github.com/yyZe0122/yunmengze-agent/internal/skillcatalog"
-	"github.com/yyZe0122/yunmengze-agent/internal/version"
-	"github.com/yyZe0122/yunmengze-agent/pkg/providerapi"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/internal/session"
+	"github.com/yyZe0122/starscode/v2/internal/skillcatalog"
+	"github.com/yyZe0122/starscode/v2/internal/version"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 func (e *Engine) systemMessages(s session.Session, catalog *skillcatalog.Catalog, skillBudget int64) []providerapi.Message {

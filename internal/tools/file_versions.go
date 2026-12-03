@@ -8,7 +8,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/yyZe0122/yunmengze-agent/internal/platform/pathsecurity"
+	"github.com/yyZe0122/starscode/v2/internal/platform/pathsecurity"
 	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
 )

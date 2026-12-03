@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/yyZe0122/yunmengze-agent/internal/providerconfig"
-	"github.com/yyZe0122/yunmengze-agent/internal/skillcatalog"
-	"github.com/yyZe0122/yunmengze-agent/pkg/providerapi"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/internal/skillcatalog"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 func TestRunTemplatesAndRulesWithSkillsDisabled(t *testing.T) {

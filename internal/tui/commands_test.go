@@ -8,8 +8,8 @@ import (
 	"testing"
 
 	"charm.land/bubbles/v2/textarea"
-	"github.com/yyZe0122/yunmengze-agent/internal/agent"
-	"github.com/yyZe0122/yunmengze-agent/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/internal/agent"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
 
 func TestCommandCompletionSkipsDisabledSkillRoots(t *testing.T) {

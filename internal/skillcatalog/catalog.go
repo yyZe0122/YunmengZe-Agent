@@ -12,8 +12,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/yyZe0122/yunmengze-agent/internal/injectscan"
-	"github.com/yyZe0122/yunmengze-agent/internal/platform/pathsecurity"
+	"github.com/yyZe0122/starscode/v2/internal/injectscan"
+	"github.com/yyZe0122/starscode/v2/internal/platform/pathsecurity"
 )
 
 const (

@@ -3,8 +3,8 @@ package agent
 import (
 	"math/bits"
 
-	"github.com/yyZe0122/yunmengze-agent/internal/contextpack"
-	"github.com/yyZe0122/yunmengze-agent/pkg/providerapi"
+	"github.com/yyZe0122/starscode/v2/internal/contextpack"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 type requestKind string

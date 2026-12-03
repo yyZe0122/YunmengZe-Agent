@@ -20,9 +20,9 @@ builds:
     ldflags:
       - >-
         -s -w
-        -X github.com/yyZe0122/yunmengze-agent/internal/version.Version={{ .Version }}
-        -X github.com/yyZe0122/yunmengze-agent/internal/version.Commit={{ .Commit }}
-        -X github.com/yyZe0122/yunmengze-agent/internal/version.Date={{ .CommitDate }}
+        -X github.com/yyZe0122/starscode/v2/internal/version.Version={{ .Version }}
+        -X github.com/yyZe0122/starscode/v2/internal/version.Commit={{ .Commit }}
+        -X github.com/yyZe0122/starscode/v2/internal/version.Date={{ .CommitDate }}
     mod_timestamp: "{{ .CommitTimestamp }}"
 
 

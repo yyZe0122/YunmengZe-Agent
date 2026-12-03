@@ -5,9 +5,9 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/yyZe0122/yunmengze-agent/internal/contextpack"
-	"github.com/yyZe0122/yunmengze-agent/internal/session"
-	"github.com/yyZe0122/yunmengze-agent/pkg/providerapi"
+	"github.com/yyZe0122/starscode/v2/internal/contextpack"
+	"github.com/yyZe0122/starscode/v2/internal/session"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 func (e *Engine) acquireAndRecover(ctx context.Context, id string) (session.Session, string, func() error, error) {

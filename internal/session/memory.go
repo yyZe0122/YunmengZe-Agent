@@ -5,7 +5,7 @@ import (
 	"os"
 	"slices"
 
-	"github.com/yyZe0122/yunmengze-agent/pkg/providerapi"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 // NewMemory opens an independent store that never accesses the filesystem.

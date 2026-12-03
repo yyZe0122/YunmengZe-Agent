@@ -7,7 +7,7 @@ import (
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
-	"github.com/yyZe0122/yunmengze-agent/internal/session"
+	"github.com/yyZe0122/starscode/v2/internal/session"
 )
 
 const help = `/new 新会话 · /sessions 或 /resume 切换会话

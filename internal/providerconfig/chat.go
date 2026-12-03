@@ -7,7 +7,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/yyZe0122/yunmengze-agent/internal/injectscan"
+	"github.com/yyZe0122/starscode/v2/internal/injectscan"
 )
 
 func (c ChatConfig) validateWeb() error {

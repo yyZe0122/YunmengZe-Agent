@@ -11,9 +11,9 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/yyZe0122/yunmengze-agent/internal/modelcatalog"
-	"github.com/yyZe0122/yunmengze-agent/internal/providers/internal/providerhttp"
-	"github.com/yyZe0122/yunmengze-agent/pkg/providerapi"
+	"github.com/yyZe0122/starscode/v2/internal/modelcatalog"
+	"github.com/yyZe0122/starscode/v2/internal/providers/internal/providerhttp"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 const defaultVersion = "2023-06-01"

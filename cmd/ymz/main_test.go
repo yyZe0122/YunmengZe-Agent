@@ -16,7 +16,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/yyZe0122/yunmengze-agent/internal/session"
+	"github.com/yyZe0122/starscode/v2/internal/session"
 )
 
 func TestTUIRejectsNonTerminalBeforePreparingConfig(t *testing.T) {

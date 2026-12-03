@@ -7,9 +7,9 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/yyZe0122/yunmengze-agent/internal/session"
-	"github.com/yyZe0122/yunmengze-agent/internal/skillcatalog"
-	"github.com/yyZe0122/yunmengze-agent/internal/tools"
+	"github.com/yyZe0122/starscode/v2/internal/session"
+	"github.com/yyZe0122/starscode/v2/internal/skillcatalog"
+	"github.com/yyZe0122/starscode/v2/internal/tools"
 )
 
 // Optional capabilities are assembled explicitly; the file/shell registry remains the core.

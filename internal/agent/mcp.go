@@ -7,10 +7,10 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/yyZe0122/yunmengze-agent/internal/mcp"
-	"github.com/yyZe0122/yunmengze-agent/internal/platform/proctree"
-	"github.com/yyZe0122/yunmengze-agent/internal/providerconfig"
-	"github.com/yyZe0122/yunmengze-agent/internal/tools"
+	"github.com/yyZe0122/starscode/v2/internal/mcp"
+	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/internal/tools"
 )
 
 type mcpConnection struct {

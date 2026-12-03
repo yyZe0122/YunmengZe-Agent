@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"strings"
 
-	"github.com/yyZe0122/yunmengze-agent/internal/tools"
-	"github.com/yyZe0122/yunmengze-agent/pkg/providerapi"
+	"github.com/yyZe0122/starscode/v2/internal/tools"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 type repeatWindow struct {

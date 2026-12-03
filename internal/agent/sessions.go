@@ -3,7 +3,7 @@ package agent
 import (
 	"context"
 
-	"github.com/yyZe0122/yunmengze-agent/internal/session"
+	"github.com/yyZe0122/starscode/v2/internal/session"
 )
 
 func (e *Engine) ListSessions(ctx context.Context, workspace string) ([]session.Session, error) {

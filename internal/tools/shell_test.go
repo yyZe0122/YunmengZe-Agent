@@ -23,7 +23,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yyZe0122/yunmengze-agent/internal/platform/proctree"
+	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
 )
 
 func TestShellExitStatus(t *testing.T) {

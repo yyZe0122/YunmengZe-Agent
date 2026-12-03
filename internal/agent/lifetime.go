@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/yyZe0122/yunmengze-agent/internal/platform/proctree"
+	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
 )
 
 const teardownGrace = 3 * time.Second

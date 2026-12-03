@@ -10,7 +10,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/yyZe0122/yunmengze-agent/internal/modelcatalog"
+	"github.com/yyZe0122/starscode/v2/internal/modelcatalog"
 )
 
 // Role names and reference syntax remain strict even for disabled capabilities.

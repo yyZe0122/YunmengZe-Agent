@@ -16,12 +16,12 @@ import (
 	"syscall"
 
 	"github.com/mattn/go-isatty"
-	"github.com/yyZe0122/yunmengze-agent/internal/agent"
-	"github.com/yyZe0122/yunmengze-agent/internal/modelcatalog"
-	"github.com/yyZe0122/yunmengze-agent/internal/providerconfig"
-	"github.com/yyZe0122/yunmengze-agent/internal/session"
-	"github.com/yyZe0122/yunmengze-agent/internal/tui"
-	"github.com/yyZe0122/yunmengze-agent/internal/version"
+	"github.com/yyZe0122/starscode/v2/internal/agent"
+	"github.com/yyZe0122/starscode/v2/internal/modelcatalog"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/internal/session"
+	"github.com/yyZe0122/starscode/v2/internal/tui"
+	"github.com/yyZe0122/starscode/v2/internal/version"
 )
 
 func main() {

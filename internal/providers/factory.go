@@ -6,12 +6,12 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/yyZe0122/yunmengze-agent/internal/providerconfig"
-	"github.com/yyZe0122/yunmengze-agent/internal/providers/anthropic"
-	"github.com/yyZe0122/yunmengze-agent/internal/providers/gemini"
-	"github.com/yyZe0122/yunmengze-agent/internal/providers/openai"
-	"github.com/yyZe0122/yunmengze-agent/internal/providers/openairesponses"
-	"github.com/yyZe0122/yunmengze-agent/pkg/providerapi"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/internal/providers/anthropic"
+	"github.com/yyZe0122/starscode/v2/internal/providers/gemini"
+	"github.com/yyZe0122/starscode/v2/internal/providers/openai"
+	"github.com/yyZe0122/starscode/v2/internal/providers/openairesponses"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 // NewConfigured builds the protocol adapter selected by the resolved JSON configuration.

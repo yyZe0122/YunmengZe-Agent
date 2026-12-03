@@ -6,7 +6,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"fmt"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/yyZe0122/yunmengze-agent/internal/version"
+	"github.com/yyZe0122/starscode/v2/internal/version"
 	"sort"
 	"strings"
 )

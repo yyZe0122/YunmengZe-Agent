@@ -13,7 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/yyZe0122/yunmengze-agent/internal/platform/proctree"
+	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
 )
 
 // ServerConfig launches one MCP server over stdio.

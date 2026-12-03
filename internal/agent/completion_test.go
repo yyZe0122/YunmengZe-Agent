@@ -12,10 +12,10 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/yyZe0122/yunmengze-agent/internal/providerconfig"
-	"github.com/yyZe0122/yunmengze-agent/internal/providers"
-	"github.com/yyZe0122/yunmengze-agent/internal/providers/gemini"
-	"github.com/yyZe0122/yunmengze-agent/pkg/providerapi"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/internal/providers"
+	"github.com/yyZe0122/starscode/v2/internal/providers/gemini"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 const questionArgs = `{"question":"May I run?"}`
