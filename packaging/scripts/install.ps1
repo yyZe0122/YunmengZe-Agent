@@ -1,20 +1,20 @@
-# Installs YunmengZe Agent user-wide on Windows (no admin).
-# - Copies ymz.exe into %LOCALAPPDATA%\Programs\YunmengZe\bin
+# Installs StarsCode user-wide on Windows (no admin).
+# - Copies starscode.exe into %LOCALAPPDATA%\Programs\StarsCode\bin
 # - Adds that directory to the user PATH
-# - Seeds %USERPROFILE%\.yunmengze\agent.json + env when missing (flat home root)
+# - Seeds %USERPROFILE%\.starscode\agent.json + env when missing (flat home root)
 # apiKey may use {env:}, {file:}, or a literal string — none is forced.
 param(
-    [string]$Repository = $env:YMZ_REPOSITORY,
-    [string]$Version = $env:YMZ_VERSION,
-    [string]$InstallDir = $env:YMZ_INSTALL_DIR,
-    [string]$ConfigDir = $env:YMZ_CONFIG_DIR
+    [string]$Repository = $env:STARSCODE_REPOSITORY,
+    [string]$Version = $env:STARSCODE_VERSION,
+    [string]$InstallDir = $env:STARSCODE_INSTALL_DIR,
+    [string]$ConfigDir = $env:STARSCODE_CONFIG_DIR
 )
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 if ([string]::IsNullOrWhiteSpace($Repository)) {
-    $Repository = 'yyZe0122/YunmengZe-Agent'
+    $Repository = 'yyZe0122/StarsCode'
 }
 
 if ([string]::IsNullOrWhiteSpace($Version)) {
@@ -22,16 +22,16 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
 }
 if ([string]::IsNullOrWhiteSpace($InstallDir)) {
     if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
-        $InstallDir = Join-Path $env:USERPROFILE 'YunmengZe\bin'
+        $InstallDir = Join-Path $env:USERPROFILE 'StarsCode\bin'
     } else {
-        $InstallDir = Join-Path $env:LOCALAPPDATA 'Programs\YunmengZe\bin'
+        $InstallDir = Join-Path $env:LOCALAPPDATA 'Programs\StarsCode\bin'
     }
 }
 if ([string]::IsNullOrWhiteSpace($ConfigDir)) {
-    if (-not [string]::IsNullOrWhiteSpace($env:YMZ_HOME)) {
-        $ConfigDir = $env:YMZ_HOME
+    if (-not [string]::IsNullOrWhiteSpace($env:STARSCODE_HOME)) {
+        $ConfigDir = $env:STARSCODE_HOME
     } else {
-        $ConfigDir = Join-Path $env:USERPROFILE '.yunmengze'
+        $ConfigDir = Join-Path $env:USERPROFILE '.starscode'
     }
 }
 
@@ -63,7 +63,7 @@ function Get-ReleaseTag {
     try {
         $list = Invoke-RestMethod -UseBasicParsing -Uri $apiList
     } catch {
-        throw "Could not list releases for $Repo. Set YMZ_VERSION=vX.Y.Z. $_"
+        throw "Could not list releases for $Repo. Set STARSCODE_VERSION=vX.Y.Z. $_"
     }
     foreach ($rel in $list) {
         if ($rel.draft) { continue }
@@ -71,7 +71,7 @@ function Get-ReleaseTag {
             return [string]$rel.tag_name
         }
     }
-    throw "No published releases for $Repo. Set YMZ_VERSION=vX.Y.Z."
+    throw "No published releases for $Repo. Set STARSCODE_VERSION=vX.Y.Z."
 }
 
 function Install-UserConfig {
@@ -112,7 +112,7 @@ function Install-UserConfig {
     }
     if (-not (Test-Path -LiteralPath $envPath)) {
         @'
-# Optional KEY=value (ymz load this; does not override process env already set).
+# Optional KEY=value (loaded by starscode; does not override existing process env).
 # Pair with apiKey "{env:DEEPSEEK1_API_KEY}" / "{env:DEEPSEEK2_API_KEY}" in agent.json, or literal / {file:…}.
 # Do not commit secrets.
 #
@@ -136,14 +136,14 @@ if ($tag.StartsWith('v')) {
     $tag = "v$tag"
 }
 
-$asset = "ymz_${verNum}_windows_${arch}.zip"
+$asset = "starscode_${verNum}_windows_${arch}.zip"
 $baseUrl = "https://github.com/$Repository/releases/download/$tag"
 
-Write-Host "Installing YunmengZe $tag ($arch) ..."
+Write-Host "Installing StarsCode $tag ($arch) ..."
 Write-Host "  binaries → $InstallDir"
 Write-Host "  config   → $ConfigDir"
 
-$tempDir = Join-Path ([IO.Path]::GetTempPath()) ('ymz-' + [Guid]::NewGuid().ToString('N'))
+$tempDir = Join-Path ([IO.Path]::GetTempPath()) ('starscode-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tempDir | Out-Null
 try {
     $archivePath = Join-Path $tempDir $asset
@@ -171,7 +171,7 @@ try {
     Expand-Archive -LiteralPath $archivePath -DestinationPath $tempDir -Force
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
-    $bins = @('ymz.exe')
+    $bins = @('starscode.exe')
     foreach ($name in $bins) {
         $src = Join-Path $tempDir $name
         if (-not (Test-Path -LiteralPath $src)) {
@@ -186,7 +186,7 @@ try {
     }
     Install-UserConfig -Dir $ConfigDir -ExamplePath $example
 
-    if ($env:YMZ_NO_PATH_UPDATE -ne '1') {
+    if ($env:STARSCODE_NO_PATH_UPDATE -ne '1') {
         $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
         $pathEntries = @()
         if (-not [string]::IsNullOrWhiteSpace($userPath)) {
@@ -224,8 +224,8 @@ try {
     }
 
     Write-Host ""
-    Write-Host "Installed YunmengZe Agent $tag"
-    Write-Host "  $InstallDir\ymz.exe"
+    Write-Host "Installed StarsCode $tag"
+    Write-Host "  $InstallDir\starscode.exe"
     Write-Host ""
     Write-Host "API key (pick one; nothing is forced):"
     Write-Host "  1) Edit $ConfigDir\env  (e.g. DEEPSEEK1_API_KEY=...)"
@@ -234,8 +234,8 @@ try {
     Write-Host "  4) apiKey `"{file:path}`" relative to config dir"
     Write-Host ""
     Write-Host "Open a new terminal if PATH just updated, then:"
-    Write-Host "  ymz"
-    Write-Host "  ymz version"
+    Write-Host "  starscode"
+    Write-Host "  starscode version"
 } finally {
     if (Test-Path -LiteralPath $tempDir) {
         Remove-Item -LiteralPath $tempDir -Recurse -Force

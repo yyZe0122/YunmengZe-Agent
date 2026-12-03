@@ -1,17 +1,17 @@
 #!/bin/sh
-# User install: binaries → ~/.local/bin (or YMZ_INSTALL_DIR),
+# User install: binaries → ~/.local/bin (or STARSCODE_INSTALL_DIR),
 # PATH in shell rc, ConfigDir template + optional env file.
 # apiKey may use {env:}, {file:}, or a literal string in JSON — none is forced.
 set -eu
 
-REPOSITORY=${YMZ_REPOSITORY:-yyZe0122/YunmengZe-Agent}
-VERSION=${YMZ_VERSION:-latest}
-INSTALL_DIR=${YMZ_INSTALL_DIR:-"${HOME}/.local/bin"}
-# Flat home root (same as ymz). YMZ_HOME overrides whole root.
-if [ -n "${YMZ_HOME:-}" ]; then
-  CONFIG_DIR=${YMZ_CONFIG_DIR:-"${YMZ_HOME}"}
+REPOSITORY=${STARSCODE_REPOSITORY:-yyZe0122/StarsCode}
+VERSION=${STARSCODE_VERSION:-latest}
+INSTALL_DIR=${STARSCODE_INSTALL_DIR:-"${HOME}/.local/bin"}
+# Flat home root (same as starscode). STARSCODE_HOME overrides whole root.
+if [ -n "${STARSCODE_HOME:-}" ]; then
+  CONFIG_DIR=${STARSCODE_CONFIG_DIR:-"${STARSCODE_HOME}"}
 else
-  CONFIG_DIR=${YMZ_CONFIG_DIR:-"${HOME}/.yunmengze"}
+  CONFIG_DIR=${STARSCODE_CONFIG_DIR:-"${HOME}/.starscode"}
 fi
 
 case "$(uname -s)" in
@@ -66,7 +66,7 @@ resolve_tag() {
   fi
   if [ -z "$tag" ]; then
     echo "Could not resolve latest release tag for ${REPOSITORY}." >&2
-    echo "Set YMZ_VERSION=vX.Y.Z (required for Pre-release-only repos)." >&2
+    echo "Set STARSCODE_VERSION=vX.Y.Z (required for Pre-release-only repos)." >&2
     exit 1
   fi
   echo "$tag"
@@ -74,7 +74,7 @@ resolve_tag() {
 
 append_path_rc() {
   install_dir=$1
-  marker="# YunmengZe PATH"
+  marker="# StarsCode PATH"
   shell_name=$(basename "${SHELL:-}")
   case "$shell_name" in
     zsh) rc="${HOME}/.zshrc" ;;
@@ -135,7 +135,7 @@ EOF
   fi
   if [ ! -f "${CONFIG_DIR}/env" ]; then
     cat >"${CONFIG_DIR}/env" <<'EOF'
-# Optional KEY=value (loaded by ymz; does not override existing process env).
+# Optional KEY=value (loaded by starscode; does not override existing process env).
 # Pair with apiKey "{env:DEEPSEEK1_API_KEY}" / "{env:DEEPSEEK2_API_KEY}" in agent.json, or literal / {file:…}.
 # chmod 600 recommended. Do not commit secrets.
 #
@@ -158,14 +158,14 @@ case "$TAG" in
   *) VER_NUM=$TAG; TAG="v$TAG" ;;
 esac
 
-ASSET="ymz_${VER_NUM}_${OS}_${ARCH}.tar.gz"
+ASSET="starscode_${VER_NUM}_${OS}_${ARCH}.tar.gz"
 BASE_URL="https://github.com/${REPOSITORY}/releases/download/${TAG}"
 
-echo "Installing YunmengZe ${TAG} (${OS}/${ARCH}) ..."
+echo "Installing StarsCode ${TAG} (${OS}/${ARCH}) ..."
 echo "  binaries → ${INSTALL_DIR}"
 echo "  config   → ${CONFIG_DIR}"
 
-TMP_DIR=$(mktemp -d 2>/dev/null || mktemp -d -t ymz)
+TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/starscode.XXXXXX" 2>/dev/null || mktemp -d -t starscode)
 trap 'rm -rf "$TMP_DIR"' EXIT HUP INT TERM
 
 fetch "$BASE_URL/$ASSET" "$TMP_DIR/$ASSET"
@@ -193,8 +193,8 @@ fi
 
 tar -xzf "$TMP_DIR/$ASSET" -C "$TMP_DIR"
 mkdir -p "$INSTALL_DIR"
-cp "$TMP_DIR/ymz" "$INSTALL_DIR/ymz"
-chmod 0755 "$INSTALL_DIR/ymz"
+cp "$TMP_DIR/starscode" "$INSTALL_DIR/starscode"
+chmod 0755 "$INSTALL_DIR/starscode"
 
 EXAMPLE=""
 if [ -f "$TMP_DIR/configs/agent.json.example" ]; then
@@ -210,8 +210,8 @@ case ":$PATH:" in
 esac
 
 echo ""
-echo "Installed YunmengZe Agent ${TAG}"
-echo "  ${INSTALL_DIR}/ymz"
+echo "Installed StarsCode ${TAG}"
+echo "  ${INSTALL_DIR}/starscode"
 echo ""
 echo "API key (pick one; nothing is forced):"
 echo "  1) Edit ${CONFIG_DIR}/env  (e.g. DEEPSEEK1_API_KEY=...) — loaded automatically"
@@ -220,5 +220,5 @@ echo "  3) Put a literal apiKey string in ${CONFIG_DIR}/agent.json"
 echo "  4) Use {file:relative-or-abs-path} in apiKey"
 echo ""
 echo "Open a new terminal (or source your shell rc), then:"
-echo "  ymz"
-echo "  ymz version"
+echo "  starscode"
+echo "  starscode version"

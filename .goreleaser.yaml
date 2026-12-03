@@ -1,11 +1,11 @@
 version: 2
 
-project_name: ymz
+project_name: starscode
 
 builds:
-  - id: ymz
-    main: ./cmd/ymz
-    binary: ymz
+  - id: starscode
+    main: ./cmd/starscode
+    binary: starscode
     env:
       - CGO_ENABLED=0
     goos:
@@ -28,10 +28,10 @@ builds:
 
 archives:
   - ids:
-      - ymz
+      - starscode
     # Versioned names (must match packaging/scripts/install-*.{sh,ps1}).
     # Tag v0.1.0 → .Version is 0.1.0 (no leading v).
-    name_template: "ymz_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    name_template: "starscode_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
     formats:
       - tar.gz
     format_overrides:
@@ -60,7 +60,7 @@ checksum:
   algorithm: sha256
 
 release:
-  name_template: "YunmengZe Agent v{{ .Version }}"
+  name_template: "StarsCode v{{ .Version }}"
   draft: false
   # Plain vX.Y.Z tags are stable; suffixes such as -rc.1 are prereleases.
   prerelease: auto
@@ -70,17 +70,17 @@ release:
 # Homebrew/Scoop updates are optional. PACKAGE_GITHUB_TOKEN needs Contents: R/W
 # on both package repos; the workflow's GITHUB_TOKEN only publishes this repo.
 homebrew_casks:
-  - name: ymz
+  - name: starscode
     repository:
       owner: yyZe0122
       name: homebrew-tap
       token: "{{ .Env.PACKAGE_GITHUB_TOKEN }}"
     directory: Casks
-    homepage: "https://github.com/yyZe0122/YunmengZe-Agent"
-    description: "YunmengZe Agent — local coding agent with a terminal UI"
+    homepage: "https://github.com/yyZe0122/StarsCode"
+    description: "StarsCode — local coding agent with a terminal UI"
     license: "Apache-2.0"
     binaries:
-      - ymz
+      - starscode
     commit_author:
       name: goreleaserbot
       email: bot@goreleaser.com
@@ -88,13 +88,13 @@ homebrew_casks:
     skip_upload: '{{ if .Env.PACKAGE_GITHUB_TOKEN }}auto{{ else }}true{{ end }}'
 
 scoops:
-  - name: ymz
+  - name: starscode
     repository:
       owner: yyZe0122
       name: scoop-bucket
       token: "{{ .Env.PACKAGE_GITHUB_TOKEN }}"
-    homepage: "https://github.com/yyZe0122/YunmengZe-Agent"
-    description: "YunmengZe Agent — local coding agent with a terminal UI"
+    homepage: "https://github.com/yyZe0122/StarsCode"
+    description: "StarsCode — local coding agent with a terminal UI"
     license: "Apache-2.0"
     commit_author:
       name: goreleaserbot

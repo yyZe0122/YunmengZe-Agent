@@ -41,7 +41,7 @@ jobs:
               exit 1
             }
           }
-      - name: Build ymz
+      - name: Build starscode
         shell: pwsh
         run: ./scripts/dev.ps1 -Action build
 

@@ -8,7 +8,7 @@ case "$OSTYPE" in
 esac
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-REPOSITORY="yyZe0122/YunmengZe-Agent"
+REPOSITORY="yyZe0122/StarsCode"
 REMOTE="origin"
 BRANCH="main"
 TAG=""
@@ -111,7 +111,7 @@ else
   [[ "$(wc -c < "$NOTES")" -ge 400 ]] || block "$NOTES needs at least 400 bytes of meaningful notes."
   # Accept CRLF worktrees; the committed release file is normalized to LF.
   notes_text="$(tr -d '\r' < "$NOTES")"
-  grep -Fxq "# YunmengZe Agent $TAG" <<< "$notes_text" || block "notes title must be '# YunmengZe Agent $TAG'."
+  grep -Fxq "# StarsCode $TAG" <<< "$notes_text" || block "notes title must be '# StarsCode $TAG'."
   grep -Fxq "## Highlights" <<< "$notes_text" || block "notes need a '## Highlights' section."
   grep -Fxq "## Assets" <<< "$notes_text" || block "notes need an '## Assets' section."
   git cat-file -e "HEAD:$NOTES" 2>/dev/null || block "$NOTES must be committed."
@@ -167,7 +167,7 @@ if [[ "$MODE" == ci-publish ]]; then
   for platform in linux_amd64 linux_arm64 darwin_amd64 darwin_arm64 windows_amd64 windows_arm64; do
     extension=tar.gz
     [[ "$platform" != windows_* ]] || extension=zip
-    asset="ymz_${TAG#v}_${platform}.${extension}"
+    asset="starscode_${TAG#v}_${platform}.${extension}"
     grep -Fxq "$asset" <<< "$assets" || die "release is missing a nonempty $asset."
   done
   grep -Fxq checksums.txt <<< "$assets" || die "release is missing nonempty checksums.txt."
@@ -180,7 +180,7 @@ remote_tag="$(git ls-remote --tags "$remote_url" "refs/tags/$TAG")"
 [[ -z "$remote_tag" ]] || die "remote $TAG already exists. Re-run its failed Release workflow, or use a new version for code changes."
 if [[ -z "$local_tag" ]]; then
   git var GIT_COMMITTER_IDENT >/dev/null
-  git tag -a "$TAG" -m "YunmengZe Agent $TAG"
+  git tag -a "$TAG" -m "StarsCode $TAG"
 fi
 git push --atomic "$REMOTE" "HEAD:refs/heads/$BRANCH" "refs/tags/$TAG:refs/tags/$TAG"
 log "Tag pushed. GitHub Actions will build and upload the release."

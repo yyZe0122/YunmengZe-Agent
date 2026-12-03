@@ -6,7 +6,7 @@ dest="$root/internal/modelcatalog/data/models.json"
 tmp="$(mktemp "$(dirname "$dest")/.models.json.XXXXXX")"
 trap '[ ! -f "$tmp" ] || rm -f -- "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
-curl -fsSL -A 'YunmengZe/0' --max-time 60 -o "$tmp" https://models.dev/models.json
+curl -fsSL -A 'StarsCode/0' --max-time 60 -o "$tmp" https://models.dev/models.json
 python3 - "$tmp" <<'PY'
 import json
 import os

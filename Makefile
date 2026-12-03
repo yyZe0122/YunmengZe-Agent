@@ -1,7 +1,7 @@
-APP_NAME := ymz
+APP_NAME := starscode
 # Prefer PATH go; fall back when make inherits a minimal PATH.
 GO ?= $(shell if command -v go >/dev/null 2>&1; then command -v go; elif test -x /usr/local/go/bin/go; then echo /usr/local/go/bin/go; else echo go; fi)
-COMMANDS := ymz
+COMMANDS := starscode
 # User-local install (no root). Override: make install PREFIX=/usr/local
 PREFIX ?= $(HOME)/.local
 BINDIR ?= $(PREFIX)/bin
@@ -34,7 +34,7 @@ lint: format-check vet
 check: lint test
 
 all: check build
-	./bin/ymz version
+	./bin/starscode version
 
 build:
 	mkdir -p bin
@@ -62,16 +62,16 @@ build-platforms: build-windows-amd64 build-linux-amd64
 # Install the local agent into BINDIR (default: ~/.local/bin).
 install: build
 	mkdir -p "$(BINDIR)"
-	install -m 0755 bin/ymz "$(BINDIR)/ymz"
-	@echo "Installed to $(BINDIR): ymz"
+	install -m 0755 bin/starscode "$(BINDIR)/starscode"
+	@echo "Installed to $(BINDIR): starscode"
 	@case ":$$PATH:" in \
 		*":$(BINDIR):"*) ;; \
 		*) echo "Add to PATH: export PATH=\"$(BINDIR):$$PATH\"" ;; \
 	esac
 
 uninstall:
-	rm -f "$(BINDIR)/ymz"
-	@echo "Removed from $(BINDIR): ymz"
+	rm -f "$(BINDIR)/starscode"
+	@echo "Removed from $(BINDIR): starscode"
 
 
 clean:

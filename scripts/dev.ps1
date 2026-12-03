@@ -3,7 +3,7 @@ param(
     [ValidateSet('format', 'lint', 'check', 'build', 'install', 'uninstall', 'all')]
     [string]$Action = 'all',
 
-    [string]$InstallDir = $env:YMZ_INSTALL_DIR
+    [string]$InstallDir = $env:STARSCODE_INSTALL_DIR
 )
 
 $ErrorActionPreference = 'Stop'
@@ -40,7 +40,7 @@ $env:GOTELEMETRY = 'off'
 $env:CGO_ENABLED = '0'
 New-Item -ItemType Directory -Force -Path $env:GOCACHE, $env:GOMODCACHE, $env:GOPATH | Out-Null
 
-$Commands = @('ymz')
+$Commands = @('starscode')
 
 function Invoke-Go {
     param([Parameter(Mandatory)][string[]]$Arguments)
@@ -113,9 +113,9 @@ function Get-InstallDirectory {
         return $InstallDir
     }
     if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
-        return (Join-Path $env:LOCALAPPDATA 'Programs\YunmengZe\bin')
+        return (Join-Path $env:LOCALAPPDATA 'Programs\StarsCode\bin')
     }
-    return (Join-Path $env:USERPROFILE 'YunmengZe\bin')
+    return (Join-Path $env:USERPROFILE 'StarsCode\bin')
 }
 
 function Invoke-Install {
@@ -123,10 +123,10 @@ function Invoke-Install {
     $destination = Get-InstallDirectory
     New-Item -ItemType Directory -Force -Path $destination | Out-Null
     $binDirectory = Join-Path $Root 'bin'
-    foreach ($name in @('ymz.exe')) {
+    foreach ($name in @('starscode.exe')) {
         Copy-Item -LiteralPath (Join-Path $binDirectory $name) -Destination (Join-Path $destination $name) -Force
     }
-    Write-Host "Installed to $destination : ymz"
+    Write-Host "Installed to $destination : starscode"
     $pathEntries = $env:PATH -split ';'
     if ($pathEntries -notcontains $destination) {
         Write-Host "Add to PATH (or open a new terminal after user install.ps1 PATH update):"
@@ -136,13 +136,13 @@ function Invoke-Install {
 
 function Invoke-Uninstall {
     $destination = Get-InstallDirectory
-    foreach ($name in @('ymz.exe')) {
+    foreach ($name in @('starscode.exe')) {
         $path = Join-Path $destination $name
         if (Test-Path -LiteralPath $path) {
             Remove-Item -LiteralPath $path -Force
         }
     }
-    Write-Host "Removed from $destination : ymz"
+    Write-Host "Removed from $destination : starscode"
 }
 
 Push-Location $Root
@@ -169,8 +169,8 @@ try {
         'all' {
             Invoke-Check
             Invoke-Build
-            & (Join-Path $Root 'bin/ymz.exe') version
-            if ($LASTEXITCODE -ne 0) { throw 'ymz version failed' }
+            & (Join-Path $Root 'bin/starscode.exe') version
+            if ($LASTEXITCODE -ne 0) { throw 'starscode version failed' }
         }
     }
 }
