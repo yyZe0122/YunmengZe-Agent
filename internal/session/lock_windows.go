@@ -13,33 +13,36 @@ func lockFile(path string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	var region windows.Overlapped
-	if err := windows.LockFileEx(windows.Handle(file.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &region); err != nil {
+	if err := tryFileLock(file, true); err != nil {
 		_ = file.Close()
-		if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
-			return nil, ErrBusy
-		}
-		return nil, &os.PathError{Op: "lock", Path: path, Err: err}
+		return nil, err
 	}
 	return file, nil
 }
 
-func lockIO(path string, exclusive bool) (*os.File, error) {
-	access, disposition, flags := uint32(windows.GENERIC_READ), uint32(windows.OPEN_EXISTING), uint32(0)
+func openIOLock(path string, exclusive bool) (*os.File, error) {
+	access, disposition := uint32(windows.GENERIC_READ), uint32(windows.OPEN_EXISTING)
 	if exclusive {
 		access |= windows.GENERIC_WRITE
-		disposition, flags = windows.OPEN_ALWAYS, windows.LOCKFILE_EXCLUSIVE_LOCK
+		disposition = windows.OPEN_ALWAYS
 	}
-	file, err := openShared(path, access, disposition)
-	if err != nil {
-		return nil, err
+	return openShared(path, access, disposition)
+}
+
+func tryFileLock(file *os.File, exclusive bool) error {
+	flags := uint32(windows.LOCKFILE_FAIL_IMMEDIATELY)
+	if exclusive {
+		flags |= windows.LOCKFILE_EXCLUSIVE_LOCK
 	}
 	var region windows.Overlapped
-	if err := windows.LockFileEx(windows.Handle(file.Fd()), flags, 0, 1, 0, &region); err != nil {
-		_ = file.Close()
-		return nil, &os.PathError{Op: "lock", Path: path, Err: err}
+	err := windows.LockFileEx(windows.Handle(file.Fd()), flags, 0, 1, 0, &region)
+	if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
+		return ErrBusy
 	}
-	return file, nil
+	if err != nil {
+		return &os.PathError{Op: "lock", Path: file.Name(), Err: err}
+	}
+	return nil
 }
 
 func unlockFile(file *os.File) error {

@@ -52,6 +52,8 @@ glob 的模式相对搜索起点匹配，单文件起点的相对名为 `.`。gr
 
 shell 在 Windows 优先用 pwsh，回退 powershell.exe；其他系统用 sh。合并输出保留开头 / 结尾各 24000 字节，中间截断；运行中最多每 250 毫秒发送一次有界进度，非零退出码作为结果返回，超时 / 取消附加 error。网页请求超时 30 秒，搜索 / 提取响应上限为 2 / 4 MiB，提取正文最多 24000 字符；URL 必须是无 userinfo 的绝对 HTTP(S) 地址。
 
+shell 的 `timeout_seconds` 只结束当次调用。整轮取消时，shell 在运行树共享的 3 秒宽限内尝试终止进程树、排空输出并回收进程。返回值会说明终止范围及清理失败原因。[取消和收尾](architecture.md#错误与取消)
+
 HTTP 读取超限会返回明确错误，搜索响应必须完整。web_extract 允许提取已读取的网页前缀，响应超限或正文被裁剪时返回 `truncated: true`；这是提取结果的一部分，与 Registry 对最终工具输出的限额分别生效。
 
 源码见[文件读取](../../internal/tools/read.go)、[文件修改](../../internal/tools/files.go)、[工作区搜索](../../internal/tools/search.go)、[忽略规则](../../internal/tools/gitignore.go)、[shell](../../internal/tools/shell.go)、[网页](../../internal/tools/web.go)、[网页搜索后端](../../internal/tools/web_helpers.go)和 [HTTP 请求](../../internal/tools/http.go)。
@@ -67,7 +69,7 @@ HTTP 读取超限会返回明确错误，搜索响应必须完整。web_extract 
 
 `ask_user` 开始等待时暂停共享的有效耗时计时，最后一个问题结束后恢复计时。根问题可等待超过 10 分钟，子问题受外层 `task` 的 10 分钟截止时间约束。Esc、Ctrl+C 和 Engine 关闭会取消等待。
 
-task 的 kind 可选 general / explore / web。关闭 web 后 schema 不提供 web，续接已有 web 子会话也会拒绝。explore 固定 plan，其余继承父模式。续接只能使用当前父会话的 task_id，kind 保持不变。同步返回 task_id、result 和可选 error。子会话是叶子，消息独立保存，消耗本轮共享预算。只有较大、目标独立、文件不重叠的任务才应设 independent=true。连续独立 task 最多两个并行，整段结束后按声明顺序保存，再执行后续工具。串行工具完成后立即保存。保存失败或取消时保留已执行项的真实结果，并为未派发项尝试补写 `not_executed`。子结果文字最多 10000 字节，主 Agent 统一收尾。模型选择见[配置](configuration.md)。
+task 的 kind 可选 general / explore / web。关闭 web 后 schema 不提供 web，续接已有 web 子会话也会拒绝。explore 固定 plan，其余继承父模式。续接只能使用当前父会话的 task_id，kind 保持不变。同步返回 task_id、result 和可选 error。子会话是叶子，消息独立保存，消耗本轮共享预算。只有较大、目标独立、文件不重叠的任务才应设 independent=true。连续独立 task 最多两个并行，结果按声明顺序边完成边保存，整段结束后再执行后续工具。串行工具完成后立即保存。取消后优先保存已完成的真实结果，再为确定未派发的项补写 `not_executed`。收尾时的补写和文件会话 `io.lock` 等待使用同一运行树的截止时间。子结果文字最多 10000 字节，主 Agent 统一收尾。模型选择见[配置](configuration.md)。
 
 源码见[装配入口](../../internal/agent/features.go)、[技能](../../internal/agent/feature_skills.go)和[子会话](../../internal/agent/feature_task.go)。
 
@@ -77,7 +79,7 @@ task 的 kind 可选 general / explore / web。关闭 web 后 schema 不提供 w
 | --- | --- | --- | --- |
 | `mcp_<服务名>` | （`tool`、`arguments`） | agent；MCP 启用且配置对应服务 | 省略 tool 列出远端工具，否则调用工具；arguments 默认 `{}` |
 
-MCP 在首次调用时连接，同一会话 / 服务复用连接；初始化限时 15 秒，调用失败后关闭失效连接；stdio 调用超时或取消会关闭管道、终止进程树并等待回收，Engine 退出时统一关闭。子任务结束后保留连接，便于 task_id 续接时继续使用服务端状态。连接缓存锁只保护缓存读写，启动、握手和关闭在锁外执行。stdio 在会话工作区启动并应用配置的 env，远端支持 HTTP / SSE。Plan 不请求 MCP 工具列表。
+MCP 在首次调用时连接，初始化限时 15 秒。健康连接按会话和服务缓存，子任务正常结束后保留，使用同一 `task_id` 可续接原进程和服务端状态。调用失败后关闭失效连接。运行取消时，正在调用的 stdio 连接在共享宽限内关闭管道、尝试终止进程树并等待回收。Engine 关闭时先封住新连接发布，再在缓存锁外并发关闭已缓存连接。启动与握手也在缓存锁外执行。stdio 在会话工作区启动并应用配置的 env，远端支持 HTTP / SSE。Plan 不请求 MCP 工具列表。
 
 stdio 消息和远端 JSON 响应最多 8 MiB；SSE 单行最多 4 MiB，单个事件的 data 行累计最多 8 MiB。响应按请求 ID 匹配，成功结果与远端错误必须明确区分；缺少结果、null 结果或错误与结果同时出现时返回协议错误。旧式 SSE 断流后，等待事件响应的调用优先接收已排队的匹配结果，否则立即返回断流原因；关闭连接会中断阻塞读取，不自动重连。
 

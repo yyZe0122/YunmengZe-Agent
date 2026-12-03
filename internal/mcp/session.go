@@ -49,6 +49,15 @@ func (c *closeState) cleanupDeadline() time.Time {
 	return c.deadline
 }
 
+func (c *closeState) expire() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.finished.IsZero() {
+		c.timer.Stop()
+		c.cancel(context.DeadlineExceeded)
+	}
+}
+
 func (c *closeState) run(ctx context.Context, name string, cleanup func(context.Context) error) error {
 	calledAt := time.Now()
 	callerErr := ctx.Err()
@@ -102,20 +111,39 @@ func (c *closeState) run(ctx context.Context, name string, cleanup func(context.
 		if callerErr != nil {
 			return fmt.Errorf("mcp %s teardown incomplete: %w", name, callerErr)
 		}
-		ctx, cancel := context.WithDeadline(ctx, deadline)
+		limit, cancel := proctree.TeardownContext(ctx, deadline)
 		defer cancel()
+		stop := context.AfterFunc(ctx, func() {
+			if ctx.Err() == context.DeadlineExceeded {
+				c.expire()
+			}
+		})
+		defer stop()
+		var waitErr error
 		select {
 		case <-c.done:
 		case <-ctx.Done():
+			waitErr = ctx.Err()
+		case <-limit.Done():
+			waitErr = limit.Err()
+		}
+		if waitErr != nil {
+			// The waiter can resume before its deadline callback runs.
+			if waitErr == context.DeadlineExceeded {
+				c.expire()
+			}
 			select {
 			case <-c.done:
 			default:
-				return fmt.Errorf("mcp %s teardown incomplete: %w", name, ctx.Err())
+				return fmt.Errorf("mcp %s teardown incomplete: %w", name, waitErr)
 			}
 		}
 	}
 	// A deadline that expired during this call still applies if the cleanup
 	// and the timer both became ready before this goroutine resumed.
+	if waitUntil, ok := ctx.Deadline(); ok && waitUntil.Before(deadline) {
+		deadline = waitUntil
+	}
 	if c.err == nil && c.finished.After(calledAt) && c.finished.After(deadline) {
 		return fmt.Errorf("mcp %s teardown incomplete: %w", name, context.DeadlineExceeded)
 	}

@@ -428,6 +428,11 @@ func TestEngineRejectsStaleLeaseWrites(t *testing.T) {
 	through := appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleAssistant, ToolCalls: calls})
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
+	ctx, finish, err := engine.beginRun(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer finish()
 	oldToken, release, err := engine.acquireSession(ctx, s.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -450,12 +455,12 @@ func TestEngineRejectsStaleLeaseWrites(t *testing.T) {
 		return "late result", nil
 	}})
 	saves := 0
-	engine.appendToolResult = func(ctx context.Context, id, token string, msg providerapi.Message, usage providerapi.Usage) (int64, error) {
+	engine.appendResult = func(ctx context.Context, id, token string, msg providerapi.Message, usage providerapi.Usage) (int64, error) {
 		saves++
 		return engine.store.AppendWithLease(ctx, id, token, msg, usage)
 	}
 	_, err = engine.executeTools(ctx, s.ID, oldToken, registry, tools.Env{}, calls, RunOptions{})
-	engine.appendToolResult = engine.store.AppendWithLease
+	engine.appendResult = engine.store.AppendWithLease
 	if !errors.Is(err, session.ErrBusy) || executed != 1 || saves != 1 {
 		t.Fatalf("tool execution = %v, dispatched %d calls and tried %d writes", err, executed, saves)
 	}
@@ -769,18 +774,7 @@ func newTestEngine(t *testing.T, b binding) (*Engine, session.Session) {
 
 func newTestEngineWithStore(t *testing.T, b binding, dir string, store *session.Store) (*Engine, session.Session) {
 	t.Helper()
-	life, cancel := context.WithCancel(t.Context())
-	off := false
-	disabled := &providerconfig.ChatFeatureConfig{Enabled: &off}
-	engine := &Engine{
-		life: life, cancel: cancel, store: store, appendToolResult: store.AppendWithLease,
-		ConfigDir: dir, Workspace: dir, Main: "test/model",
-		providers: map[string]binding{"test/model": b},
-		Config: providerconfig.ChatConfig{
-			MaxIterations: 2, Compaction: disabled, Skills: disabled, Task: disabled,
-			Web: &providerconfig.ChatWebConfig{Enabled: &off},
-		},
-	}
+	engine := makeTestEngine(t, b, dir, store)
 	t.Cleanup(func() {
 		if err := engine.Close(); err != nil {
 			t.Error(err)
@@ -791,6 +785,23 @@ func newTestEngineWithStore(t *testing.T, b binding, dir string, store *session.
 		t.Fatal(err)
 	}
 	return engine, s
+}
+
+func makeTestEngine(t *testing.T, b binding, dir string, store *session.Store) *Engine {
+	t.Helper()
+	life, cancel := context.WithCancel(t.Context())
+	off := false
+	disabled := &providerconfig.ChatFeatureConfig{Enabled: &off}
+	return &Engine{
+		life: life, cancel: cancel, store: store, appendResult: store.AppendWithLease,
+		ConfigDir: dir, Workspace: dir, Main: "test/model",
+		providers:  map[string]binding{"test/model": b},
+		mcpClients: map[string]*mcpConnection{},
+		Config: providerconfig.ChatConfig{
+			MaxIterations: 2, Compaction: disabled, Skills: disabled, Task: disabled,
+			Web: &providerconfig.ChatWebConfig{Enabled: &off},
+		},
+	}
 }
 
 func appendTestMessage(t *testing.T, engine *Engine, id string, message providerapi.Message) int64 {
@@ -833,14 +844,14 @@ func questionCall(id string) providerapi.ToolCall {
 }
 
 func failToolResultSave(engine *Engine, callID string) func() {
-	appendResult := engine.appendToolResult
-	engine.appendToolResult = func(ctx context.Context, id, token string, message providerapi.Message, usage providerapi.Usage) (int64, error) {
+	appendResult := engine.appendResult
+	engine.appendResult = func(ctx context.Context, id, token string, message providerapi.Message, usage providerapi.Usage) (int64, error) {
 		if message.ToolCallID == callID {
 			return 0, errors.New("test result save failure")
 		}
 		return appendResult(ctx, id, token, message, usage)
 	}
-	return func() { engine.appendToolResult = appendResult }
+	return func() { engine.appendResult = appendResult }
 }
 
 func toolResultBody(t *testing.T, message providerapi.Message) map[string]string {

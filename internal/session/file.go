@@ -107,7 +107,7 @@ func ensureDirSynced(dir string) error {
 	return nil
 }
 
-func openLog(dir, id string, writable bool) (*sessionLog, error) {
+func openLog(ctx context.Context, dir, id string, writable bool) (*sessionLog, error) {
 	path := filepath.Join(dir, logName)
 	var file *os.File
 	var err error
@@ -123,23 +123,26 @@ func openLog(dir, id string, writable bool) (*sessionLog, error) {
 	if writable {
 		err = log.measure()
 	} else {
-		err = log.measureCommitted()
+		err = log.measureCommitted(ctx)
 	}
 	if err != nil {
 		_ = file.Close()
+		if errors.Is(err, context.Cause(ctx)) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
 		return nil, log.corrupt(log.size, err)
 	}
 	return log, nil
 }
 
-func (l *sessionLog) measureCommitted() error {
+func (l *sessionLog) measureCommitted(ctx context.Context) error {
 	path := filepath.Join(l.dir, ioLockName)
-	lock, err := lockIO(path, false)
+	lock, err := lockIO(ctx, path, false)
 	if errors.Is(err, os.ErrNotExist) {
 		// An older session gets io.lock on its first write. Recheck the lock
 		// after measuring so that a writer cannot race an unlocked snapshot.
 		measureErr := l.measure()
-		lock, err = lockIO(path, false)
+		lock, err = lockIO(ctx, path, false)
 		if errors.Is(err, os.ErrNotExist) {
 			return measureErr
 		}
@@ -170,23 +173,33 @@ func (l *sessionLog) measure() error {
 	return err
 }
 
-func (s *Store) repairFileTail(id string) error {
-	log, err := openLog(s.sessionDir(id), id, true)
+func (s *Store) repairFileTail(ctx context.Context, id string) error {
+	log, err := openLog(ctx, s.sessionDir(id), id, true)
 	if err != nil {
 		return err
 	}
-	return errors.Join(log.repairTail(), log.Close())
-}
-
-func (l *sessionLog) repairTail() error {
-	if l.end == l.size {
+	defer log.Close()
+	if log.end == log.size {
 		return nil
 	}
-	lock, err := lockIO(filepath.Join(l.dir, ioLockName), true)
+	lock, err := lockIO(ctx, filepath.Join(log.dir, ioLockName), true)
 	if err != nil {
 		return err
 	}
 	defer unlockFile(lock)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ready(ctx); err != nil {
+		return err
+	}
+	return log.repairTail()
+}
+
+// The caller holds the exclusive I/O lock.
+func (l *sessionLog) repairTail() error {
+	if l.end == l.size {
+		return nil
+	}
 	if err := l.Truncate(l.end); err != nil {
 		return l.corrupt(l.end, err)
 	}
@@ -198,7 +211,7 @@ func openView(ctx context.Context, dir, id string) (*sessionLog, metadata, error
 	// Read the cache before measuring the log, since publishers can advance it
 	// between opens. The cache and the visible log may have different lengths.
 	cache, _ := readMeta(dir)
-	log, err := openLog(dir, id, false)
+	log, err := openLog(ctx, dir, id, false)
 	if err != nil {
 		return nil, metadata{}, err
 	}
@@ -214,9 +227,14 @@ func (s *Store) fileView(ctx context.Context, id string) (*sessionLog, metadata,
 	return openView(ctx, s.sessionDir(id), id)
 }
 
-func (s *Store) writeFile(ctx context.Context, id string, event logEvent) (int64, error) {
+func (s *Store) writeFile(ctx context.Context, id, token string, event logEvent) (int64, error) {
 	dir := s.sessionDir(id)
-	log, err := openLog(dir, id, true)
+	lock, err := lockIO(ctx, filepath.Join(dir, ioLockName), true)
+	if err != nil {
+		return 0, err
+	}
+	defer unlockFile(lock)
+	log, err := openLog(ctx, dir, id, true)
 	if err != nil {
 		return 0, err
 	}
@@ -241,25 +259,30 @@ func (s *Store) writeFile(ctx context.Context, id string, event logEvent) (int64
 	if err := log.apply(ctx, &meta, event, log.end, log.end+int64(len(line)), crc); err != nil {
 		return 0, err
 	}
-	if err := ctx.Err(); err != nil {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.writeReady(ctx, id, token); err != nil {
 		return 0, err
 	}
 	if err := log.repairTail(); err != nil {
 		return 0, err
 	}
-	if err := log.appendLine(line, log.Sync); err != nil {
+	if err := ioContextErr(ctx); err != nil {
 		return 0, err
 	}
-	_ = writeMeta(dir, meta) // cache failure cannot undo a successful append
+	if err := log.appendLine(line, func() error { return s.syncLog(log.File) }); err != nil {
+		return 0, err
+	}
+	// The synced log is authoritative even when there is no time left to
+	// update the cache.
+	if ioContextErr(ctx) == nil {
+		_ = writeMeta(dir, meta)
+	}
 	return recordID, nil
 }
 
+// The caller holds the exclusive I/O lock through the append or its rollback.
 func (l *sessionLog) appendLine(line []byte, syncFile func() error) error {
-	lock, err := lockIO(filepath.Join(l.dir, ioLockName), true)
-	if err != nil {
-		return err
-	}
-	defer unlockFile(lock)
 	if err := writeSync(l.File, line, l.end, syncFile); err != nil {
 		rollback := l.Truncate(l.end)
 		if rollback == nil {
@@ -375,7 +398,7 @@ func (s *Store) checkFiles(ctx context.Context) error {
 
 func checkFile(ctx context.Context, dir string) error {
 	cache, cacheErr := readMeta(dir)
-	log, err := openLog(dir, "", false)
+	log, err := openLog(ctx, dir, "", false)
 	if err != nil {
 		return err
 	}

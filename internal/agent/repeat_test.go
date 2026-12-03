@@ -511,7 +511,7 @@ func TestToolResultSummariesUseStructuredFailureBeforeTruncation(t *testing.T) {
 	setMCPResult := func(status bool, detail string) {
 		raw := json.RawMessage(fmt.Sprintf(`{"head":"%s","isError":%t,"detail":"%s","tail":"%s"}`,
 			strings.Repeat("a", 34000), status, detail, strings.Repeat("z", 34000)))
-		engine.mcpClients = map[string]mcpConnection{key: {session: testMCPResult{data: raw}, cancel: func() {}}}
+		engine.mcpClients = map[string]*mcpConnection{key: {session: testMCPResult{data: raw}, cancel: func() {}}}
 	}
 	catalog, _ := engine.Skills(s.Workspace)
 	registry := engine.registry(s, RunOptions{}, catalog, nil)

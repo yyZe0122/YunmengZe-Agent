@@ -46,13 +46,18 @@ func TestIndependentTaskDispatchAndOrderedSaves(t *testing.T) {
 			defer release()
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
+			ctx, finish, err := engine.beginRun(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer finish()
 			if test.failSave {
 				defer failToolResultSave(engine, calls[0].ID)()
 			}
 
 			registry := tools.New()
 			started := make(chan string, len(calls))
-			resume := make(chan struct{})
+			resumeFirst, resumeSecond := make(chan struct{}), make(chan struct{})
 			var active, tasks atomic.Int32
 			registry.Register(tools.Tool{Name: "task", Schema: tools.Schema(`{"name":{"type":"string"},"independent":{"type":"boolean"}}`, "name"), Handler: func(ctx context.Context, _ tools.Env, raw json.RawMessage) (any, error) {
 				var args struct{ Name string }
@@ -65,9 +70,15 @@ func TestIndependentTaskDispatchAndOrderedSaves(t *testing.T) {
 				}
 				defer active.Add(-1)
 				started <- args.Name
-				if args.Name == "first" || args.Name == "second" {
+				switch args.Name {
+				case "first":
 					select {
-					case <-resume:
+					case <-resumeFirst:
+					case <-ctx.Done():
+					}
+				case "second":
+					select {
+					case <-resumeSecond:
 					case <-ctx.Done():
 					}
 				}
@@ -112,7 +123,20 @@ func TestIndependentTaskDispatchAndOrderedSaves(t *testing.T) {
 			if test.cancel {
 				cancel()
 			}
-			close(resume)
+			close(resumeSecond)
+			if test.failSave {
+				// The second result can finish before the first but cannot
+				// yet be saved. Dispatch the third before failing the first.
+				select {
+				case name := <-started:
+					if name != "third" {
+						t.Fatalf("third dispatch = %q", name)
+					}
+				case <-ctx.Done():
+					t.Fatal("the free slot did not start the third task")
+				}
+			}
+			close(resumeFirst)
 			err = <-done
 			if tasks.Load() != test.dispatched || (err != nil) != test.failSave || (test.failSave && !strings.Contains(err.Error(), "test result save failure")) {
 				t.Fatalf("dispatched %d tasks, executeTools = %v", tasks.Load(), err)
@@ -137,6 +161,9 @@ func TestIndependentTaskDispatchAndOrderedSaves(t *testing.T) {
 			want := []string{"first", "second", "third", "serial", "last"}
 			if test.failSave {
 				want = want[1:]
+			}
+			if test.cancel && len(order) >= 2 && order[0] == "second" {
+				want[0], want[1] = want[1], want[0]
 			}
 			if !reflect.DeepEqual(order, want) {
 				t.Fatalf("saved results = %v, want %v", order, want)

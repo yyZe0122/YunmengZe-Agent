@@ -3,9 +3,12 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"time"
 
 	"github.com/yyZe0122/yunmengze-agent/internal/mcp"
+	"github.com/yyZe0122/yunmengze-agent/internal/platform/proctree"
 	"github.com/yyZe0122/yunmengze-agent/internal/providerconfig"
 	"github.com/yyZe0122/yunmengze-agent/internal/tools"
 )
@@ -15,13 +18,54 @@ type mcpConnection struct {
 	cancel  context.CancelFunc
 }
 
-func (e *Engine) mcpClient(ctx context.Context, id, name string, server providerconfig.MCPServer, workspace string) (mcp.Session, error) {
-	e.mcpMu.Lock()
+func (c *mcpConnection) close(ctx context.Context) error {
+	c.cancel()
+	if session, ok := c.session.(interface{ CloseContext(context.Context) error }); ok {
+		return session.CloseContext(ctx)
+	}
+	return c.session.Close()
+}
+
+func (c *mcpConnection) closeForRun(ctx context.Context) error {
+	if run := lifetimeOf(ctx); run != nil {
+		if cleanup := run.cancellationContext(); cleanup != nil {
+			return c.close(cleanup)
+		}
+	}
+	return c.close(context.WithoutCancel(ctx))
+}
+
+func closeMCPConnections(ctx context.Context, clients map[string]*mcpConnection) error {
+	results := make(chan error, len(clients))
+	for _, client := range clients {
+		go func() { results <- client.close(ctx) }()
+	}
+	var err error
+	for range clients {
+		select {
+		case closeErr := <-results:
+			err = errors.Join(err, closeErr)
+		case <-ctx.Done():
+			return errors.Join(err, fmt.Errorf("engine MCP teardown: %w", ctx.Err()))
+		}
+	}
+	return err
+}
+
+func (e *Engine) mcpClient(ctx context.Context, id, name string, server providerconfig.MCPServer, workspace string) (*mcpConnection, error) {
 	key := id + "/" + name
+	e.mu.Lock()
+	if e.closeDone != nil {
+		e.mu.Unlock()
+		return nil, errEngineClosed
+	}
 	client, ok := e.mcpClients[key]
-	e.mcpMu.Unlock()
+	e.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if ok {
-		return client.session, nil
+		return client, nil
 	}
 	kind, err := server.ResolvedType()
 	if err != nil {
@@ -29,12 +73,23 @@ func (e *Engine) mcpClient(ctx context.Context, id, name string, server provider
 	}
 	life, cancel := context.WithCancel(e.life)
 	stop := context.AfterFunc(ctx, cancel)
+	if ctx.Err() != nil {
+		cancel()
+	}
 	timer := time.AfterFunc(15*time.Second, cancel)
+	var connectCtx context.Context
+	if run := lifetimeOf(ctx); run != nil {
+		connectCtx = proctree.WithTeardownContextSource(life, run.cleanupContext)
+	} else {
+		connectCtx = proctree.WithTeardownDeadlineSource(life, func() time.Time {
+			return proctree.TeardownDeadline(ctx)
+		})
+	}
 	var connected mcp.Session
 	if kind == providerconfig.MCPTypeStdio {
-		connected, err = mcp.Start(life, mcp.ServerConfig{Name: name, Command: server.Command, Args: server.Args, Env: server.Env, Dir: workspace})
+		connected, err = mcp.Start(connectCtx, mcp.ServerConfig{Name: name, Command: server.Command, Args: server.Args, Env: server.Env, Dir: workspace})
 	} else {
-		connected, err = mcp.Dial(life, mcp.RemoteConfig{Name: name, URL: server.URL, Headers: server.Headers, Mode: kind})
+		connected, err = mcp.Dial(connectCtx, mcp.RemoteConfig{Name: name, URL: server.URL, Headers: server.Headers, Mode: kind})
 	}
 	timer.Stop()
 	stop()
@@ -42,27 +97,35 @@ func (e *Engine) mcpClient(ctx context.Context, id, name string, server provider
 		cancel()
 		return nil, err
 	}
-	if life.Err() != nil {
-		cancel()
-		_ = connected.Close()
-		return nil, life.Err()
-	}
 	// The session lease serializes calls for this key; other sessions may connect independently.
-	e.mcpMu.Lock()
-	e.mcpClients[key] = mcpConnection{session: connected, cancel: cancel}
-	e.mcpMu.Unlock()
-	return connected, nil
-}
-func (e *Engine) dropMCP(id, name string) {
-	e.mcpMu.Lock()
-	key := id + "/" + name
-	client, ok := e.mcpClients[key]
-	delete(e.mcpClients, key)
-	e.mcpMu.Unlock()
-	if ok {
-		client.cancel()
-		_ = client.session.Close()
+	client = &mcpConnection{session: connected, cancel: cancel}
+	e.mu.Lock()
+	switch {
+	case e.closeDone != nil:
+		err = errEngineClosed
+	case ctx.Err() != nil:
+		err = ctx.Err()
+	case life.Err() != nil:
+		err = life.Err()
+	default:
+		e.mcpClients[key] = client
 	}
+	e.mu.Unlock()
+	if err != nil {
+		return nil, errors.Join(err, client.closeForRun(ctx))
+	}
+	return client, nil
+}
+func (e *Engine) dropMCP(ctx context.Context, id, name string, client *mcpConnection) error {
+	e.mu.Lock()
+	key := id + "/" + name
+	if e.mcpClients[key] == client {
+		delete(e.mcpClients, key)
+	}
+	e.mu.Unlock()
+	// Close may already have detached the cache. The connection still needs
+	// this run's deadline, which can be earlier than the engine's.
+	return client.closeForRun(ctx)
 }
 
 func (e *Engine) registerMCP(r *tools.Registry) {
@@ -84,19 +147,18 @@ func (e *Engine) registerMCP(r *tools.Registry) {
 			}
 
 			if a.Tool == "" {
-				result, err := client.ListTools(ctx)
+				result, err := client.session.ListTools(ctx)
 				if err != nil {
-					e.dropMCP(env.SessionID, name)
+					err = errors.Join(err, e.dropMCP(ctx, env.SessionID, name, client))
 				}
 				return result, err
 			}
 			if len(a.Arguments) == 0 {
 				a.Arguments = json.RawMessage(`{}`)
 			}
-			result, err := client.CallTool(ctx, a.Tool, a.Arguments)
+			result, err := client.session.CallTool(ctx, a.Tool, a.Arguments)
 			if err != nil {
-				e.dropMCP(env.SessionID, name)
-				return nil, err
+				return nil, errors.Join(err, e.dropMCP(ctx, env.SessionID, name, client))
 			}
 			var status struct {
 				IsError bool `json:"isError"`

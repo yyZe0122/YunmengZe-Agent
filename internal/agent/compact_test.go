@@ -358,7 +358,7 @@ func TestTextCompactDoesNotCallOrChargeWhenPromptCannotFit(t *testing.T) {
 			defer release()
 			actual := before
 			ctx, budget := newRunBudget(t.Context(), providerconfig.ChatConfig{MaxIterations: 1})
-			defer budget.finish()
+			defer budget.finish(ctx, nil)
 			if changed, err := engine.compact(ctx, &actual, token, records, test.focus, RunOptions{}, budget); changed || err == nil || !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("compact = %t, %v", changed, err)
 			}
@@ -889,12 +889,17 @@ func lockCompactionHistory(t *testing.T, engine *Engine, id string) (session.Ses
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(release)
+	unlock := func() {
+		if err := release(); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(unlock)
 	records, err := engine.store.Records(t.Context(), id, s.SummaryThrough)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return s, token, records, release
+	return s, token, records, unlock
 }
 
 func readCompactionSession(t *testing.T, engine *Engine, id string) session.Session {

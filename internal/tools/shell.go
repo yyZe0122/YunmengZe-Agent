@@ -283,7 +283,7 @@ func executeShell(ctx context.Context, cmd *exec.Cmd, reader io.ReadCloser, writ
 	forcedClose := false
 	if cause != nil {
 		setShellFailure(cause, result)
-		code, forcedClose = stopShell(process, reader, drained, deadline, result)
+		code, forcedClose = stopShell(ctx, process, reader, drained, deadline, result)
 	} else {
 		state, waitErr := process.Wait()
 		if state != nil {
@@ -339,12 +339,15 @@ func waitForShell(ctx context.Context, exited, drained <-chan struct{}) (time.Ti
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		return deadline, context.Cause(ctx)
+		return proctree.TeardownDeadline(ctx), context.Cause(ctx)
 	case <-drained:
-		return deadline, context.Cause(ctx)
+		if cause := context.Cause(ctx); cause != nil {
+			return proctree.TeardownDeadline(ctx), cause
+		}
+		return deadline, nil
 	case <-timer.C:
 		if err := context.Cause(ctx); err != nil {
-			return deadline, err
+			return proctree.TeardownDeadline(ctx), err
 		}
 		select {
 		case <-drained:
@@ -355,8 +358,8 @@ func waitForShell(ctx context.Context, exited, drained <-chan struct{}) (time.Ti
 	}
 }
 
-func stopShell(process *proctree.Process, reader io.Closer, drained <-chan struct{}, deadline time.Time, result map[string]any) (int, bool) {
-	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+func stopShell(ctx context.Context, process *proctree.Process, reader io.Closer, drained <-chan struct{}, deadline time.Time, result map[string]any) (int, bool) {
+	ctx, cancel := proctree.TeardownContext(ctx, deadline)
 	defer cancel()
 	termination := process.TerminateContext(ctx)
 	cleanupErr := termination.Err
@@ -380,7 +383,7 @@ func stopShell(process *proctree.Process, reader io.Closer, drained <-chan struc
 	scope := termination.Scope
 	select {
 	case <-process.Done():
-		state, err := process.Wait()
+		state, err := process.WaitContext(ctx)
 		if state != nil {
 			code = state.ExitCode()
 			if drainTimedOut {

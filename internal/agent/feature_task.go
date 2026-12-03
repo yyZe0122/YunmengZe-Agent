@@ -79,18 +79,25 @@ func (e *Engine) registerTask(r *tools.Registry, s session.Session, options RunO
 		if err != nil {
 			return nil, err
 		}
-		options.emit(Event{Type: "task_start", TaskID: child.ID, Text: a.Kind})
 		childOptions := RunOptions{Emit: func(event Event) { event.TaskID = child.ID; options.emit(event) }}
 		if options.Ask != nil {
 			childOptions.Ask = func(ctx context.Context, q Question) (string, error) { q.TaskID = child.ID; return options.Ask(ctx, q) }
 		}
-		text, runErr := e.run(ctx, child.ID, a.Prompt, childOptions, budget)
-		runErr = runBudgetError(ctx, runErr)
+		var text string
+		runErr := runExpiry(ctx)
+		started := runErr == nil
+		if started {
+			options.emit(Event{Type: "task_start", TaskID: child.ID, Text: a.Kind})
+			text, runErr = e.run(ctx, child.ID, a.Prompt, childOptions, budget)
+		}
+		runErr = runContextError(ctx, runErr)
 		status := "completed"
 		if runErr != nil {
 			status = runErr.Error()
 		}
-		options.emit(Event{Type: "task_end", TaskID: child.ID, Text: status})
+		if started {
+			options.emit(Event{Type: "task_end", TaskID: child.ID, Text: status})
+		}
 		result := map[string]string{"result": text}
 		if runErr != nil {
 			result["error"] = status
@@ -116,30 +123,70 @@ func independentTask(call providerapi.ToolCall) bool {
 	return json.Unmarshal([]byte(call.Arguments), &args) == nil && args.Independent
 }
 
-// dispatchIndependentTasks returns the end of the consecutive group and the
-// first undispatched index. All dispatched calls have finished on return.
-func dispatchIndependentTasks(ctx context.Context, calls []providerapi.ToolCall, start int, run func(int)) (end, next int) {
-	end, next = start, start
+// Save completed calls in order while running. On cancellation, save ready
+// results across gaps and wait for every dispatched task before returning.
+func dispatchIndependentTasks(ctx context.Context, calls []providerapi.ToolCall, start int, run func(int), save func(int) bool) int {
+	end := start
 	for end < len(calls) && independentTask(calls[end]) {
 		end++
 	}
+	if end == start {
+		return start
+	}
+
 	var group sync.WaitGroup
-	var mu sync.Mutex
-	for range min(2, end-start) {
-		group.Go(func() {
-			for {
-				mu.Lock()
-				if next == end || ctx.Err() != nil {
-					mu.Unlock()
-					return
-				}
-				index := next
-				next++
-				mu.Unlock()
-				run(index)
+	var done [2]<-chan int
+	ready := make([]bool, end-start)
+	nextStart, nextSave := start, start
+	cancelSignal := ctx.Done()
+	canStart := true
+	for {
+		for slot := range done {
+			if !canStart || nextStart == end || runExpired(ctx) {
+				break
 			}
-		})
+			if done[slot] != nil {
+				continue
+			}
+			index := nextStart
+			nextStart++
+			completed := make(chan int, 1)
+			done[slot] = completed
+			group.Go(func() {
+				run(index)
+				completed <- index
+			})
+		}
+		if done[0] == nil && done[1] == nil {
+			break
+		}
+
+		select {
+		case index := <-done[0]:
+			done[0] = nil
+			ready[index-start] = true
+		case index := <-done[1]:
+			done[1] = nil
+			ready[index-start] = true
+		case <-cancelSignal:
+			cancelSignal = nil
+		}
+		for index := nextSave; index < nextStart; index++ {
+			if !ready[index-start] {
+				if !runExpired(ctx) {
+					break
+				}
+				continue
+			}
+			ready[index-start] = false
+			if index == nextSave {
+				nextSave++
+			}
+			if !save(index) {
+				canStart = false
+			}
+		}
 	}
 	group.Wait()
-	return end, next
+	return end
 }

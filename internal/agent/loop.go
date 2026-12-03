@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/yyZe0122/yunmengze-agent/internal/contextpack"
 	"github.com/yyZe0122/yunmengze-agent/internal/providerconfig"
@@ -32,19 +31,20 @@ func (e *Engine) Run(ctx context.Context, id, input string, options RunOptions) 
 	}
 	defer finish()
 	ctx, budget := newRunBudget(ctx, e.Config)
-	defer func() {
-		budget.finish()
-		err = runBudgetError(ctx, err)
-	}()
+	defer func() { err = budget.finish(ctx, err) }()
 	return e.run(ctx, id, input, options, budget)
 }
 
-func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, budget *runBudget) (string, error) {
+func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, budget *runBudget) (_ string, err error) {
 	token, release, err := e.acquireSession(ctx, id)
 	if err != nil {
 		return "", err
 	}
-	defer release()
+	defer func() {
+		if releaseErr := release(); releaseErr != nil {
+			err = errors.Join(err, releaseErr)
+		}
+	}()
 	s, err := e.store.Get(ctx, id)
 	if err != nil {
 		return "", err
@@ -90,7 +90,7 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 	}
 	needsSteering := false
 	for {
-		if err = ctx.Err(); err != nil {
+		if err = runExpiry(ctx); err != nil {
 			return last, err
 		}
 		for {
@@ -146,8 +146,8 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 		threshold := window.Tokens/4*3 + window.Tokens%4*3/4
 		if window.Known && !retryingOverflow && e.Config.CompactionEnabled() && contextpack.EstimateMessages(messages) > threshold {
 			changed, compactErr := e.compactWithTail(ctx, &s, token, records, b, window.Tokens/3, "", options, budget)
-			if cause := context.Cause(ctx); cause != nil {
-				return last, cause
+			if runExpired(ctx) {
+				return last, compactErr
 			}
 			if errors.Is(compactErr, session.ErrBusy) || isRunLimit(compactErr) {
 				return last, compactErr
@@ -173,12 +173,12 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 			Model: b.config.ModelID, Messages: packed.Messages, Tools: defs, MaxOutputTokens: b.config.MaxTokens,
 		}, options)
 		if streamErr != nil {
-			if partial.Content == "" && partial.Thinking == "" && !overflowAttempted && e.Config.CompactionEnabled() && providerapi.IsContextOverflow(streamErr) {
+			if partial.Content == "" && partial.Thinking == "" && !overflowAttempted && e.Config.CompactionEnabled() && providerapi.IsContextOverflow(streamErr) && !runExpired(ctx) {
 				overflowAttempted = true
 				tailBudget := compactionTailBudget(window, records)
 				changed, ce := e.compactWithTail(ctx, &s, token, records, b, tailBudget, "", options, budget)
-				if cause := context.Cause(ctx); cause != nil {
-					return last, cause
+				if runExpired(ctx) {
+					return last, errors.Join(streamErr, ce)
 				}
 				if errors.Is(ce, session.ErrBusy) || isRunLimit(ce) {
 					return last, ce
@@ -192,11 +192,9 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 				}
 			}
 			if partial.Content != "" || partial.Thinking != "" {
-				save, done := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-				_, saveErr := e.store.AppendWithLease(save, id, token, providerapi.Message{Role: providerapi.RoleAssistant, Content: partial.Content, Thinking: partial.Thinking}, providerapi.Usage{})
-				done()
-				if saveErr != nil {
-					return partial.Content, errors.Join(streamErr, saveErr)
+				message := providerapi.Message{Role: providerapi.RoleAssistant, Content: partial.Content, Thinking: partial.Thinking}
+				if err := e.saveResult(ctx, id, token, message, partial.Usage); err != nil {
+					streamErr = errors.Join(streamErr, fmt.Errorf("save partial response: %w", err))
 				}
 			}
 			return partial.Content, streamErr
@@ -228,7 +226,7 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 			e.recordPromptUsage(key, packed.EstimateTokens+toolTokens, response.Usage)
 		}
 		if terminalErr == nil || assistant.Content != "" || assistant.Thinking != "" || response.Usage != (providerapi.Usage{}) {
-			if _, saveErr := e.store.AppendWithLease(ctx, id, token, assistant, response.Usage); saveErr != nil {
+			if saveErr := e.saveResult(ctx, id, token, assistant, response.Usage); saveErr != nil {
 				if terminalErr != nil {
 					return response.Content, errors.Join(terminalErr, saveErr)
 				}
@@ -240,12 +238,18 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 		if terminalErr != nil {
 			return last, terminalErr
 		}
+		// A committed terminal response still needs its undispatched results
+		// when the deadline passed during the append.
+		expiry := runExpiry(ctx)
 		results, err := e.executeTools(ctx, id, token, registry, env, assistant.ToolCalls, options)
 		if err != nil {
 			return last, err
 		}
-		if ctx.Err() != nil {
-			return last, ctx.Err()
+		if expiry != nil {
+			return last, expiry
+		}
+		if err := runExpiry(ctx); err != nil {
+			return last, err
 		}
 		needsSteering = len(assistant.ToolCalls) == 0
 		if !needsSteering {

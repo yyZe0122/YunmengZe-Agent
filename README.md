@@ -104,6 +104,8 @@ The model gets a bounded list of skill IDs and descriptions and can load skill b
 
 Each submission shares a budget of 32 model requests and 30 minutes of active time with its child tasks. Waiting for TUI answers pauses the time budget. The run also stops after three identical tool batches or three repetitions of an alternating pair. Configure these limits under [chat](docs/wiki/configuration.md#chat).
 
+Cancellation, active-time expiry or Engine shutdown starts one shared three-second grace period across the parent and its children for process cleanup, session saves and lease release. Session I/O lock waits respect that deadline. Healthy MCP connections remain cached for child task continuation and close concurrently on shutdown. [Execution and cancellation](docs/wiki/architecture.md#错误与取消)
+
 The following switches default to `true`, including when omitted. Set a switch to `false` to disable that capability. Existing sessions remain stored.
 
 | Capability | Configuration key |

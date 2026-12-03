@@ -8,7 +8,11 @@ In both modes, `glob` and `grep` use a directory handle rooted at the session wo
 
 Disabled capabilities are omitted from the tool registry. The web switch governs built-in web tools and web child tasks. Shell and MCP networking follows OS permissions. See [configuration switches](docs/wiki/configuration.md).
 
-Each tool call receives cancellation and a deadline. Shell cancellation terminates the process tree. Cancellation of an active MCP stdio call closes its pipes, terminates its process tree and waits for it to exit. The [tool reference](docs/wiki/tools.md) documents output and input limits.
+Each tool call receives cancellation and a deadline. Shell and active MCP stdio teardown attempt to terminate and reap the managed process tree and report incomplete cleanup. A shell timeout applies to that call. Turn cancellation, active-time budget expiry or Engine shutdown stops new dispatch and starts one shared three-second grace period for process cleanup, partial output and tool-result saves, and lease release across the parent and all children. [Tool reference](docs/wiki/tools.md)
+
+Session file I/O lock waits observe cancellation and deadlines. Appends recheck the context, lease and Store state after acquiring the lock. Each canceled operation still releases its turn lock. Recovery marks missing tail results as `outcome_unknown` and never replays the corresponding operations.
+
+Healthy MCP connections are cached per session and server, including across child task continuation. Engine shutdown seals that cache and closes the connections concurrently. It closes the Store after all active writers have exited within the grace period and reports a teardown timeout if a writer remains. [Engine lifecycle](docs/wiki/architecture.md#错误与取消)
 
 `read` accepts regular files. The default scan records a write proof only after it validates all raw bytes as UTF-8 and reaches EOF within 8 MiB. Fast pages, including those for oversized files, preserve any existing proof. Each page fits the registry limit and a 16 KiB cap on serialized JSON.
 

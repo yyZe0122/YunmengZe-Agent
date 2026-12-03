@@ -420,7 +420,7 @@ func TestFileStoreReadWaitsForAppendRollback(t *testing.T) {
 	item := createTestSession(t, store, Session{Workspace: "workspace"})
 	token := acquireTestTurn(t, store, item.ID)
 	appendTestRecord(t, store, item.ID, token, providerapi.Message{Content: "prior"}, providerapi.Usage{})
-	log, err := openLog(store.sessionDir(item.ID), item.ID, true)
+	log, err := openLog(ctx, store.sessionDir(item.ID), item.ID, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -436,6 +436,12 @@ func TestFileStoreReadWaitsForAppendRollback(t *testing.T) {
 	var appendErr error
 	go func() {
 		defer close(writeDone)
+		lock, err := lockIO(ctx, filepath.Join(log.dir, ioLockName), true)
+		if err != nil {
+			appendErr = err
+			return
+		}
+		defer unlockFile(lock)
 		appendErr = log.appendLine(line, func() error {
 			close(written)
 			<-resume

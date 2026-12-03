@@ -19,10 +19,15 @@ func (e *Engine) SessionRecords(ctx context.Context, id string) ([]session.Recor
 }
 
 func (e *Engine) ConfigureSession(ctx context.Context, id string, mode session.Mode, model string) error {
+	ctx, finish, err := e.beginRun(ctx)
+	if err != nil {
+		return err
+	}
+	defer finish()
 	if err := e.ValidateModel(model); err != nil {
 		return err
 	}
-	return e.store.Configure(ctx, id, mode, model)
+	return runContextError(ctx, e.store.Configure(ctx, id, mode, model))
 }
 
 func (e *Engine) ValidateModel(ref string) error {

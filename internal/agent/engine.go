@@ -4,8 +4,10 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/yyZe0122/yunmengze-agent/internal/providerconfig"
 	"github.com/yyZe0122/yunmengze-agent/internal/providers"
@@ -15,27 +17,32 @@ import (
 )
 
 type Engine struct {
-	snapshot         *providerconfig.Snapshot
-	life             context.Context
-	cancel           context.CancelFunc
-	runs             sync.WaitGroup
-	closed           bool
-	mcpMu            sync.Mutex
-	mcpClients       map[string]mcpConnection
-	store            *session.Store
-	fileVersions     tools.FileVersions
-	Config           providerconfig.ChatConfig
-	ConfigDir        string
-	Workspace        string
-	Main             string
-	Roles            map[string]string
-	Models           []providerconfig.ModelRef
-	appendToolResult func(context.Context, string, string, providerapi.Message, providerapi.Usage) (int64, error)
-	mcp              providerconfig.MCPConfig
-	mu               sync.Mutex
-	providers        map[string]binding
-	promptRatios     map[calibrationKey]promptRatio
+	snapshot     *providerconfig.Snapshot
+	life         context.Context
+	cancel       context.CancelFunc
+	runs         map[*runLifetime]struct{}
+	runsDone     chan struct{}
+	runsDoneAt   time.Time
+	closeDone    chan struct{}
+	closeErr     error
+	mcpClients   map[string]*mcpConnection
+	store        *session.Store
+	fileVersions tools.FileVersions
+	Config       providerconfig.ChatConfig
+	ConfigDir    string
+	Workspace    string
+	Main         string
+	Roles        map[string]string
+	Models       []providerconfig.ModelRef
+	appendResult func(context.Context, string, string, providerapi.Message, providerapi.Usage) (int64, error)
+	mcp          providerconfig.MCPConfig
+	mu           sync.Mutex
+	providers    map[string]binding
+	promptRatios map[calibrationKey]promptRatio
 }
+
+var errEngineClosed = errors.New("engine is closed")
+
 type binding struct {
 	provider providerapi.Provider
 	config   providerconfig.Resolved
@@ -96,7 +103,7 @@ func Open(ctx context.Context, configDir, workspace string, options OpenOptions)
 			cancel()
 		}
 	}()
-	e := &Engine{Config: config, ConfigDir: dir, Workspace: workspace, Main: main, Roles: snapshot.Roles, Models: snapshot.Models, mcp: snapshot.MCP, providers: map[string]binding{}, snapshot: snapshot, life: life, cancel: cancel, mcpClients: map[string]mcpConnection{}}
+	e := &Engine{Config: config, ConfigDir: dir, Workspace: workspace, Main: main, Roles: snapshot.Roles, Models: snapshot.Models, mcp: snapshot.MCP, providers: map[string]binding{}, snapshot: snapshot, life: life, cancel: cancel, mcpClients: map[string]*mcpConnection{}}
 	if _, err = e.resolve(main); err != nil {
 		return nil, err
 	}
@@ -108,25 +115,57 @@ func Open(ctx context.Context, configDir, workspace string, options OpenOptions)
 			return nil, err
 		}
 	}
-	e.appendToolResult = e.store.AppendWithLease
+	e.appendResult = e.store.AppendWithLease
 	opened = true
 	return e, nil
 }
 func (e *Engine) Close() error {
 	e.mu.Lock()
-	if e.closed {
+	if done := e.closeDone; done != nil {
 		e.mu.Unlock()
-		return nil
+		<-done
+		return e.closeErr
 	}
-	e.closed = true
+	e.closeDone = make(chan struct{})
+	trigger := time.Now()
+	e.runsDone = make(chan struct{})
+	if len(e.runs) == 0 {
+		e.finishRuns(trigger)
+	}
+	clients := e.mcpClients
+	e.mcpClients = nil
+	for run := range e.runs {
+		run.stop(trigger, context.Canceled)
+	}
 	e.cancel()
 	e.mu.Unlock()
-	e.runs.Wait()
-	for _, client := range e.mcpClients {
-		client.cancel()
-		_ = client.session.Close()
+
+	deadline := trigger.Add(teardownGrace)
+	ctx, cancel := teardownContext(context.Background(), deadline)
+	defer cancel()
+	e.closeErr = closeMCPConnections(ctx, clients)
+	select {
+	case <-e.runsDone:
+	case <-ctx.Done():
 	}
-	return e.store.Close()
+	exitedInTime := false
+	select {
+	case <-e.runsDone:
+		exitedInTime = !e.runsDoneAt.After(deadline)
+	default:
+	}
+	if exitedInTime {
+		e.closeErr = errors.Join(e.closeErr, e.store.Close())
+	} else {
+		e.closeErr = errors.Join(e.closeErr, fmt.Errorf("engine teardown waiting for active runs: %w", context.DeadlineExceeded))
+	}
+	close(e.closeDone)
+	return e.closeErr
+}
+
+func (e *Engine) finishRuns(at time.Time) {
+	e.runsDoneAt = at
+	close(e.runsDone)
 }
 func (e *Engine) resolve(ref string) (binding, error) {
 	if ref == "" {
@@ -150,6 +189,11 @@ func (e *Engine) resolve(ref string) (binding, error) {
 	return b, nil
 }
 func (e *Engine) NewSession(ctx context.Context, mode session.Mode, model string) (session.Session, error) {
+	ctx, finish, err := e.beginRun(ctx)
+	if err != nil {
+		return session.Session{}, err
+	}
+	defer finish()
 	if model == "" {
 		model = e.Main
 	}
@@ -159,10 +203,7 @@ func (e *Engine) NewSession(ctx context.Context, mode session.Mode, model string
 	return e.store.Create(ctx, session.Session{Workspace: e.Workspace, Mode: mode, Model: model})
 }
 func (e *Engine) SetModel(ctx context.Context, s session.Session, ref string) error {
-	if _, err := e.resolve(ref); err != nil {
-		return err
-	}
-	return e.store.Configure(ctx, s.ID, s.Mode, ref)
+	return e.ConfigureSession(ctx, s.ID, s.Mode, ref)
 }
 func (e *Engine) role(name, fallback string) string {
 	if ref := e.Roles[name]; ref != "" {
@@ -176,11 +217,26 @@ func (e *Engine) role(name, fallback string) string {
 func (e *Engine) beginRun(ctx context.Context) (context.Context, func(), error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.closed {
-		return nil, nil, errors.New("engine is closed")
+	if e.closeDone != nil {
+		return nil, nil, errEngineClosed
 	}
-	e.runs.Add(1)
-	ctx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(e.life, cancel)
-	return ctx, func() { stop(); cancel(); e.runs.Done() }, nil
+	if cause := context.Cause(e.life); cause != nil {
+		return nil, nil, cause
+	}
+	ctx, run := newRunLifetime(ctx)
+	if e.runs == nil {
+		e.runs = make(map[*runLifetime]struct{})
+	}
+	e.runs[run] = struct{}{}
+	stopEngine := context.AfterFunc(e.life, func() { run.stop(cancellationTime(e.life), context.Cause(e.life)) })
+	return ctx, func() {
+		stopEngine()
+		run.finish()
+		e.mu.Lock()
+		delete(e.runs, run)
+		if e.runsDone != nil && len(e.runs) == 0 {
+			e.finishRuns(time.Now())
+		}
+		e.mu.Unlock()
+	}, nil
 }

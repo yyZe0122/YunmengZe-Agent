@@ -57,11 +57,14 @@ type Record struct {
 }
 
 type Store struct {
-	dir    string
-	mu     sync.RWMutex
-	turns  map[string]turn
-	memory map[string]*memorySession
-	closed bool
+	dir       string
+	mu        sync.RWMutex
+	turns     map[string]turn
+	memory    map[string]*memorySession
+	life      context.Context
+	cancel    context.CancelFunc
+	acquiring sync.WaitGroup
+	syncLog   func(*os.File) error
 }
 
 type turn struct {
@@ -72,6 +75,11 @@ type turn struct {
 var ErrBusy = errors.New("session is already running")
 
 const listLimit = 200
+
+func newStore() *Store {
+	life, cancel := context.WithCancel(context.Background())
+	return &Store{turns: make(map[string]turn), life: life, cancel: cancel}
+}
 
 // Open opens a file store. Only Create needs to create the storage directory.
 func Open(dir string) (*Store, error) {
@@ -86,7 +94,9 @@ func Open(dir string) (*Store, error) {
 	if err == nil && !info.IsDir() {
 		return nil, fmt.Errorf("session store %q is not a directory", dir)
 	}
-	return &Store{dir: dir, turns: make(map[string]turn)}, nil
+	s := newStore()
+	s.dir, s.syncLog = dir, (*os.File).Sync
+	return s, nil
 }
 
 func NewID() string {
@@ -99,13 +109,14 @@ func now() string { return time.Now().UTC().Format(time.RFC3339Nano) }
 
 func (s *Store) Close() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.closed = true
+	s.cancel()
 	clear(s.memory)
 	var err error
 	for id, held := range s.turns {
 		err = errors.Join(err, s.release(id, held))
 	}
+	s.mu.Unlock()
+	s.acquiring.Wait()
 	return err
 }
 
@@ -125,10 +136,10 @@ func (s *Store) readLock(ctx context.Context) (func(), error) {
 }
 
 func (s *Store) ready(ctx context.Context) error {
-	if s.closed {
+	if s.life.Err() != nil {
 		return os.ErrClosed
 	}
-	return ctx.Err()
+	return ioContextErr(ctx)
 }
 
 func (s *Store) Create(ctx context.Context, item Session) (Session, error) {
@@ -211,7 +222,11 @@ func (s *Store) Configure(ctx context.Context, id string, mode Mode, model strin
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, s.Release(ctx, id, token)) }()
+	defer func() {
+		if releaseErr := s.Release(ctx, id, token); releaseErr != nil {
+			err = errors.Join(err, releaseErr)
+		}
+	}()
 	_, err = s.write(ctx, id, token, logEvent{Configure: &configuration{Mode: mode, Model: model}})
 	return err
 }
@@ -223,10 +238,20 @@ func (s *Store) Acquire(ctx context.Context, id string) (_ string, err error) {
 	if s.memory == nil {
 		s.mu.RLock()
 		err = s.ready(ctx)
-		s.mu.RUnlock()
 		if err != nil {
+			s.mu.RUnlock()
 			return "", err
 		}
+		// Register before taking the OS lock so Close sees even a turn
+		// that has not finished repairing its log.
+		s.acquiring.Add(1)
+		s.mu.RUnlock()
+		defer s.acquiring.Done()
+
+		ctx, cancel := context.WithCancelCause(ctx)
+		defer cancel(nil)
+		stop := context.AfterFunc(s.life, func() { cancel(os.ErrClosed) })
+		defer stop()
 		// Take the turn lock before holding mu and touching the log.
 		lock, err = lockFile(filepath.Join(s.sessionDir(id), lockName))
 		if err != nil {
@@ -234,9 +259,14 @@ func (s *Store) Acquire(ctx context.Context, id string) (_ string, err error) {
 		}
 		defer func() {
 			if err != nil {
-				err = errors.Join(err, unlockFile(lock))
+				if unlockErr := unlockFile(lock); unlockErr != nil {
+					err = errors.Join(err, unlockErr)
+				}
 			}
 		}()
+		if err := s.repairFileTail(ctx, id); err != nil {
+			return "", err
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -248,13 +278,11 @@ func (s *Store) Acquire(ctx context.Context, id string) (_ string, err error) {
 	}
 	if s.memory != nil {
 		_, err = s.getMemory(id)
-	} else {
-		err = s.repairFileTail(id)
+		if err != nil {
+			return "", err
+		}
 	}
-	if err != nil {
-		return "", err
-	}
-	if err := ctx.Err(); err != nil {
+	if err := ioContextErr(ctx); err != nil {
 		return "", err
 	}
 	token := NewID()
@@ -262,7 +290,7 @@ func (s *Store) Acquire(ctx context.Context, id string) (_ string, err error) {
 	return token, nil
 }
 
-// Release is safe to call after cancellation and ignores stale tokens.
+// Release also unlocks canceled operations. No holder of mu waits for io.lock.
 func (s *Store) Release(_ context.Context, id, token string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -291,17 +319,24 @@ func (s *Store) SetSummaryWithLease(ctx context.Context, id, token, summary stri
 
 func (s *Store) write(ctx context.Context, id, token string, event logEvent) (int64, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if held, ok := s.turns[id]; !ok || held.token != token {
-		return 0, ErrBusy
-	}
-	if err := ctx.Err(); err != nil {
+	if err := s.writeReady(ctx, id, token); err != nil {
+		s.mu.Unlock()
 		return 0, err
 	}
 	if s.memory != nil {
+		defer s.mu.Unlock()
 		return s.memory[id].write(event)
 	}
-	return s.writeFile(ctx, id, event)
+	s.mu.Unlock()
+	return s.writeFile(ctx, id, token, event)
+}
+
+// The caller holds mu across the final lease check and the log transaction.
+func (s *Store) writeReady(ctx context.Context, id, token string) error {
+	if held, ok := s.turns[id]; !ok || held.token != token {
+		return ErrBusy
+	}
+	return s.ready(ctx)
 }
 
 func (s *Store) Records(ctx context.Context, id string, after int64) ([]Record, error) {

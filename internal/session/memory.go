@@ -10,7 +10,9 @@ import (
 
 // NewMemory opens an independent store that never accesses the filesystem.
 func NewMemory() *Store {
-	return &Store{turns: make(map[string]turn), memory: make(map[string]*memorySession)}
+	s := newStore()
+	s.memory = make(map[string]*memorySession)
+	return s
 }
 
 type memorySession struct {

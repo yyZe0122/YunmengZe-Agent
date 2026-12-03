@@ -263,7 +263,7 @@ func TestRunBudgetPausesForUnionOfQuestions(t *testing.T) {
 	engine, s := newMemoryTestEngine(t, testBinding(providerapi.CompletionResponse{}))
 	engine.Config.MaxIterations, engine.Config.MaxDuration = 1, time.Hour
 	ctx, budget := newRunBudget(t.Context(), engine.Config)
-	defer budget.finish()
+	defer budget.finish(ctx, nil)
 	oldDeadline := budget.deadline
 	catalog, _ := engine.Skills(s.Workspace)
 	entered := make(chan string, 2)
@@ -332,7 +332,7 @@ func TestRunBudgetPausesForUnionOfQuestions(t *testing.T) {
 
 func TestRunBudgetRejectsPauseWhenDeadlineIsDue(t *testing.T) {
 	ctx, budget := newRunBudget(t.Context(), providerconfig.ChatConfig{MaxDuration: time.Hour})
-	defer budget.finish()
+	defer budget.finish(ctx, nil)
 	// Make the deadline due before a timer callback can settle it.
 	budget.mu.Lock()
 	pending := budget.timer.Stop()
@@ -352,7 +352,7 @@ func TestRunBudgetRejectsPauseWhenDeadlineIsDue(t *testing.T) {
 func TestAskUserValidatesOptionsBeforeWaiting(t *testing.T) {
 	engine, s := newMemoryTestEngine(t, testBinding(providerapi.CompletionResponse{}))
 	ctx, budget := newRunBudget(t.Context(), engine.Config)
-	defer budget.finish()
+	defer budget.finish(ctx, nil)
 	deadline := budget.deadline
 	catalog, _ := engine.Skills(s.Workspace)
 	var questions []Question
@@ -398,7 +398,7 @@ func TestRootQuestionOutlivesRegistryTimeoutAndCancels(t *testing.T) {
 	caller, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	ctx, budget := newRunBudget(caller, engine.Config)
-	defer budget.finish()
+	defer budget.finish(ctx, nil)
 	catalog, _ := engine.Skills(s.Workspace)
 	entered := make(chan context.Context, 1)
 	registry := engine.registry(s, RunOptions{Ask: func(ctx context.Context, _ Question) (string, error) {
@@ -443,7 +443,7 @@ func TestChildQuestionInheritsTaskDeadline(t *testing.T) {
 	engine.Config.Task = nil
 	engine.Config.MaxIterations = 0
 	ctx, budget := newRunBudget(t.Context(), engine.Config)
-	defer budget.finish()
+	defer budget.finish(ctx, nil)
 	catalog, _ := engine.Skills(s.Workspace)
 	var question Question
 	var deadline time.Time
@@ -624,7 +624,7 @@ func assertBudgetStopsCompaction(t *testing.T, engine *Engine, want session.Sess
 	s, token, records, release := lockCompactionHistory(t, engine, want.ID)
 	defer release()
 	ctx, budget := newRunBudget(t.Context(), engine.Config)
-	defer budget.finish()
+	defer budget.finish(ctx, nil)
 	if changed, err := engine.compact(ctx, &s, token, records, "", RunOptions{}, budget); changed || !errors.Is(err, wantErr) {
 		t.Fatalf("compact = %t, %v, want no change and %v", changed, err, wantErr)
 	}

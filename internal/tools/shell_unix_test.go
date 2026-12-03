@@ -54,7 +54,7 @@ func TestShellDrainTimeoutDowngradesCleanupScope(t *testing.T) {
 	defer reader.Close()
 	defer writer.Close()
 	body := make(map[string]any)
-	code, timedOut := stopShell(process, reader, make(chan struct{}), time.Now().Add(50*time.Millisecond), body)
+	code, timedOut := stopShell(t.Context(), process, reader, make(chan struct{}), time.Now().Add(50*time.Millisecond), body)
 	if code != 7 || !timedOut || body["cleanup_scope"] != "root_only" ||
 		!strings.Contains(body["cleanup_error"].(string), "output drain") {
 		t.Fatalf("exit=%d timeout=%v body=%+v", code, timedOut, body)

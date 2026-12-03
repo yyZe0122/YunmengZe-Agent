@@ -77,7 +77,11 @@ func Start(ctx context.Context, config ServerConfig) (*Client, error) {
 		cmd.Stderr = io.Discard
 		cmd.WaitDelay = time.Second
 	}
-	process, startErr := proctree.Start(cmd)
+	var process *proctree.Process
+	startErr := ctx.Err()
+	if startErr == nil {
+		process, startErr = proctree.Start(cmd)
+	}
 	_ = childStdin.Close()
 	_ = childStdout.Close()
 	if stderr != nil {
@@ -128,12 +132,17 @@ func (c *Client) CloseContext(ctx context.Context) error {
 func (c *Client) closeStdio(ctx context.Context) error {
 	defer c.process.Release()
 	defer c.output.Close()
-	_ = c.stdin.Close()
+	// Interrupt a pending RPC without sending EOF to the server before
+	// the process tree has been targeted.
+	if err := c.stdin.SetWriteDeadline(time.Now()); err != nil {
+		_ = c.stdin.Close()
+	}
 	canDrain := c.output.SetReadDeadline(time.Now()) == nil
 	if !canDrain {
 		_ = c.output.Close()
 	}
 	termination := c.process.TerminateContext(ctx)
+	_ = c.stdin.Close()
 	_, waitErr := c.process.WaitContext(ctx)
 	var exitErr *exec.ExitError
 	if errors.As(waitErr, &exitErr) {

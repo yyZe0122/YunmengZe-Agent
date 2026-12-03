@@ -11,18 +11,51 @@ import (
 const defaultTeardownBudget = 2 * time.Second
 
 type deadlineKey struct{}
+type teardownContextSource func() context.Context
 
 // WithTeardownDeadline carries a shared cleanup deadline without canceling work.
 func WithTeardownDeadline(ctx context.Context, deadline time.Time) context.Context {
 	return context.WithValue(ctx, deadlineKey{}, deadline)
 }
 
+// WithTeardownDeadlineSource lets running work look up its cleanup deadline
+// when cancellation occurs. A zero time leaves the local cleanup budget in effect.
+func WithTeardownDeadlineSource(ctx context.Context, deadline func() time.Time) context.Context {
+	return context.WithValue(ctx, deadlineKey{}, deadline)
+}
+
+// WithTeardownContextSource supplies the live cleanup context once teardown starts.
+func WithTeardownContextSource(ctx context.Context, source func() context.Context) context.Context {
+	return context.WithValue(ctx, deadlineKey{}, teardownContextSource(source))
+}
+
 // TeardownDeadline returns the carried deadline or starts the default budget.
 func TeardownDeadline(ctx context.Context) time.Time {
-	if deadline, ok := ctx.Value(deadlineKey{}).(time.Time); ok {
-		return deadline
+	switch source := ctx.Value(deadlineKey{}).(type) {
+	case time.Time:
+		return source
+	case func() time.Time:
+		if deadline := source(); !deadline.IsZero() {
+			return deadline
+		}
+	case teardownContextSource:
+		if cleanup := source(); cleanup != nil {
+			if deadline, ok := cleanup.Deadline(); ok {
+				return deadline
+			}
+		}
 	}
 	return time.Now().Add(defaultTeardownBudget)
+}
+
+// TeardownContext bounds cleanup by deadline and any live teardown cancellation.
+func TeardownContext(ctx context.Context, deadline time.Time) (context.Context, context.CancelFunc) {
+	if source, ok := ctx.Value(deadlineKey{}).(teardownContextSource); ok {
+		if cleanup := source(); cleanup != nil {
+			return context.WithDeadline(cleanup, deadline)
+		}
+	}
+	return context.WithDeadline(context.WithoutCancel(ctx), deadline)
 }
 
 const (

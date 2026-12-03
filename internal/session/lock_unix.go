@@ -14,36 +14,34 @@ func lockFile(path string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+	if err := tryFileLock(file, true); err != nil {
 		_ = file.Close()
-		if errors.Is(err, unix.EWOULDBLOCK) {
-			return nil, ErrBusy
-		}
-		return nil, &os.PathError{Op: "lock", Path: path, Err: err}
+		return nil, err
 	}
 	return file, nil
 }
 
-func lockIO(path string, exclusive bool) (*os.File, error) {
-	flags, operation := os.O_RDONLY|unix.O_CLOEXEC, unix.LOCK_SH
+func openIOLock(path string, exclusive bool) (*os.File, error) {
+	flags := os.O_RDONLY | unix.O_CLOEXEC
 	if exclusive {
-		flags, operation = os.O_RDWR|os.O_CREATE|unix.O_CLOEXEC, unix.LOCK_EX
+		flags = os.O_RDWR | os.O_CREATE | unix.O_CLOEXEC
 	}
-	file, err := os.OpenFile(path, flags, 0o600)
+	return os.OpenFile(path, flags, 0o600)
+}
+
+func tryFileLock(file *os.File, exclusive bool) error {
+	operation := unix.LOCK_SH
+	if exclusive {
+		operation = unix.LOCK_EX
+	}
+	err := unix.Flock(int(file.Fd()), operation|unix.LOCK_NB)
+	if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EINTR) {
+		return ErrBusy
+	}
 	if err != nil {
-		return nil, err
+		return &os.PathError{Op: "lock", Path: file.Name(), Err: err}
 	}
-	for {
-		err = unix.Flock(int(file.Fd()), operation)
-		if !errors.Is(err, unix.EINTR) {
-			break
-		}
-	}
-	if err != nil {
-		_ = file.Close()
-		return nil, &os.PathError{Op: "lock", Path: path, Err: err}
-	}
-	return file, nil
+	return nil
 }
 
 func unlockFile(file *os.File) error {

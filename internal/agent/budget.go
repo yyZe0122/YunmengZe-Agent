@@ -26,6 +26,7 @@ type runBudget struct {
 	stopped       bool
 	timer         *time.Timer
 	cancel        context.CancelCauseFunc
+	run           *runLifetime
 }
 
 func newRunBudget(ctx context.Context, config providerconfig.ChatConfig) (context.Context, *runBudget) {
@@ -36,10 +37,10 @@ func newRunBudget(ctx context.Context, config providerconfig.ChatConfig) (contex
 	ctx, cancel := context.WithCancelCause(ctx)
 	b := &runBudget{
 		maxIterations: config.MaxIterations, stepsLeft: config.MaxIterations,
-		maxDuration: duration, deadline: time.Now().Add(duration), cancel: cancel,
+		maxDuration: duration, deadline: time.Now().Add(duration), cancel: cancel, run: lifetimeOf(ctx),
 	}
 	b.mu.Lock()
-	b.timer = time.AfterFunc(duration, b.expire)
+	b.timer = time.AfterFunc(time.Until(b.deadline), b.expire)
 	b.mu.Unlock()
 	return ctx, b
 }
@@ -47,13 +48,13 @@ func newRunBudget(ctx context.Context, config providerconfig.ChatConfig) (contex
 // claim admits one logical model request. Standalone compaction has no turn budget.
 func (b *runBudget) claim(ctx context.Context) error {
 	if b == nil {
-		return ctx.Err()
+		return runExpiry(ctx)
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.expireIfDue(time.Now())
-	if err := context.Cause(ctx); err != nil {
-		return err
+	if err := runExpiry(ctx); err != nil {
+		return runContextError(ctx, err)
 	}
 	if b.maxIterations > 0 {
 		if b.stepsLeft == 0 {
@@ -103,29 +104,24 @@ func (b *runBudget) expireIfDue(now time.Time) {
 	}
 	b.stopped = true
 	b.timer.Stop()
-	b.cancel(fmt.Errorf("turn reached %w=%s", errMaxDuration, b.maxDuration))
+	cause := fmt.Errorf("turn reached %w=%s: %w", errMaxDuration, b.maxDuration, context.DeadlineExceeded)
+	if b.run != nil {
+		b.run.stop(b.deadline, cause)
+	}
+	b.cancel(cause)
 }
 
-func (b *runBudget) finish() {
+func (b *runBudget) finish(ctx context.Context, err error) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.expireIfDue(time.Now())
 	b.stopped = true
 	b.timer.Stop()
+	err = runContextError(ctx, err)
 	b.cancel(nil)
+	return err
 }
 
 func isRunLimit(err error) bool {
 	return errors.Is(err, errMaxIterations) || errors.Is(err, errMaxDuration)
-}
-
-func runBudgetError(ctx context.Context, err error) error {
-	cause := context.Cause(ctx)
-	if !errors.Is(cause, errMaxDuration) || errors.Is(err, errMaxDuration) {
-		return err
-	}
-	if err == nil || err == context.Canceled {
-		return cause
-	}
-	return errors.Join(cause, err)
 }

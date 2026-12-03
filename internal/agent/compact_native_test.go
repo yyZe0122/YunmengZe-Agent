@@ -218,7 +218,7 @@ func TestNativeCompactFallsBackForOversizedRequiredBackup(t *testing.T) {
 			defer release()
 			actual := before
 			ctx, budget := newRunBudget(t.Context(), providerconfig.ChatConfig{MaxIterations: 1})
-			defer budget.finish()
+			defer budget.finish(ctx, nil)
 			changed, err := engine.compact(ctx, &actual, token, records, focus, RunOptions{}, budget)
 			if changed != (wantErr == nil) || !errors.Is(err, wantErr) || textCalls != 1 {
 				t.Fatalf("compact = %t, %v, text calls = %d", changed, err, textCalls)
@@ -281,7 +281,7 @@ func TestNativeCompactFallbackAfterRejectedWindow(t *testing.T) {
 			actual, token, records, release := lockCompactionHistory(t, engine, s.ID)
 			defer release()
 			ctx, budget := newRunBudget(t.Context(), providerconfig.ChatConfig{MaxIterations: test.steps})
-			defer budget.finish()
+			defer budget.finish(ctx, nil)
 			changed, err := engine.compact(ctx, &actual, token, records, "focus", RunOptions{}, budget)
 			if changed != success {
 				t.Errorf("compaction changed = %t, want %t", changed, success)
