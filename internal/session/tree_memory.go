@@ -1,0 +1,93 @@
+package session
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"time"
+)
+
+type memoryTree struct {
+	sem   chan struct{}
+	head  treeHead
+	lines [][]byte
+}
+
+// NewMemoryTreeLog opens an independent tree store with no filesystem access.
+func NewMemoryTreeLog() *TreeLog { return &TreeLog{lockTimeout: treeLockTimeout} }
+
+func lockMemoryTree(ctx context.Context, tree *memoryTree, timeout time.Duration) error {
+	if err := ioContextErr(ctx); err != nil {
+		return err
+	}
+	wait, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	select {
+	case tree.sem <- struct{}{}:
+	case <-wait.Done():
+		return context.Cause(wait)
+	}
+	if err := ioContextErr(wait); err != nil {
+		<-tree.sem
+		return err
+	}
+	return nil
+}
+
+func (l *TreeLog) appendMemory(ctx context.Context, id string, expected int64, typ string, payload json.RawMessage) (int64, error) {
+	value, exists := l.memory.Load(id)
+	if !exists {
+		if expected != 0 {
+			return 0, treeSeqConflict(id, expected, 0)
+		}
+		line, head, err := nextTreeLine(treeHead{}, typ, payload)
+		if err != nil {
+			return 0, err
+		}
+		if err := ioContextErr(ctx); err != nil {
+			return 0, err
+		}
+		first := &memoryTree{sem: make(chan struct{}, 1), head: head, lines: [][]byte{line}}
+		value, exists = l.memory.LoadOrStore(id, first)
+		if !exists {
+			return head.Seq, nil
+		}
+	}
+
+	tree := value.(*memoryTree)
+	if err := lockMemoryTree(ctx, tree, l.lockTimeout); err != nil {
+		return 0, err
+	}
+	defer func() { <-tree.sem }()
+	if expected != tree.head.Seq {
+		return 0, treeSeqConflict(id, expected, tree.head.Seq)
+	}
+	line, head, err := nextTreeLine(tree.head, typ, payload)
+	if err != nil {
+		return 0, err
+	}
+	if err := ioContextErr(ctx); err != nil {
+		return 0, err
+	}
+	// Encoded lines are owned by the tree and immutable after publication.
+	tree.lines = append(tree.lines, line)
+	tree.head = head
+	return head.Seq, nil
+}
+
+func (l *TreeLog) replayMemory(ctx context.Context, id string, after int64) (*TreeReplay, error) {
+	value, exists := l.memory.Load(id)
+	if !exists {
+		return nil, fmt.Errorf("tree %q: %w", id, fs.ErrNotExist)
+	}
+	tree := value.(*memoryTree)
+	if err := lockMemoryTree(ctx, tree, l.lockTimeout); err != nil {
+		return nil, err
+	}
+	defer func() { <-tree.sem }()
+	if err := checkTreeCursor(after, tree.head.Seq); err != nil {
+		return nil, err
+	}
+	return &TreeReplay{id: id, head: tree.head, lines: tree.lines, after: after}, nil
+}

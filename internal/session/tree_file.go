@@ -1,0 +1,365 @@
+package session
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+)
+
+const treeCommitName = "commit.json"
+
+var errTreeAlreadyPublished = errors.New("tree was published by another writer")
+
+func (l *TreeLog) appendFile(ctx context.Context, id string, expected int64, typ string, payload json.RawMessage) (int64, error) {
+	dir := filepath.Join(l.dir, id)
+	file, head, err := l.openTreeSnapshot(ctx, dir, id)
+	if errors.Is(err, fs.ErrNotExist) {
+		if err := ioContextErr(ctx); err != nil {
+			return 0, err
+		}
+		if expected != 0 {
+			return 0, treeSeqConflict(id, expected, 0)
+		}
+		seq, createErr := l.createFileTree(ctx, dir, id, typ, payload)
+		if !errors.Is(createErr, errTreeAlreadyPublished) {
+			return seq, createErr
+		}
+		file, head, err = l.openTreeSnapshot(ctx, dir, id)
+		if err != nil {
+			return 0, err
+		}
+	} else if err != nil {
+		return 0, err
+	}
+	for retry := false; ; retry = true {
+		_, err := l.scanPrefix(ctx, file, id, head, 0)
+		_ = file.Close()
+		if err != nil {
+			return 0, err
+		}
+		if retry && expected != head.Seq {
+			return 0, treeSeqConflict(id, expected, head.Seq)
+		}
+
+		lock, err := l.lockTreeIO(ctx, dir, id, true)
+		if err != nil {
+			return 0, err
+		}
+		current, err := readTreeHead(dir, id)
+		if err != nil {
+			_ = unlockFile(lock)
+			return 0, err
+		}
+		if current != head {
+			// Capture and validate the new prefix outside the exclusive lock.
+			if err := unlockFile(lock); err != nil {
+				return 0, err
+			}
+			if err := ioContextErr(ctx); err != nil {
+				return 0, err
+			}
+			file, head, err = l.openTreeSnapshot(ctx, dir, id)
+			if err != nil {
+				return 0, err
+			}
+			continue
+		}
+		defer unlockFile(lock)
+		if err := ioContextErr(ctx); err != nil {
+			return 0, err
+		}
+		if expected != current.Seq {
+			return 0, treeSeqConflict(id, expected, current.Seq)
+		}
+		line, next, err := nextTreeLine(current, typ, payload)
+		if err != nil {
+			return 0, err
+		}
+		return l.commitTreeLine(ctx, dir, id, current, next, line)
+	}
+}
+
+func (l *TreeLog) createFileTree(ctx context.Context, dir, id, typ string, payload json.RawMessage) (int64, error) {
+	line, head, err := nextTreeLine(treeHead{}, typ, payload)
+	if err != nil {
+		return 0, err
+	}
+	if err := ioContextErr(ctx); err != nil {
+		return 0, err
+	}
+	if err := ensureTreeRoot(l.dir, l.syncDirectory); err != nil {
+		return 0, err
+	}
+	staged, err := os.MkdirTemp(l.dir, ".create-*")
+	if err != nil {
+		return 0, err
+	}
+	defer os.RemoveAll(staged)
+	log, err := os.OpenFile(filepath.Join(staged, logName), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err != nil {
+		return 0, err
+	}
+	if err := errors.Join(l.writeLine(log, line, 0), log.Close()); err != nil {
+		return 0, err
+	}
+	for _, entry := range []struct {
+		name string
+		data []byte
+	}{
+		{treeCommitName, encodeTreeHead(head)},
+		{ioLockName, nil},
+	} {
+		file, err := os.OpenFile(filepath.Join(staged, entry.name), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+		if err != nil {
+			return 0, err
+		}
+		if err := writeTreeFile(file, entry.data); err != nil {
+			return 0, err
+		}
+	}
+	if err := l.syncDirectory(staged); err != nil {
+		return 0, err
+	}
+	if err := ioContextErr(ctx); err != nil {
+		return 0, err
+	}
+	if err := publishDir(staged, dir); err != nil {
+		// Windows and Unix can report different errors for an existing
+		// destination. A competing publication is handled by the normal CAS.
+		if _, statErr := os.Stat(dir); statErr == nil {
+			return 0, errTreeAlreadyPublished
+		}
+		return 0, err
+	}
+	if err := l.syncDirectory(l.dir); err != nil {
+		return 0, fmt.Errorf("%w: publish tree %q: %w", ErrTreeCommitUnknown, id, err)
+	}
+	return head.Seq, nil
+}
+
+// commitTreeLine runs under the exclusive io.lock with a validated prefix.
+func (l *TreeLog) commitTreeLine(ctx context.Context, dir, id string, old, next treeHead, line []byte) (int64, error) {
+	if err := ioContextErr(ctx); err != nil {
+		return 0, err
+	}
+	// An initial publication may be visible while its parent sync is still
+	// pending or has failed. Durably publish the directory entry before
+	// committing the second event.
+	if old.Seq == 1 {
+		if err := l.syncDirectory(l.dir); err != nil {
+			return 0, err
+		}
+	}
+	path := filepath.Join(dir, logName)
+	file, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return 0, treeCorrupt(id, old.End, err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return 0, err
+	}
+	if err := ioContextErr(ctx); err != nil {
+		return 0, err
+	}
+	switch {
+	case info.Size() < old.End:
+		return 0, treeCorrupt(id, old.End, errors.New("committed offset is past EOF"))
+	case info.Size() > old.End:
+		if err := file.Truncate(old.End); err != nil {
+			return 0, err
+		}
+		if err := file.Sync(); err != nil {
+			return 0, err
+		}
+	}
+	if err := ioContextErr(ctx); err != nil {
+		return 0, err
+	}
+	if err := l.writeLine(file, line, old.End); err != nil {
+		return 0, err
+	}
+	if err := ioContextErr(ctx); err != nil {
+		return 0, err
+	}
+	temp, err := os.CreateTemp(dir, ".commit-*")
+	if err != nil {
+		return 0, err
+	}
+	defer os.Remove(temp.Name())
+	if err := writeTreeFile(temp, encodeTreeHead(next)); err != nil {
+		return 0, err
+	}
+	if err := ioContextErr(ctx); err != nil {
+		return 0, err
+	}
+	if err := l.replaceCommit(temp.Name(), filepath.Join(dir, treeCommitName)); err != nil {
+		return 0, err
+	}
+	if err := l.syncDirectory(dir); err != nil {
+		return 0, fmt.Errorf("%w: publish commit for tree %q: %w", ErrTreeCommitUnknown, id, err)
+	}
+	return next.Seq, nil
+}
+
+func writeTreeFile(file *os.File, data []byte) error {
+	return errors.Join(writeSync(file, data, 0, file.Sync), file.Close())
+}
+
+func (l *TreeLog) replayFile(ctx context.Context, id string, after int64) (*TreeReplay, error) {
+	file, head, err := l.openTreeSnapshot(ctx, filepath.Join(l.dir, id), id)
+	if err != nil {
+		return nil, err
+	}
+	offset, err := scanTreePrefix(ctx, file, id, head, after)
+	if err == nil {
+		err = checkTreeCursor(after, head.Seq)
+	}
+	if err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	return &TreeReplay{id: id, file: file, head: head, offset: offset, after: after}, nil
+}
+
+func (l *TreeLog) openTreeSnapshot(ctx context.Context, dir, id string) (*os.File, treeHead, error) {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return nil, treeHead{}, fmt.Errorf("tree %q: %w", id, err)
+	}
+	if !info.IsDir() {
+		return nil, treeHead{}, treeCorrupt(id, 0, errors.New("tree path is not a directory"))
+	}
+	lock, err := l.lockTreeIO(ctx, dir, id, false)
+	if err != nil {
+		return nil, treeHead{}, err
+	}
+	defer unlockFile(lock)
+	head, err := readTreeHead(dir, id)
+	if err != nil {
+		return nil, treeHead{}, err
+	}
+	path := filepath.Join(dir, logName)
+	if err := requireTreeFile(path, id); err != nil {
+		return nil, treeHead{}, err
+	}
+	file, err := openRead(path)
+	if err != nil {
+		return nil, treeHead{}, treeCorrupt(id, 0, err)
+	}
+	return file, head, nil
+}
+
+func (l *TreeLog) lockTreeIO(ctx context.Context, dir, id string, exclusive bool) (*os.File, error) {
+	path := filepath.Join(dir, ioLockName)
+	// Published trees already contain this file. The shared lock primitive
+	// also supports legacy writers that create the lock on first use.
+	if err := requireTreeFile(path, id); err != nil {
+		return nil, err
+	}
+	wait, cancel := context.WithTimeout(ctx, l.lockTimeout)
+	defer cancel()
+	lock, err := lockIO(wait, path, exclusive)
+	if errors.Is(err, fs.ErrNotExist) && ioContextErr(wait) == nil {
+		return nil, treeCorrupt(id, 0, err)
+	}
+	return lock, err
+}
+
+func requireTreeFile(path, id string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return treeCorrupt(id, 0, err)
+	}
+	if !info.Mode().IsRegular() {
+		return treeCorrupt(id, 0, fmt.Errorf("%s is not a regular file", filepath.Base(path)))
+	}
+	return nil
+}
+
+func readTreeHead(dir, id string) (treeHead, error) {
+	path := filepath.Join(dir, treeCommitName)
+	if err := requireTreeFile(path, id); err != nil {
+		return treeHead{}, err
+	}
+	file, err := openRead(path)
+	if err != nil {
+		return treeHead{}, treeCorrupt(id, 0, err)
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, treeMaxLineBytes+1))
+	if err != nil {
+		return treeHead{}, treeCorrupt(id, 0, err)
+	}
+	if len(data) > treeMaxLineBytes {
+		return treeHead{}, treeCorrupt(id, 0, errors.New("commit marker is too large"))
+	}
+	head, err := decodeTreeHead(data)
+	if err != nil {
+		return treeHead{}, treeCorrupt(id, 0, fmt.Errorf("%s: %w", treeCommitName, err))
+	}
+	return head, nil
+}
+
+func scanTreePrefix(ctx context.Context, file *os.File, id string, head treeHead, after int64) (int64, error) {
+	info, err := file.Stat()
+	if err != nil {
+		return 0, treeCorrupt(id, 0, err)
+	}
+	if head.End > info.Size() {
+		return 0, treeCorrupt(id, head.End, errors.New("committed offset is past EOF"))
+	}
+	var last [1]byte
+	if _, err := file.ReadAt(last[:], head.End-1); err != nil {
+		return 0, treeCorrupt(id, head.End-1, err)
+	}
+	if last[0] != '\n' {
+		return 0, treeCorrupt(id, head.End-1, errors.New("committed offset does not follow LF"))
+	}
+	reader := newTreeLineReader(file, 0, head.End)
+	var seq, offset, cursor int64
+	for offset < head.End {
+		if err := ioContextErr(ctx); err != nil {
+			return 0, err
+		}
+		if seq == head.Seq {
+			return 0, treeCorrupt(id, offset, errors.New("events extend beyond committed sequence"))
+		}
+		line, err := readTreeLine(reader)
+		if err != nil {
+			return 0, treeCorrupt(id, offset, err)
+		}
+		event, err := decodeTreeEvent(line, seq+1)
+		if err != nil {
+			return 0, treeCorrupt(id, offset, err)
+		}
+		offset += int64(len(line))
+		seq = event.Seq
+		if seq == after {
+			cursor = offset
+		}
+	}
+	if seq != head.Seq {
+		return 0, treeCorrupt(id, offset, fmt.Errorf("log ends at seq %d, want %d", seq, head.Seq))
+	}
+	return cursor, ioContextErr(ctx)
+}
+
+func newTreeLineReader(file *os.File, start, end int64) *bufio.Reader {
+	return bufio.NewReaderSize(io.NewSectionReader(file, start, end-start), int(min(end-start, treeMaxLineBytes)))
+}
+
+func readTreeLine(reader *bufio.Reader) ([]byte, error) {
+	line, err := reader.ReadSlice('\n')
+	if err == bufio.ErrBufferFull && len(line) == treeMaxLineBytes {
+		return nil, fmt.Errorf("event line exceeds %d bytes", treeMaxLineBytes)
+	}
+	return line, err
+}
