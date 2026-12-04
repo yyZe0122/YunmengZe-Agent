@@ -146,6 +146,8 @@ TUI 要求输入和输出都连接到终端。脚本调用使用 `starscode run`
 
 `starscode run` 通过 `internal/driver` 的轮次接口与 Native 适配器调用进程内的 `agent.Engine`，TUI 仍直接调用进程内的 Engine。可选能力通过显式装配和启动开关组合；从源码移除能力还需调整对应配置、提示和界面入口。具体见[模块边界](docs/wiki/architecture.md#模块边界与可选能力)与[当前审核及优化方案](docs/backlog/current.md)。
 
+内部 `session.TreeLog` 提供磁盘和内存两种 v2 树事件存储，按预期序号追加并支持快照分页。[会话存储](docs/wiki/database.md#v2-树事件日志)
+
 Wiki 对应当前检出的代码；使用发布包时，应查看对应 Git 标签下的文档。
 
 ## 许可证

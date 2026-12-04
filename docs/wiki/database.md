@@ -35,9 +35,27 @@ Linux 和 macOS 使用 `flock`，Windows 使用 `LockFileEx`。同一会话的�
 
 主循环和手动压缩取得锁后，从摘要锚点之后倒查尾部工具批次，按原调用顺序为缺失 ID 补写 `outcome_unknown`。恢复中断后再次运行时继续补写剩余 ID。`outcome_unknown` 表示外部副作用未知。因前序保存失败而跳过的调用记录为 `not_executed`。日志保留实际追加顺序。常规模型请求和 Responses 原生压缩在请求视图中按原调用顺序配对工具结果。 [请求视图](../../internal/contextpack/repair.go)
 
+## v2 树事件日志
+
+内部 `session.TreeLog` 按树存储事件。`OpenTreeLog(configDir)` 使用 `<config>/platform/v2/trees/<tree_id>/`，构造和打开重放时均无需创建目录。`NewMemoryTreeLog()` 提供进程内存储。当前 CLI 和 TUI 通过 v1 Store 保存会话。
+
+| 文件 | 格式或用途 |
+| --- | --- |
+| `events.jsonl` | 每行以 LF 结束，外层为 `{"v":2,"crc":"…","event":{"seq":1,"at":"…Z","type":"example","payload":null}}`。事件序号从 1 连续递增，时间使用以 Z 结尾的 UTC RFC3339Nano。 |
+| `commit.json` | 提交标记为 `{"v":2,"crc":"…","head":{"seq":N,"end":B}}`。已提交事件为序号 1 至 N，B 是第 N 行换行后的字节偏移。 |
+| `io.lock` | 固定的单树跨进程锁文件。Linux 和 macOS 使用 `flock`，Windows 使用 `LockFileEx`。 |
+
+两个 CRC32C 都是八位小写十六进制，分别覆盖落盘的 `event` 或 `head` 的原始 JSON 值字节。固定字段区分大小写且各出现一次。树 ID 为 32 位小写十六进制字符串，事件类型匹配 `^[a-z][a-z0-9_.-]{0,63}$`。载荷须为一个 UTF-8 JSON 值，可以是 `null`。原始载荷和最终事件行各限 256 KiB，行长含 LF。
+
+`Append` 每次写入一条事件，预期序号须等于当前提交序号，建树时须为 0。首条事件、提交标记和锁文件在同级临时目录中同步，再整体发布。写者核验已提交前缀，在排他锁下复核提交边界和预期序号。如有未提交尾部，先截断并同步，再追加并同步事件，最后原子发布已同步的临时提交标记。Linux 和 macOS 首次发布时同步目录直到配置根，发布后同步 `trees/`，替换标记后同步树目录。Windows 用同卷写穿重命名逐级发布缺失的父目录，再发布树目录。追加时也用同卷写穿重命名替换提交标记。磁盘耐久性依赖配置根及其祖先已稳定落盘、文件系统兑现同步。发布后目录同步失败时返回 `ErrTreeCommitUnknown`，可重开快照核对提交序号。
+
+`OpenReplay` 在共享锁下读取提交标记并打开只读日志句柄，释放锁后流式校验已提交范围。缺树返回 `fs.ErrNotExist`。正式树缺文件、标记失效或已提交日志损坏时，返回树 ID 和字节偏移，保留文件原样。锁等待服从调用方的取消和截止时间，单次最多 3 秒。各树独立取锁。
+
+`OpenReplay` 从指定序号之后读取，允许游标从 0 至快照的提交序号。每次 `Next` 可请求 1 至 64 条，单页读取最多 16 MiB。后续追加只在更新的快照中可见。取消后保留原游标。内存后端同样校验事件并按预期序号提交，持有自己的载荷副本，打开和分页均为进程内操作。源码见[树事件日志](../../internal/session/tree_log.go)和[磁盘存储](../../internal/session/tree_file.go)。
+
 ## 备份
 
-退出所有使用该配置目录的进程后，复制整个配置目录，包括 `sessions/`、配置、规则和技能。
+退出所有使用该配置目录的进程后，复制整个配置目录，包括 `sessions/`、已创建的 `platform/v2/trees/`、配置、规则和技能。
 
 ## 从旧版迁移
 
