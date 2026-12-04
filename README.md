@@ -148,6 +148,8 @@ Double-click `docs/wiki/index.html` to read the wiki offline, or run `start-wiki
 
 The internal `session.History` reads v1 sessions and lets the caller resume a legacy root by creating one v2 branch at a verified log boundary. `session.TreeLog` stores v2 events on disk or in memory with sequence-checked appends and paged snapshots. The CLI and TUI still use the v1 Store. [Session storage](docs/wiki/database.md#v1-历史与续写分支)
 
+The internal `internal/localipc` package implements bounded JSON frames, version negotiation, idempotent commands and tree subscriptions that resume through replay or a snapshot. [Local IPC protocol](docs/wiki/architecture.md#本机-ipc-线协议)
+
 The wiki describes the current checkout. For a packaged release, use the documentation at its matching Git tag.
 
 ## License

@@ -9,6 +9,7 @@
 | [cmd/starscode](../../cmd/starscode/main.go) | CLI、配置目录、信号与 Engine 生命周期 |
 | [internal/driver](../../internal/driver/turn.go) | 轮次接口、请求和统一事件 |
 | [internal/driver/native](../../internal/driver/native/turn.go) | 将 `run` 的单轮请求交给已打开的 Engine |
+| [internal/localipc](../../internal/localipc/protocol.go) | 已连接流上的线协议、命令回执与树订阅 |
 | [internal/tui](../../internal/tui/) | 输入、选择器、问答与消息呈现 |
 | [internal/agent](../../internal/agent/) | 装配、模型循环、可选功能、子会话与压缩 |
 | [internal/session](../../internal/session/store.go) | 会话、消息、摘要、会话锁、v1 历史读取与 v2 树事件存储 |
@@ -55,6 +56,16 @@ Engine 的会话 Store 为私有成员，CLI / TUI 通过 Engine 管理会话。
 providers 不依赖 tools，tools 不依赖 providerconfig。session 负责会话文件、日志校验和独占锁。Agent 负责跨能力依赖的装配。web 子任务需要同时启用 task 和 web。网页搜索和提取使用有界 HTTP 请求。源码见 [HTTP 请求](../../internal/tools/http.go)。
 
 内部依赖在构造和装配时确定。必要校验保留在用户参数、配置、文件、进程和网络响应入口。配置开关见[配置说明](configuration.md)。
+
+## 本机 IPC 线协议
+
+每帧以 4 字节大端整数记录载荷长度，随后是 1 字节至 1 MiB 的 UTF-8 JSON 对象。`kind` 区分握手、请求、回执、快照和事件。固定字段区分大小写，事件 `payload` 保留原始 JSON 值。所有树游标在线上使用十进制字符串。[帧编解码](../../internal/localipc/frame.go)
+
+首帧 `hello` 协商版本和双方支持的能力，`hello_ack` 返回协商结果及实例 ID。当前版本为 1.0。握手及每次写帧限 5 秒，握手后读帧从首字节开始计时，空闲连接可以继续等待。[连接状态机](../../internal/localipc/protocol.go)
+
+请求携带实例 ID 和请求 ID。请求 ID 使用 `[A-Za-z0-9_.:-]` 中的 1 至 64 个字符。启动轮次、取消及问答回执在每代实例内按请求 ID、方法和类型化参数去重，成功与失败回执都可在同代重连后取回。每代留存最多 4096 个写请求 ID，单份留存回执最多 1 KiB（按完整帧字节计）。[请求分发](../../internal/localipc/request.go)
+
+宿主提交树事件后提供同树、同序号的投影。订阅回执给出树头，之后按游标补发历史或发送该树头的快照，再发送连续的实时事件。每树保留最多 64 帧、4 MiB 历史，按最长合法订阅 ID 对应的完整帧计费。每连接实时队列最多 32 帧、2 MiB，另外可等待或排队发送最多 32 份控制回执。队列溢出只关闭该连接。接收端按最后完整应用的序号续订，退订回执发出后该订阅结束。[树发布与订阅](../../internal/localipc/subscription.go)
 
 ## 执行流程
 

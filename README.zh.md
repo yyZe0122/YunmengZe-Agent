@@ -148,6 +148,8 @@ TUI 要求输入和输出都连接到终端。脚本调用使用 `starscode run`
 
 内部 `session.History` 只读访问 v1 会话，首次续写旧根会话时在校验过的日志末端建立唯一的 v2 分支。`session.TreeLog` 支持在磁盘或内存中按预期序号追加 v2 事件，并提供快照分页。CLI 和 TUI 仍使用 v1 Store。[会话存储](docs/wiki/database.md#v1-历史与续写分支)
 
+内部 `internal/localipc` 实现了有界 JSON 帧、版本协商、幂等命令，以及通过事件补发或快照恢复树订阅的线协议。[本机 IPC 线协议](docs/wiki/architecture.md#本机-ipc-线协议)
+
 Wiki 对应当前检出的代码；使用发布包时，应查看对应 Git 标签下的文档。
 
 ## 许可证
