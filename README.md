@@ -146,7 +146,7 @@ Double-click `docs/wiki/index.html` to read the wiki offline, or run `start-wiki
 
 `starscode run` calls `agent.Engine` in-process through `internal/driver` and its Native adapter, and the TUI calls the Engine directly in-process. Optional capabilities use explicit composition and startup switches; source removal also requires updating their configuration, prompts and UI entries. See the [module boundaries](docs/wiki/architecture.md#模块边界与可选能力) and [current review and optimization plan](docs/backlog/current.md).
 
-The internal `session.TreeLog` stores v2 tree events on disk or in memory with sequence-checked appends and paged snapshots. [Session storage](docs/wiki/database.md#v2-树事件日志)
+The internal `session.History` reads v1 sessions and lets the caller resume a legacy root by creating one v2 branch at a verified log boundary. `session.TreeLog` stores v2 events on disk or in memory with sequence-checked appends and paged snapshots. The CLI and TUI still use the v1 Store. [Session storage](docs/wiki/database.md#v1-历史与续写分支)
 
 The wiki describes the current checkout. For a packaged release, use the documentation at its matching Git tag.
 

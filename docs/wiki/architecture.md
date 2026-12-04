@@ -11,7 +11,7 @@
 | [internal/driver/native](../../internal/driver/native/turn.go) | 将 `run` 的单轮请求交给已打开的 Engine |
 | [internal/tui](../../internal/tui/) | 输入、选择器、问答与消息呈现 |
 | [internal/agent](../../internal/agent/) | 装配、模型循环、可选功能、子会话与压缩 |
-| [internal/session](../../internal/session/store.go) | 会话、消息、摘要、独占会话锁与 v2 树事件存储 |
+| [internal/session](../../internal/session/store.go) | 会话、消息、摘要、会话锁、v1 历史读取与 v2 树事件存储 |
 | [internal/tools](../../internal/tools/) | 工具注册、模式检查、文件、shell、web |
 | [internal/providers](../../internal/providers/)、[pkg/providerapi](../../pkg/providerapi/) | 协议适配、统一消息、流事件、用量和错误 |
 | [internal/providerconfig](../../internal/providerconfig/) | 配置、密钥、角色、规则和模板 |
@@ -27,6 +27,8 @@
 Engine 的会话 Store 为私有成员，CLI / TUI 通过 Engine 管理会话。`starscode sessions` 与 `starscode sessions check` 直接只读打开会话存储，无需模型密钥。源码见[会话操作](../../internal/agent/sessions.go)。
 
 同包的 `session.TreeLog` 提供 v2 树事件的单条提交与快照分页。磁盘后端按树持有 `io.lock`，以 `commit.json` 确定 `events.jsonl` 的已提交范围。读者取得标记和文件句柄后在锁外扫描。内存后端按树校验预期序号，并保留快照打开时的提交边界。[v2 树事件日志](database.md#v2-树事件日志)
+
+`session.History` 只读重放 v1 日志并定位根会话。首次续写在旧会话的共享运行锁内捕获日志边界，将锚点作为唯一候选树的首事件提交。后续续接从该事件确定归属、重新校验旧日志的冻结前缀，再返回可追加的树号。[v1 历史与续写分支](database.md#v1-历史与续写分支)
 
 [features.go](../../internal/agent/features.go)是显式装配入口；文件和 shell 是基础工具，其余能力分别装配。关闭开关时仍保留已保存会话与 plan 的执行限制。
 
