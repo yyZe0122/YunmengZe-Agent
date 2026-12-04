@@ -150,6 +150,8 @@ TUI 要求输入和输出都连接到终端。脚本调用使用 `starscode run`
 
 内部 `internal/localipc` 实现了有界 JSON 帧、版本协商、幂等命令，以及通过事件补发或快照恢复树订阅的线协议。[本机 IPC 线协议](docs/wiki/architecture.md#本机-ipc-线协议)
 
+内部 Windows IPC 端点按用户和规范化配置目录提供单实例命名管道。双方在交换协议帧前核对对端的 Windows 进程身份。[Windows 本机 IPC 端点](docs/wiki/architecture.md#windows-本机-ipc-端点)
+
 Wiki 对应当前检出的代码；使用发布包时，应查看对应 Git 标签下的文档。
 
 ## 许可证

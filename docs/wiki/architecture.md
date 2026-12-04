@@ -10,6 +10,7 @@
 | [internal/driver](../../internal/driver/turn.go) | 轮次接口、请求和统一事件 |
 | [internal/driver/native](../../internal/driver/native/turn.go) | 将 `run` 的单轮请求交给已打开的 Engine |
 | [internal/localipc](../../internal/localipc/protocol.go) | 已连接流上的线协议、命令回执与树订阅 |
+| [internal/localipc/endpoint](../../internal/localipc/endpoint/endpoint.go) | Windows 单实例命名管道、双方身份校验与拨号启动协调 |
 | [internal/tui](../../internal/tui/) | 输入、选择器、问答与消息呈现 |
 | [internal/agent](../../internal/agent/) | 装配、模型循环、可选功能、子会话与压缩 |
 | [internal/session](../../internal/session/store.go) | 会话、消息、摘要、会话锁、v1 历史读取与 v2 树事件存储 |
@@ -66,6 +67,18 @@ providers 不依赖 tools，tools 不依赖 providerconfig。session 负责会�
 请求携带实例 ID 和请求 ID。请求 ID 使用 `[A-Za-z0-9_.:-]` 中的 1 至 64 个字符。启动轮次、取消及问答回执在每代实例内按请求 ID、方法和类型化参数去重，成功与失败回执都可在同代重连后取回。每代留存最多 4096 个写请求 ID，单份留存回执最多 1 KiB（按完整帧字节计）。[请求分发](../../internal/localipc/request.go)
 
 宿主提交树事件后提供同树、同序号的投影。订阅回执给出树头，之后按游标补发历史或发送该树头的快照，再发送连续的实时事件。每树保留最多 64 帧、4 MiB 历史，按最长合法订阅 ID 对应的完整帧计费。每连接实时队列最多 32 帧、2 MiB，另外可等待或排队发送最多 32 份控制回执。队列溢出只关闭该连接。接收端按最后完整应用的序号续订，退订回执发出后该订阅结束。[树发布与订阅](../../internal/localipc/subscription.go)
+
+## Windows 本机 IPC 端点
+
+端点按当前进程主令牌的用户 SID 与配置目录确定。与 Unix 端点约定一致，Windows `Resolve` 要求配置目录已存在且为真实目录，解析全程只读、零落盘。仅字面 `\\?\` 路径跳过 `GetFullPathNameW` 规范化。入口拒绝非文件系统设备路径、`pipe`、`mailslot` 和 `IPC$` 共享以及 NTFS 命名数据流。以 `OPEN_EXISTING` 只读打开目录，内核跟随重解析点与 junction。最终路径优先按 `VOLUME_NAME_GUID` 获取，卷根为 `\\?\Volume{小写带连字符的GUID}\`。SMB 共享无卷 GUID，只有收到 `ERROR_PATH_NOT_FOUND` 才回退到 `VOLUME_NAME_DOS`，并要求结果为扩展 UNC 路径，规范根为 `\\SERVER\SHARE\`。路径以 `\` 分隔，仅卷根保留尾分隔符。
+
+各路径段按父目录的 `FileCaseSensitiveInfo` 处理。区分大小写的目录保留子项原名，其余路径段及 UNC 根使用 Win32 `LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE)` 转大写，并保留原有 Unicode 表示。SID 文本 `U` 由 `ConvertSidToStringSidW` 取得，摘要键 `K = lowercase_hex(SHA-256(UTF8(U) || 0x00 || UTF8(规范路径)))` 保留完整的 64 个十六进制字符。管道名为 `\\.\pipe\starscode-core-v1-<K>`。[端点身份与路径](../../internal/localipc/endpoint/identity_windows.go)
+
+固定向量的 SID 为 `S-1-5-21-1-2-3-1001`，规范路径为 `\\?\Volume{11111111-2222-3333-4444-555555555555}\STARSCODE\CONFIG`，对应的 `K` 为 `20bb61b1e61f8163e6820e9743ad94dd1617d24f9f8293e67ed7d3915e22eb04`。
+
+Windows 首个管道实例决定独占监听权。监听器先创建并登记后继实例，再交付或关闭旧句柄。每个实例拒绝远程接入，DACL 仅允许当前用户，强制标签按当前完整性级别禁止向上写入。客户端打开后在同一句柄上核对所有者和 DACL。双方在交换协议数据前分别核对对端进程主令牌的用户 SID、完整性和提升状态。身份校验范围为本地账户和令牌属性，同一 SID、完整性和提升状态下的程序可具有相同身份。[命名管道](../../internal/localipc/endpoint/pipe_windows.go)
+
+`DialOrLaunch` 仅在端点缺席时协调启动，同一进程内的同键调用共享一次启动尝试及 10 秒预算。就绪后每个调用独立建立连接。连接支持独立的读写截止时间，取消等待以 Windows 返回的实际 I/O 结果为准。[启动协调](../../internal/localipc/endpoint/launch.go) · [连接与截止时间](../../internal/localipc/endpoint/conn_windows.go)
 
 ## 执行流程
 

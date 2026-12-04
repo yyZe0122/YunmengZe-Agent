@@ -150,6 +150,8 @@ The internal `session.History` reads v1 sessions and lets the caller resume a le
 
 The internal `internal/localipc` package implements bounded JSON frames, version negotiation, idempotent commands and tree subscriptions that resume through replay or a snapshot. [Local IPC protocol](docs/wiki/architecture.md#本机-ipc-线协议)
 
+The internal Windows IPC endpoint gives each user and canonical configuration directory a single named-pipe listener. Both sides check the peer's Windows process identity before exchanging frames. [Windows IPC endpoint](docs/wiki/architecture.md#windows-本机-ipc-端点)
+
 The wiki describes the current checkout. For a packaged release, use the documentation at its matching Git tag.
 
 ## License
