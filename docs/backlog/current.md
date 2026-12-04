@@ -6,7 +6,7 @@
 
 | 范围 | 待实现 |
 | --- | --- |
-| Core 与 IPC | 实现 Linux、macOS Unix 域套接字与本机访问校验。接入按需启动的 Core、Engine 生命周期和空闲退出。将 CLI、TUI 与桌面端接入线协议以订阅轮次事件和处理审批，断连后活动轮次继续运行。 |
+| Core 与 IPC | 接入按需启动的 Core、Engine 生命周期和空闲退出。将 CLI、TUI 与桌面端接入线协议以订阅轮次事件和处理审批，断连后活动轮次继续运行。 |
 | 运行规则与实例 | 按全局和工作区作用域，以及默认、Provider 实例、模型和角色解析多维 AGENTS 规则。按实例隔离官方 Agent 的认证目录和环境变量。 |
 | 任务树与 worktree | 限制嵌套任务的深度和并发，等待中的父任务让出执行槽，子任务权限沿树收窄。独立 worktree 隔离并行修改。 |
 | 官方 Agent Driver | 接入 Codex、Claude 和 ACP，透传原生审批。仅可强制只读的 Driver 提供 `plan`。 |

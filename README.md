@@ -152,6 +152,8 @@ The internal `internal/localipc` package implements bounded JSON frames, version
 
 The internal Windows IPC endpoint gives each user and canonical configuration directory a single named-pipe listener. Both sides check the peer's Windows process identity before exchanging frames. [Windows IPC endpoint](docs/wiki/architecture.md#windows-本机-ipc-端点)
 
+The internal Linux and macOS IPC endpoint gives each effective user and canonical configuration directory a single Unix domain socket listener. Both sides verify the peer's effective UID before exchanging frames. [Linux and macOS IPC endpoint](docs/wiki/architecture.md#linux-与-macos-本机-ipc-端点)
+
 The wiki describes the current checkout. For a packaged release, use the documentation at its matching Git tag.
 
 ## License

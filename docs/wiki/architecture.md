@@ -10,7 +10,7 @@
 | [internal/driver](../../internal/driver/turn.go) | 轮次接口、请求和统一事件 |
 | [internal/driver/native](../../internal/driver/native/turn.go) | 将 `run` 的单轮请求交给已打开的 Engine |
 | [internal/localipc](../../internal/localipc/protocol.go) | 已连接流上的线协议、命令回执与树订阅 |
-| [internal/localipc/endpoint](../../internal/localipc/endpoint/endpoint.go) | Windows 单实例命名管道、双方身份校验与拨号启动协调 |
+| [internal/localipc/endpoint](../../internal/localipc/endpoint/endpoint.go) | Windows 命名管道与 Linux、macOS Unix 域套接字的单实例监听、双方身份校验与拨号启动协调 |
 | [internal/tui](../../internal/tui/) | 输入、选择器、问答与消息呈现 |
 | [internal/agent](../../internal/agent/) | 装配、模型循环、可选功能、子会话与压缩 |
 | [internal/session](../../internal/session/store.go) | 会话、消息、摘要、会话锁、v1 历史读取与 v2 树事件存储 |
@@ -79,6 +79,14 @@ providers 不依赖 tools，tools 不依赖 providerconfig。session 负责会�
 Windows 首个管道实例决定独占监听权。监听器先创建并登记后继实例，再交付或关闭旧句柄。每个实例拒绝远程接入，DACL 仅允许当前用户，强制标签按当前完整性级别禁止向上写入。客户端打开后在同一句柄上核对所有者和 DACL。双方在交换协议数据前分别核对对端进程主令牌的用户 SID、完整性和提升状态。身份校验范围为本地账户和令牌属性，同一 SID、完整性和提升状态下的程序可具有相同身份。[命名管道](../../internal/localipc/endpoint/pipe_windows.go)
 
 `DialOrLaunch` 仅在端点缺席时协调启动，同一进程内的同键调用共享一次启动尝试及 10 秒预算。就绪后每个调用独立建立连接。连接支持独立的读写截止时间，取消等待以 Windows 返回的实际 I/O 结果为准。[启动协调](../../internal/localipc/endpoint/launch.go) · [连接与截止时间](../../internal/localipc/endpoint/conn_windows.go)
+
+## Linux 与 macOS 本机 IPC 端点
+
+端点按有效 UID 与已存在的规范化配置目录确定。Linux 保留路径字节，macOS 通过打开的目录描述符获取磁盘拼写并核对目录身份。Linux 的运行目录固定为 `/tmp/starscode-<euid>`，macOS 为 `/private/tmp/starscode-<euid>`。两者均独立于 `TMPDIR` 和 `XDG_RUNTIME_DIR`。键由十进制有效 UID、一个 NUL 分隔符及规范路径组成的字节串计算 SHA-256，`Endpoint.Key()` 保留完整的 64 个小写十六进制字符。目录中的 `core-v1-<h>.sock`、`core-v1-<h>.lock` 和 `core-v1-<h>.new` 使用键的前 32 个字符。[Unix 端点](../../internal/localipc/endpoint/endpoint_unix.go)
+
+`Resolve` 和 `Dial` 只读，运行目录须位于配置目录树之外。监听端验证系统临时目录及其祖先，再以目录描述符操作归当前有效 UID 所有的 `0700` 运行目录。它独占锁定同主、单硬链接的 `0600` 锁文件，持锁探测已存在的同主套接字。连接被拒且目录项身份一致时才清理孤儿。监听端在 `.new` 绑定并校验 `0600`，随后原子重命名为 `.sock`。关闭时持锁核对具名锁和套接字的身份，只移除自己发布的目录项。锁文件跨关闭和崩溃保留。[监听与回收](../../internal/localipc/endpoint/endpoint_unix.go)
+
+Linux 使用 `SO_PEERCRED` 核对对端有效 UID，macOS 使用 `LOCAL_PEERCRED` 并验证凭据版本。双方在协议握手前完成核验，成功后交付支持读写截止时间的原生 Unix 连接。单条连接核验失败后可继续接收下一条连接。只有已验证目录下的端点缺席，或连接已验证的套接字被拒，才触发 `DialOrLaunch` 的启动流程。[Linux 凭据](../../internal/localipc/endpoint/endpoint_linux.go) · [macOS 凭据](../../internal/localipc/endpoint/endpoint_darwin.go) · [启动协调](../../internal/localipc/endpoint/launch.go)
 
 ## 执行流程
 

@@ -152,6 +152,8 @@ TUI 要求输入和输出都连接到终端。脚本调用使用 `starscode run`
 
 内部 Windows IPC 端点按用户和规范化配置目录提供单实例命名管道。双方在交换协议帧前核对对端的 Windows 进程身份。[Windows 本机 IPC 端点](docs/wiki/architecture.md#windows-本机-ipc-端点)
 
+内部 Linux 和 macOS IPC 端点按有效 UID 和规范化配置目录提供单实例 Unix 域套接字。双方在交换协议帧前核对对端的有效 UID。[Linux 与 macOS 本机 IPC 端点](docs/wiki/architecture.md#linux-与-macos-本机-ipc-端点)
+
 Wiki 对应当前检出的代码；使用发布包时，应查看对应 Git 标签下的文档。
 
 ## 许可证
