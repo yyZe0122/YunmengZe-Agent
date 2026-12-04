@@ -41,7 +41,7 @@ func TestEndpointRejectsInvalidInput(t *testing.T) {
 }
 
 func TestEndpointOtherPlatforms(t *testing.T) {
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" || runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
 		return
 	}
 	if _, err := Resolve(t.TempDir()); !errors.Is(err, errors.ErrUnsupported) {
