@@ -224,8 +224,16 @@ func validTime(stamp string) bool {
 
 type sessionLog struct {
 	*os.File
+	reader    io.ReaderAt // set by a byte-backed read-only view
 	dir, id   string
 	size, end int64 // end skips an optional incomplete trailing line
+}
+
+func (l *sessionLog) readerAt() io.ReaderAt {
+	if l.reader != nil {
+		return l.reader
+	}
+	return l.File
 }
 
 func (l *sessionLog) corrupt(offset int64, err error) error {
@@ -245,8 +253,14 @@ func (l *sessionLog) decode(line []byte, offset int64) (logEvent, string, error)
 }
 
 func (l *sessionLog) scan(ctx context.Context, start int64, visit func(logEvent, int64, int64, string) error) error {
-	reader := bufio.NewReader(io.NewSectionReader(l.File, start, l.end-start))
-	for offset := start; offset < l.end; {
+	return l.scanLines(ctx, start, l.end, func(event logEvent, offset, next int64, crc string, _ []byte) error {
+		return visit(event, offset, next, crc)
+	})
+}
+
+func (l *sessionLog) scanLines(ctx context.Context, start, end int64, visit func(logEvent, int64, int64, string, []byte) error) error {
+	reader := bufio.NewReader(io.NewSectionReader(l.readerAt(), start, end-start))
+	for offset := start; offset < end; {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -259,7 +273,7 @@ func (l *sessionLog) scan(ctx context.Context, start int64, visit func(logEvent,
 			return err
 		}
 		next := offset + int64(len(line))
-		if err := visit(event, offset, next, crc); err != nil {
+		if err := visit(event, offset, next, crc, line); err != nil {
 			return err
 		}
 		offset = next
@@ -271,16 +285,17 @@ func (l *sessionLog) eventAt(offset, end int64) (logEvent, int64, error) {
 	if offset < 0 || offset >= end {
 		return logEvent{}, 0, l.corrupt(offset, errors.New("invalid event offset"))
 	}
+	file := l.readerAt()
 	if offset > 0 {
 		var separator [1]byte
-		if _, err := l.ReadAt(separator[:], offset-1); err != nil {
+		if _, err := file.ReadAt(separator[:], offset-1); err != nil {
 			return logEvent{}, 0, l.corrupt(offset, err)
 		}
 		if separator[0] != '\n' {
 			return logEvent{}, 0, l.corrupt(offset, errors.New("event offset is not on a line boundary"))
 		}
 	}
-	reader := bufio.NewReader(io.NewSectionReader(l.File, offset, end-offset))
+	reader := bufio.NewReader(io.NewSectionReader(file, offset, end-offset))
 	line, err := reader.ReadBytes('\n')
 	if err != nil {
 		return logEvent{}, 0, l.corrupt(offset, err)
@@ -292,7 +307,7 @@ func (l *sessionLog) eventAt(offset, end int64) (logEvent, int64, error) {
 // reverseReader reuses a fixed block and reads a spanning line only after
 // finding its start. It keeps no index or maximum line length.
 type reverseReader struct {
-	file  *os.File
+	file  io.ReaderAt
 	start int64
 	used  int
 	buf   [32 * 1024]byte
@@ -344,7 +359,7 @@ func (r *reverseReader) lineBefore(end int64) ([]byte, int64, error) {
 // A negative expected ID starts from an arbitrary event boundary. All other
 // callers know the ID of the first message they should see.
 func (l *sessionLog) reverseMessages(ctx context.Context, end, expected, after int64, visit func(Record, int64, int64) bool) error {
-	reader := reverseReader{file: l.File}
+	reader := reverseReader{file: l.readerAt()}
 	for end > 0 && (expected < 0 || expected > after) {
 		if err := ctx.Err(); err != nil {
 			return err
