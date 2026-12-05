@@ -9,7 +9,9 @@
 - 可选 `env` 使用 `KEY=value`，支持行首注释、`export ` 和一层引号，不执行 shell 展开；非空进程环境变量优先。
 - 常规启动与 `starscode config validate` 补齐缺失的配置模板，并复用探测到的配置路径和已加载的 `env`。`--ephemeral` 只读加载已有配置和 `env`，缺少 `agent.local.json` 和 `agent.json` 时启动报错。
 - provider 的 `apiKey` / `headers`、MCP 的 `env` / `headers`、当前搜索后端的 `searxng_url` / `tavily_key` 支持整个值为 `{env:NAME}` 或 `{file:path}`。相对文件基于配置目录，主模型或已启用功能的引用值缺失或为空时阻止启动；其他模型记录为不可用，选择时明确报错。不支持嵌入字符串。认证头的引用值应包含完整 `Bearer ...`。
-- 修改 JSON 或密钥后重启。启动一次读取 JSON、环境和密钥引用，固定为 Engine 快照；以后首次使用其他模型也不重读文件，启动时记录的解析失败也不会重试读取。禁用的 web / MCP 不解析专用密钥引用；未知 JSON 字段仍拒绝。适配器按模型引用惰性创建。[规则和已启用技能](skills.md)在每次运行开始发现，正文按需读取。
+- 修改 JSON 或密钥后重启。启动一次读取 JSON、环境和密钥引用，固定为 Engine 快照；以后首次使用其他模型也不重读文件，启动时记录的解析失败也不会重试读取。禁用的 web / MCP 不解析专用密钥引用；未知 JSON 字段仍拒绝。适配器按模型引用惰性创建。已启用的技能在每次运行开始发现，正文按需读取。[文件技能](skills.md#文件技能)
+
+全局 `<config>` 和项目 `<workspace>/.starscode` 各可放置默认 `AGENTS.md`，并用各自的 `agents/index.json` 配置 Provider 实例、完整模型引用和任务角色的规则。规则在每次根轮或 Native 叶子调用启动时读取。[运行规则](skills.md#运行规则) · [规则索引 Schema](../../configs/agents-index.schema.json)
 
 `starscode config validate` 使用同一套启动快照规则。主模型和已启用功能依赖通过时返回成功，其他模型的不可用原因写入 stderr；这只确认本地配置解析，不验证远端认证或模型能力，也不逐个创建适配器。未使用模型的缺失凭证可以保留，但 JSON 结构错误、未知字段、非法任务角色名或模型用途槽引用格式错误仍会拒绝加载。
 

@@ -98,7 +98,7 @@ Use `starscode models` to list the configured main model, models configured for 
 
 `STARSCODE_HOME` changes the configuration directory, which holds transcripts under `sessions/`. Use `starscode sessions check` to verify them. `agent.local.json` takes precedence over `agent.json`; the two files are not merged. Start from the [configuration example](configs/agent.json.example) to use another provider or model.
 
-Put long-term preferences and work habits in the global `<config>/AGENTS.md` or the project-specific `<workspace>/.starscode/AGENTS.md`. See [runtime rules](docs/wiki/skills.md#运行规则).
+StarsCode applies up to eight levels of `AGENTS.md` rules, first under `<config>` and then under `<workspace>/.starscode`. Within each scope, the default file comes first, followed by rules for the provider instance, full model reference and task role. Higher-priority named blocks replace earlier definitions. StarsCode computes a SHA-256 hash of the final rule text for each root turn or Native child invocation. [Runtime rules](docs/wiki/skills.md#运行规则)
 
 The model gets a bounded list of skill IDs and descriptions and can load skill bodies on demand. Runtime rules and `chat.commands` templates remain available when file skills are off. See [rules, skills and templates](docs/wiki/skills.md).
 
@@ -150,7 +150,7 @@ Double-click `docs/wiki/index.html` to read the wiki offline, or run `start-wiki
 
 The internal `session.History` reads v1 sessions and lets the caller resume a legacy root by creating one v2 branch at a verified log boundary. `session.TreeLog` stores v2 events on disk or in memory with sequence-checked appends and paged snapshots. The CLI and TUI still use the v1 Store. [Session storage](docs/wiki/database.md#v1-历史与续写分支)
 
-The internal `internal/localipc` package implements bounded JSON frames, version negotiation, idempotent commands and tree subscriptions that resume through replay or a snapshot. [Local IPC protocol](docs/wiki/architecture.md#本机-ipc-线协议)
+Local IPC 1.2 uses bounded JSON frames, version negotiation, idempotent commands and tree subscriptions that resume through replay or a snapshot. Connections that negotiate `turn_rules` can page through committed rule summaries and delivery states. [Local IPC protocol](docs/wiki/architecture.md#本机-ipc-线协议)
 
 `internal/core` hosts Native turns over local IPC. Core resolves the turn selection and checks the effective tool permissions against the Driver's capabilities before opening or resuming a backend session. It opens one Engine per workspace directory on demand and holds one run lease per tree. Committed tree events advance the subscription cursor, while Native conversation history lives under `platform/v2/native-sessions/`. Core withdraws its endpoint after 60 seconds without activity and uses one three-second deadline for shutdown. [Core lifecycle](docs/wiki/architecture.md#core-生命周期)
 

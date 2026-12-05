@@ -98,7 +98,7 @@ starscode run --json "总结当前工作区的修改"
 
 通过 `STARSCODE_HOME` 可以更换配置目录。对话保存在其中的 `sessions/`，可用 `starscode sessions check` 检查文件完整性。`agent.local.json` 优先于 `agent.json`，两者不合并。其他 provider 和模型可参照[配置示例](configs/agent.json.example)填写。
 
-长期偏好和工作习惯写入全局 `<config>/AGENTS.md`，项目专用规则写入 `<workspace>/.starscode/AGENTS.md`。见[运行规则](docs/wiki/skills.md#运行规则)。
+`AGENTS.md` 运行规则分八级。先读全局 `<config>`，再读项目 `<workspace>/.starscode`，每个作用域依次应用默认文件、Provider 实例、完整模型引用和任务角色的规则。高优先级的同名块覆盖先前定义。每次根轮或 Native 叶子调用对最终规则文本计算 SHA-256。[运行规则](docs/wiki/skills.md#运行规则)
 
 模型提示词中的技能目录只列有限数量的 ID 和描述，正文按需加载。关闭文件技能后，运行规则和 `chat.commands` 模板仍可用。见[规则、技能与模板](docs/wiki/skills.md)。
 
@@ -150,7 +150,7 @@ TUI 要求输入和输出都连接到终端。脚本调用使用 `starscode run`
 
 内部 `session.History` 只读访问 v1 会话，首次续写旧根会话时在校验过的日志末端建立唯一的 v2 分支。`session.TreeLog` 支持在磁盘或内存中按预期序号追加 v2 事件，并提供快照分页。CLI 和 TUI 仍使用 v1 Store。[会话存储](docs/wiki/database.md#v1-历史与续写分支)
 
-内部 `internal/localipc` 实现了有界 JSON 帧、版本协商、幂等命令，以及通过事件补发或快照恢复树订阅的线协议。[本机 IPC 线协议](docs/wiki/architecture.md#本机-ipc-线协议)
+本机 IPC 1.2 支持有界 JSON 帧、版本协商、幂等命令，以及通过事件补发或快照恢复树订阅。协商 `turn_rules` 的连接可分页查询已提交的规则摘要和投递状态。[本机 IPC 线协议](docs/wiki/architecture.md#本机-ipc-线协议)
 
 `internal/core` 通过本机 IPC 执行 Native 轮次。打开或续接后端会话前，Core 确定轮次选择，并校验 Driver 能否落实本轮的有效工具权限。Core 按实际工作区目录装配 Engine，每棵树同时保有一份运行租约。已提交的树事件推进订阅游标，Native 对话保存在 `platform/v2/native-sessions/`。Core 连续空闲 60 秒后撤下端点，关停过程共用一次 3 秒截止时间。[Core 生命周期](docs/wiki/architecture.md#core-生命周期)
 

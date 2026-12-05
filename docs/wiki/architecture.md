@@ -77,15 +77,19 @@ providers 不依赖 tools，tools 不依赖 providerconfig。session 负责会�
 
 严格只读轮次在 `Open` 或 `Resume` 前要求 Driver 支持 `plan` 且声明 `StrictPlan`，否则返回 `strict_plan_unsupported`。其他无法落实的权限组合、所需审批桥缺席和不支持原生续接分别返回 `permission_unsupported`、`approval_unavailable` 和 `resume_unsupported`。[准入错误](../../internal/driver/selection.go)
 
+Core 在 `Open` 或 `Resume` 前按已准入的选择解析规则，将本轮不可变的 `RuleBundle` 随 `TurnSpec` 交给 Driver。Native 叶子按自己的选择解析规则，新叶子在创建会话前解析，续接时使用已绑定的模型和角色。直连 CLI 和 TUI 由 Engine 在未收到规则包时读取规则。显式传入的空包也是本轮结果。[规则读取顺序](skills.md#运行规则) · [规则包](../../internal/driver/rules.go)
+
 ## 本机 IPC 线协议
 
 每帧以 4 字节大端整数记录载荷长度，随后是 1 字节至 1 MiB 的 UTF-8 JSON 对象。`kind` 区分握手、请求、回执、快照和事件。固定字段区分大小写，事件 `payload` 保留原始 JSON 值。所有树游标在线上使用十进制字符串。[帧编解码](../../internal/localipc/frame.go)
 
-首帧 `hello` 协商版本和双方支持的能力，`hello_ack` 返回协商结果及实例 ID。当前版本为 1.1。握手及每次写帧限 5 秒，握手后读帧从首字节开始计时，空闲连接可以继续等待。[连接状态机](../../internal/localipc/protocol.go)
+首帧 `hello` 按连接协商版本和双方支持的能力，`hello_ack` 返回协商结果及实例 ID。当前版本为 1.2。握手及每次写帧限 5 秒，握手后读帧从首字节开始计时，空闲连接可以继续等待。[连接状态机](../../internal/localipc/protocol.go)
 
-`start_turn` 可带五个可选字符串 `driver`、`provider`、`model`、`mode` 和 `role`。客户端在写帧前、服务端在登记写请求前检查该连接是否协商到 1.1 且包含 `turn_selection`。未经协商使用任一新字段会返回 `unsupported_command`，显式填写默认值也适用。1.0 请求格式仍可用，新字段参与类型化参数摘要。[写请求参数](../../internal/localipc/request.go)
+`start_turn` 可带五个可选字符串 `driver`、`provider`、`model`、`mode` 和 `role`。客户端在写帧前、服务端在登记写请求前检查该连接是否协商到至少 1.1 且包含 `turn_selection`。未经协商使用任一新字段会返回 `unsupported_command`，显式填写默认值也适用。1.0 请求格式仍可用，新字段参与类型化参数摘要。[写请求参数](../../internal/localipc/request.go)
 
-请求携带实例 ID 和请求 ID。请求 ID 使用 `[A-Za-z0-9_.:-]` 中的 1 至 64 个字符。启动轮次、取消及问答回执在每代实例内按请求 ID、方法和类型化参数去重，成功与失败回执都可在同代重连后取回。每代留存最多 4096 个写请求 ID，单份留存回执最多 1 KiB（按完整帧字节计）。[请求分发](../../internal/localipc/request.go)
+请求携带实例 ID 和请求 ID。请求 ID 使用 `[A-Za-z0-9_.:-]` 中的 1 至 64 个字符。启动轮次、取消及问答回执在每代实例内按请求 ID、方法和类型化参数去重，成功与失败回执都可在同代重连后取回。每代留存最多 4096 个写请求 ID，单份留存回执最多 1 KiB（含帧长度头）。连接协商 1.2 与 `turn_rules` 后，`start_turn` 的 `rules_error` 回执带有诊断 `detail`，必要时按 UTF-8 字符边界截短，使完整帧符合此上限。[请求分发与回执](../../internal/localipc/request.go)
+
+协商 1.2 与 `turn_rules` 后，可调用同名只读方法查询已提交日志，包括冷树。请求带 `tree_id`、`run_id` 和 `after_seq`。每页返回下一条根或 Native 叶子的起始记录，含 `task_id`、`start_seq`、起始摘要 `rules`（如有记录）和截至本次查询所见树头的投递 `state`。`after_seq` 从 `"0"` 开始，后续用返回的 `start_seq` 续查，两者均为十进制字符串。相同 `task_id` 的多次调用可用 `start_seq` 区分。`[]` 表示已读完，未协商该能力时查询返回 `unsupported_command`。[查询格式](../../internal/localipc/rules.go) · [规则状态投影](../../internal/core/tree_rules.go)
 
 宿主提交树事件后提供同树、同序号的投影。订阅回执给出树头，之后按游标补发历史或发送该树头的快照，再发送连续的实时事件。每树保留最多 64 帧、4 MiB 历史，按最长合法订阅 ID 对应的完整帧计费。每连接实时队列最多 32 帧、2 MiB，另外可等待或排队发送最多 32 份控制回执。队列溢出只关闭该连接。接收端按最后完整应用的序号续订，退订回执发出后该订阅结束。[树发布与订阅](../../internal/localipc/subscription.go)
 
@@ -129,9 +133,11 @@ Engine 在各轮重建的工具注册表之间共享一份文件证明缓存。�
 
 ## 上下文与压缩
 
-普通推理请求以两条 system 消息开头。第一条按顺序包含基础指令与版本、全局和项目运行规则、有界技能目录。版本、规则、目录和目录额度相同时，第一条消息跨轮逐字节相同。第二条包含 UTC 日期、工作区、模型和模式限制。只有启用了 task 的根会话获得委派提示。
+Native 的普通推理请求以两条 system 消息开头。第一条按顺序包含基础指令与版本、原样插入的非空 `RuleBundle.Text`、有界技能目录。版本、规则、目录和目录额度相同时，第一条消息跨轮逐字节相同。第二条包含 UTC 日期、工作区、模型、模式、已设置的角色和模式限制。只有启用了 task 的根会话获得委派提示。
 
 运行开始构造这两条消息，并用于每次工具步骤、纠偏、压缩重建和超限重试。工具定义按名称排序并每轮估算一次。两条 system 消息之后依次追加旧的原生回放或文本摘要、必要的续接提示，以及按会话内 ID 增量读取的未归档记录。本地 token 估算包含原始协议状态。参阅[提示词与历史](../../internal/agent/prompt.go)和[技能目录额度](skills.md#文件技能)。
+
+Core 中的 Native 根和叶子使用非空规则包时，在首次主推理请求组装完毕、调用 Provider 前确认 `rules.applied` 回执已提交。提交未确认时停止派发。每次调用最多确认一次，回执只证明本地请求已装入规则。[请求组装](../../internal/agent/loop.go) · [规则回执](database.md#v2-树事件日志)
 
 Engine 在内存中按 Provider ID、实际模型 ID 和请求种类分别校准主对话、子对话及文本摘要。倍率初始为 1。完整终态提供正的输入用量时，用 `PromptTokens()` 除以本次实际发送的估算量，将结果限制在 1 到 2 后以精确分数替换倍率。`PromptTokens()` 汇总未缓存输入、缓存读取和缓存写入。主对话及子对话的估算包含打包后的消息和工具定义，文本摘要估算最终两条消息。原生压缩的用量只用于上报。见[用量校准](../../internal/agent/context_budget.go)。
 

@@ -61,6 +61,14 @@ Core 在 `run.started` 和 Native 叶子的 `driver.event`（`event.type` 为 `t
 
 早期 Core（M1.3）记录可以整体缺少 `selection`。状态查询可直接重放旧树日志，首次实际续接从同工作区的 Native 私有根会话读取已存模式、模型和角色，并在新提交的 `run.started` 补齐选择。[旧根续接](../../internal/core/turn.go)
 
+当前 `run.started` 和 Native 叶子 `driver.event`（`task_start`）在 `selection` 旁保存 `rules` 摘要，上限 64 KiB。`sources` 按层级记录 `level`、作用域内相对路径 `file`、合并后码点数 `merged_runes` 和保留码点数 `kept_runes`。`overrides` 按覆盖顺序记录 `name`、`from`、`to`、`cleared`。`truncated` 标记是否截断，`bytes` 和 `sha256` 取自最终规则文本，`delivery` 记录 `method` 与 `state`。树日志中的规则摘要只含这些字段。[摘要结构](../../internal/driver/rules.go)
+
+Native 的初始 `delivery.method` 为 `native_system_prompt`。非空规则包的初始状态为 `prepared`，空包为 `empty`。`rules.applied` 回执记录 `run_id`、`task_id`、`start_seq` 和 `sha256`。提交后，`turn_rules` 将该次起始记录的顶层 `state` 投影为 `applied`，摘要仍反映起始时的 `delivery`。[查询与回执校验](../../internal/core/tree_rules.go)
+
+M1.3 的历史起始记录可同时缺少 `selection` 和 `rules`，M2.1 的历史记录带 `selection` 但没有 `rules`。两类记录均可冷重放，`turn_rules` 返回 `unrecorded` 状态。从首个带规则摘要的根轮起，根及其 Native 叶子的每条起始记录都须带完整摘要。
+
+冷重放从已提交日志验证 CRC32C。Core 在提交和重放时共用校验，检查摘要字段、层级与覆盖链、码点预算、截断标记、字节数和哈希格式，并将回执与当次起始事件的运行、节点、序号和哈希核对。摘要残缺、格式回退及错绑或重复回执均返回 `storage_error`。历史校验只使用当时已提交的记录。[树记录重放](../../internal/core/tree.go)
+
 ## v1 历史与续写分支
 
 内部 `session.History` 在打开时只解析路径。`ListV1` 按工作区列出最多 200 条根会话，按更新时间倒序排列，同一时间按原 ID 升序。`ReadV1` 从权威日志还原会话、摘要、回放和全部消息，也可浏览子会话或按锚点读取冻结前缀。`NewMemoryHistory` 复制调用方提供的 v1 文件字节，并在内存中读历史和追加 v2 事件。源码见[历史读取](../../internal/session/v1_history.go)。

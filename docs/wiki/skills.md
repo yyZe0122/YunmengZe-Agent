@@ -4,9 +4,15 @@
 
 ## 运行规则
 
-把通用偏好和工作习惯写入 `<config>/AGENTS.md`，把项目专用规则写入 `<workspace>/.starscode/AGENTS.md`。每次运行开始按此顺序读取两份文件，每份读取最多 128 KiB、注入最多 8000 字符。`starscode` 只自动创建缺失的 `<config>/AGENTS.md`。仓库根目录的 `AGENTS.md` 不会自动加载。
+每次根轮或 Native 叶子调用启动时，先读全局 `<config>`，再读项目 `<workspace>/.starscode`。每个作用域依次应用默认 `AGENTS.md`、Provider 实例、完整模型引用和任务角色的规则，共八级，从低到高。项目默认级高于全局角色级。`<workspace>/AGENTS.md` 和父目录中的规则文件均不参与发现。
 
-启动准备时，已有的 `<config>/AGENTS.md` 为目录、符号链接等非普通文件会报错并中止启动。每轮读取时，非普通文件、直接符号链接、越界路径、读取或指令扫描失败的规则会被跳过。规则不改变 plan 的工具限制。
+同一作用域的 `agents/index.json` 用 `provider`、`model`、`role` 三个可选对象映射选择值，按键精确匹配并区分大小写。映射值是符合 `^rule-[a-z0-9][a-z0-9_-]{0,47}$` 的目录别名。例如在 `model` 下配置 `"router/vendor/chat": "rule-vendor-chat"`，匹配完整模型引用后读取同一作用域的 `agents/rule-vendor-chat/AGENTS.md`。缺少默认文件、索引或匹配项时跳过对应层级。初始化配置时会补齐缺失的 `<config>/AGENTS.md`。[索引 Schema](../../configs/agents-index.schema.json) · [索引示例](../../configs/agents-index.json.example)
+
+用独立行 `<!-- starscode:block <name> -->` 和 `<!-- starscode:end -->` 定义具名块。名称匹配 `^[a-z][a-z0-9_-]{0,63}$`。高优先级的同名块会覆盖低级定义，空白块会清除先前定义。普通行和胜出块的正文保留原顺序和位置。
+
+覆盖完成后，八级正文合计最多保留 16,000 个 Unicode 码点。超额时从高优先级开始保留各来源的正文前缀，输出仍按低到高排列。每次根轮或叶子调用对最终规则文本的 UTF-8 字节计算 SHA-256，包含规则前言和层级标题。空规则包取空串哈希。规则用于提示，工具权限由轮次准入和工具注册表约束。[轮次准入](architecture.md#driver-生命周期与轮次准入)
+
+索引和单份 Markdown 各限 128 KiB，须为有效 UTF-8。索引格式错误、命中目标缺失或不可读、规则路径含符号链接或重定向、块标记无效或指令扫描拒收时，以 `rules_error` 阻断当前根轮或叶子调用。诊断包含规则层级、相对路径、原因和可用行号。
 
 ## 文件技能
 
