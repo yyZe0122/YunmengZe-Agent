@@ -10,7 +10,6 @@ const (
 	Filename       = "agent.json"
 	LocalFilename  = "agent.local.json"
 	AgentsFilename = "AGENTS.md"
-	MaxAgentsRunes = 8000
 
 	ProtocolOpenAIChat        = "openai-chat"
 	ProtocolOpenAIResponses   = "openai-responses"

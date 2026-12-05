@@ -11,8 +11,9 @@ import (
 
 const (
 	ProtocolMajor     = 1
-	ProtocolMinor     = 1
+	ProtocolMinor     = 2
 	TurnSelection     = "turn_selection"
+	TurnRules         = "turn_rules"
 	frameTimeout      = 5 * time.Second
 	maxControlReplies = 32
 )
@@ -34,6 +35,10 @@ type HelloAck struct {
 
 func (h HelloAck) supportsTurnSelection() bool {
 	return h.Minor >= 1 && slices.Contains(h.Capabilities, TurnSelection)
+}
+
+func (h HelloAck) supportsTurnRules() bool {
+	return h.Minor >= 2 && slices.Contains(h.Capabilities, TurnRules)
 }
 
 func (Hello) frameKind() string    { return "hello" }
@@ -123,6 +128,7 @@ type Server struct {
 	instanceID   string
 	capabilities []string
 	host         Host
+	rules        turnRulesHost
 	now          func() time.Time
 
 	writeMu sync.Mutex
@@ -141,6 +147,10 @@ func NewServer(instanceID string, capabilities []string, host Host) (*Server, er
 		return nil, err
 	}
 	capabilities = sortedCapabilities(capabilities)
+	rules, hasRules := host.(turnRulesHost)
+	if slices.Contains(capabilities, TurnRules) && !hasRules {
+		return nil, errors.New("localipc: turn_rules requires a rules query host")
+	}
 	// The host's advertised set must fit even when the peer offers all of it.
 	if _, err := EncodeFrame(HelloAck{
 		Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: capabilities, InstanceID: instanceID,
@@ -148,7 +158,7 @@ func NewServer(instanceID string, capabilities []string, host Host) (*Server, er
 		return nil, err
 	}
 	return &Server{
-		instanceID: instanceID, capabilities: capabilities, host: host, now: time.Now,
+		instanceID: instanceID, capabilities: capabilities, host: host, rules: rules, now: time.Now,
 		writes: make(map[string]*receipt),
 	}, nil
 }
@@ -203,7 +213,7 @@ func (s *Server) Serve(conn net.Conn) error {
 		return err
 	}
 	c := &serverConn{
-		server: s, wire: wire, selection: ack.supportsTurnSelection(),
+		server: s, wire: wire, selection: ack.supportsTurnSelection(), rules: ack.supportsTurnRules(),
 		subscriptions: make(map[string]*tree), requests: make(map[string]localReceipt),
 		wake: make(chan struct{}, 1), done: make(chan struct{}),
 	}
@@ -229,9 +239,9 @@ func (s *Server) handshake(wire frameConn) (HelloAck, error) {
 			Capabilities: intersectCapabilities(s.capabilities, hello.Capabilities),
 			InstanceID:   s.instanceID,
 		}
-		if ack.Minor < 1 {
-			ack.Capabilities = slices.DeleteFunc(ack.Capabilities, func(name string) bool { return name == TurnSelection })
-		}
+		ack.Capabilities = slices.DeleteFunc(ack.Capabilities, func(name string) bool {
+			return name == TurnSelection && ack.Minor < 1 || name == TurnRules && ack.Minor < 2
+		})
 		return ack, wire.write(fixedFrame(ack), deadline)
 	}
 }
@@ -260,6 +270,7 @@ type serverConn struct {
 	server    *Server
 	wire      frameConn
 	selection bool
+	rules     bool
 
 	// Only the reader changes the connection's subscription and request maps.
 	subscriptions map[string]*tree
@@ -304,8 +315,10 @@ func (c *serverConn) serveReady() error {
 		select {
 		case <-c.done:
 		default:
-			c.dispatch(req)
-			continue
+			if err := c.dispatch(req); err == nil {
+				continue
+			}
+			c.reject()
 		}
 		break
 	}
@@ -317,38 +330,56 @@ func (c *serverConn) serveReady() error {
 	return c.endErr
 }
 
-func (c *serverConn) dispatch(req Request) {
+func (c *serverConn) dispatch(req Request) error {
+	if req.Method == TurnRules && c.rules {
+		params, err := decodeTurnRulesParams(req.Params.(object))
+		if err != nil {
+			return err
+		}
+		req.Params = params
+	}
 	if req.InstanceID != c.server.instanceID {
 		c.reply(errorReply(req.RequestID, "instance_changed"))
-		return
+		return nil
 	}
 	switch req.Method {
 	case methodPing:
 		c.reply(fixedFrame(Result{RequestID: req.RequestID, Value: Empty{}}))
 	case methodStatus:
-		r := &receipt{done: make(chan struct{})}
-		if c.waitReply(r) {
-			go func() {
-				value, err := c.server.host.Status(req.Params.(RunParams))
-				r.bytes = encodeReply(req.RequestID, value, err, MaxPayloadBytes+frameHeaderSize)
-				close(r.done)
-			}()
+		c.readCommand(req.RequestID, func() (any, error) { return c.server.host.Status(req.Params.(RunParams)) })
+	case TurnRules:
+		if !c.rules {
+			c.reply(errorReply(req.RequestID, "unsupported_command"))
+			return nil
 		}
+		c.readCommand(req.RequestID, func() (any, error) { return c.server.rules.TurnRules(req.Params.(TurnRulesParams)) })
 	case methodStartTurn, methodCancelRun, methodApproval, methodQuestion:
 		if p, ok := req.Params.(StartTurnParams); ok && p.hasSelection() && !c.selection {
 			c.reply(errorReply(req.RequestID, "unsupported_command"))
-			return
+			return nil
 		}
 		r, code := c.server.registerWrite(req)
 		if code != "" {
 			c.reply(errorReply(req.RequestID, code))
-			return
+			return nil
 		}
 		c.waitReply(r)
 	case methodSubscribe, methodUnsubscribe:
 		c.dispatchSubscription(req)
 	default:
 		c.reply(errorReply(req.RequestID, "unsupported_command"))
+	}
+	return nil
+}
+
+func (c *serverConn) readCommand(id string, run func() (any, error)) {
+	r := &receipt{done: make(chan struct{})}
+	if c.waitReply(r) {
+		go func() {
+			value, err := run()
+			r.bytes, r.detailedBytes = encodeReply(id, value, err, MaxPayloadBytes+frameHeaderSize)
+			close(r.done)
+		}()
 	}
 }
 
@@ -412,12 +443,12 @@ func (c *serverConn) waitReply(r *receipt) bool {
 	}
 	select {
 	case <-r.done:
-		c.enqueueReserved(r.bytes)
+		c.enqueueReserved(r)
 	default:
 		go func() {
 			select {
 			case <-r.done:
-				c.enqueueReserved(r.bytes)
+				c.enqueueReserved(r)
 			case <-c.done:
 			}
 		}()
@@ -425,7 +456,11 @@ func (c *serverConn) waitReply(r *receipt) bool {
 	return true
 }
 
-func (c *serverConn) enqueueReserved(raw []byte) {
+func (c *serverConn) enqueueReserved(r *receipt) {
+	raw := r.bytes
+	if c.rules && len(r.detailedBytes) != 0 {
+		raw = r.detailedBytes
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.endErr == nil && !c.rejecting {
@@ -607,6 +642,9 @@ func (c *Client) Negotiated() HelloAck {
 }
 
 func (c *Client) Send(id, method string, params any) error {
+	if method == TurnRules && !c.ack.supportsTurnRules() {
+		return Error{RequestID: id, Code: "unsupported_command"}
+	}
 	if method == methodStartTurn && !c.ack.supportsTurnSelection() {
 		if err := checkTypedRequestParams(params, func(p StartTurnParams) error {
 			if p.hasSelection() {

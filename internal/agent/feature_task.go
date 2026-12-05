@@ -54,6 +54,10 @@ func (e *Engine) registerTask(r *tools.Registry, s session.Session, options RunO
 		if err != nil {
 			return nil, err
 		}
+		rules, err := providerconfig.ResolveRules(e.ConfigDir, s.Workspace, selection)
+		if err != nil {
+			return nil, err
+		}
 		if a.ID == "" {
 			child, err := e.store.Create(ctx, session.Session{ParentID: s.ID, Kind: selection.Role, Workspace: s.Workspace, Mode: session.Mode(selection.Mode), Model: selection.Model})
 			if err != nil {
@@ -64,14 +68,15 @@ func (e *Engine) registerTask(r *tools.Registry, s session.Session, options RunO
 		id := selection.BackendRef
 		childOptions := RunOptions{
 			Selection: &selection,
+			Rules:     &rules,
 			Emit:      func(event Event) { event.TaskID = id; options.emit(event) },
-			taskStart: func() error {
+			taskStart: func() (driver.RuleReceipt, error) {
 				event := Event{Type: "task_start", TaskID: id, Text: selection.Role}
 				if options.Tasks.Start != nil {
-					return options.Tasks.Start(event, selection)
+					return options.Tasks.Start(event, selection, rules.Summary())
 				}
 				options.emit(event)
-				return nil
+				return nil, nil
 			},
 			taskEnd: func(err error) {
 				status := "completed"

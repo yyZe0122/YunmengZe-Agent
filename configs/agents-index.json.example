@@ -1,0 +1,12 @@
+{
+  "provider": {
+    "router": "rule-router"
+  },
+  "model": {
+    "router/vendor/chat": "rule-vendor-chat",
+    "router/vendor/Chat": "rule-vendor-chat-alt"
+  },
+  "role": {
+    "reviewer": "rule-review"
+  }
+}

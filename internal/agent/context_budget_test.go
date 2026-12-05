@@ -169,7 +169,7 @@ func TestRunUsesExactCalibratedBudget(t *testing.T) {
 	b.config.ContextWindow, b.config.MaxTokens = contextWindow, output
 	engine, s := newMemoryTestEngine(t, b)
 	catalog, _ := engine.Skills(s.Workspace)
-	fixed := contextpack.EstimateMessages(engine.systemMessages(s, catalog, 0)) + contextpack.PerMessageOverhead
+	fixed := contextpack.EstimateMessages(engine.systemMessages(s, catalog, 0, "")) + contextpack.PerMessageOverhead
 	toolTokens := compactionTestToolTokens(engine, s)
 	input := strings.Repeat("x", int(4*(estimate-toolTokens-fixed)))
 	if answer, err := engine.Run(t.Context(), s.ID, input, RunOptions{}); err != nil || answer != "calibrated" {
@@ -407,7 +407,7 @@ func TestRunEstimatesToolsOnceAcrossStepsAndSteering(t *testing.T) {
 	s.Mode = session.Plan
 	catalog, _ := engine.Skills(s.Workspace)
 	planDefs := engine.registry(s, options, catalog, nil).Definitions(tools.Env{Workspace: s.Workspace, SessionID: s.ID, ReadOnly: true})
-	fixed := contextpack.EstimateMessages(engine.systemMessages(s, catalog, 0)) + contextpack.PerMessageOverhead
+	fixed := contextpack.EstimateMessages(engine.systemMessages(s, catalog, 0, "")) + contextpack.PerMessageOverhead
 	input := strings.Repeat("x", int(4*(usable-contextpack.EstimateTools(planDefs)-fixed)))
 	if _, err := engine.Run(t.Context(), s.ID, input, options); err != nil || calls != 4 {
 		t.Fatalf("plan Run at the exact budget = %v, total calls = %d", err, calls)

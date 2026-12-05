@@ -21,8 +21,9 @@ type TurnRequest struct {
 }
 
 type TurnOptions struct {
-	Emit  func(Event)
-	Tasks TaskHooks
+	Emit         func(Event)
+	Tasks        TaskHooks
+	RulesApplied RuleReceipt
 }
 
 type TurnRunner interface {
@@ -40,6 +41,7 @@ type TurnSpec struct {
 	Workspace string
 	Selection Selection
 	ModelID   string // provider wire ID, independent of Selection.Model
+	Rules     RuleBundle
 }
 
 // Handle is owned by the caller. Ref is a non-sensitive continuation ID.
@@ -53,5 +55,5 @@ type Handle interface {
 // before the synchronous Native task runs.
 type TaskHooks struct {
 	Lookup func(taskID string) (Selection, bool)
-	Start  func(Event, Selection) error
+	Start  func(Event, Selection, RuleSummary) (RuleReceipt, error)
 }

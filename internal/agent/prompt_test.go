@@ -187,7 +187,7 @@ func TestSystemMessagesLimitDelegationHintToEnabledRoot(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			e := Engine{Config: providerconfig.ChatConfig{Task: &providerconfig.ChatFeatureConfig{Enabled: &test.enabled}}}
-			messages := e.systemMessages(session.Session{Mode: session.Plan, ParentID: test.parent, Model: "test/plan"}, &skillcatalog.Catalog{}, 0)
+			messages := e.systemMessages(session.Session{Mode: session.Plan, ParentID: test.parent, Model: "test/plan"}, &skillcatalog.Catalog{}, 0, "")
 			if strings.Contains(messages[1].Content, "Use task only") != (test.enabled && test.parent == "") ||
 				!strings.Contains(messages[1].Content, "Mode: plan.\nPlan mode is read-only.") {
 				t.Fatalf("unexpected plan runtime prompt: %q", messages[1].Content)

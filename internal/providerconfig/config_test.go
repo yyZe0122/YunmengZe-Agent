@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/modelcatalog"
 )
 
@@ -153,8 +154,8 @@ func TestConfigDirectoryPreservesTrailingSpace(t *testing.T) {
 				t.Fatalf("literal env filename = %q, %v", os.Getenv(key), err)
 			}
 			want := AgentsPreamble + "\n\n### global\nUse literal global rules.\n\n### project\nUse literal project rules."
-			if got := OverlayAgents(literal, literal); got != want {
-				t.Fatalf("literal overlay = %q", got)
+			if got, err := ResolveRules(literal, literal, driver.Selection{Driver: driver.NativeID}); err != nil || got.Text != want {
+				t.Fatalf("literal overlay = %q, %v", got.Text, err)
 			}
 			for _, file := range []string{EnvFilename, AgentsFilename} {
 				if err := os.Remove(filepath.Join(literal, file)); err != nil {

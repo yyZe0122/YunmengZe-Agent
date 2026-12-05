@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"regexp"
+	"unicode/utf8"
 )
 
 const (
@@ -26,8 +27,8 @@ var tokenPattern = regexp.MustCompile("^[a-z][a-z0-9_.-]*$")
 // When encoding a Request, implemented methods require their corresponding
 // parameter struct or a non-nil pointer to it. Reserved and unknown methods
 // require a JSON object as json.RawMessage or a non-nil *json.RawMessage.
-// Decoding returns the corresponding parameter value for implemented methods
-// and a json.RawMessage for reserved and unknown methods.
+// Decoding returns typed parameters, except for turn_rules (validated after
+// capability negotiation) and reserved or unknown methods (json.RawMessage).
 type Request struct {
 	InstanceID string `json:"instance_id"`
 	RequestID  string `json:"request_id"`
@@ -36,7 +37,7 @@ type Request struct {
 }
 
 // For encoding, Result.Value accepts Empty, StatusResult, StartTurnResult,
-// SubscribeResult or non-nil pointers to those types. Decoding returns a value.
+// SubscribeResult, TurnRulesResult or non-nil pointers to those types.
 type Result struct {
 	RequestID string `json:"request_id"`
 	Value     any    `json:"value"`
@@ -46,12 +47,18 @@ type Error struct {
 	RequestID      string  `json:"request_id,omitempty"`
 	Code           string  `json:"code"`
 	SupportedMajor *uint32 `json:"supported_major,omitempty"`
+	Detail         string  `json:"detail,omitempty"`
 }
 
 func (Request) frameKind() string { return "request" }
 func (Result) frameKind() string  { return "result" }
 func (Error) frameKind() string   { return "error" }
-func (e Error) Error() string     { return "localipc: " + e.Code }
+func (e Error) Error() string {
+	if e.Detail != "" {
+		return "localipc: " + e.Code + ": " + e.Detail
+	}
+	return "localipc: " + e.Code
+}
 
 // Empty is the parameter type for ping and the result of commands with no
 // return fields.
@@ -132,6 +139,12 @@ type CommandError string
 
 func (e CommandError) Error() string { return string(e) }
 
+// DetailedError explicitly supplies a diagnostic safe to send to a peer.
+type DetailedError interface {
+	error
+	CommandDetail() string
+}
+
 func decodeRequest(o object) (Frame, error) {
 	var req Request
 	var raw json.RawMessage
@@ -169,6 +182,8 @@ func decodeParams(method string, o object, raw json.RawMessage) (any, error) {
 			return nil, err
 		}
 		return p, checkTreeID(p.TreeID)
+	case TurnRules:
+		return o, nil
 	case methodStartTurn:
 		var p StartTurnParams
 		err := o.decode(map[string]any{"workspace": &p.Workspace, "input": &p.Input},
@@ -216,6 +231,26 @@ func decodeParams(method string, o object, raw json.RawMessage) (any, error) {
 	}
 }
 
+func decodeTurnRulesParams(o object) (TurnRulesParams, error) {
+	var p TurnRulesParams
+	if err := o.decode(map[string]any{
+		"tree_id": &p.TreeID, "run_id": &p.RunID, "after_seq": (*wireSequence)(&p.AfterSeq),
+	}, nil); err != nil {
+		return TurnRulesParams{}, err
+	}
+	return p, checkTurnRulesParams(p)
+}
+
+func checkTurnRulesParams(p TurnRulesParams) error {
+	if !hexIDPattern.MatchString(p.RunID) {
+		return errors.New("localipc: invalid run_id")
+	}
+	if p.AfterSeq < 0 {
+		return errors.New("localipc: expected unsigned decimal sequence")
+	}
+	return checkTreeID(p.TreeID)
+}
+
 func checkTreeID(id string) error {
 	if !hexIDPattern.MatchString(id) {
 		return errors.New("localipc: invalid tree_id")
@@ -231,6 +266,17 @@ func decodeResult(o object) (Frame, error) {
 	}
 	if !validRequestID(result.RequestID) {
 		return nil, errors.New("localipc: invalid request_id")
+	}
+	if raw[0] == '[' {
+		var rules TurnRulesResult
+		if err := json.Unmarshal(raw, &rules); err != nil {
+			return nil, err
+		}
+		if len(rules) > 1 {
+			return nil, errors.New("localipc: expected at most one turn rules record")
+		}
+		result.Value = rules
+		return result, nil
 	}
 	value, err := parseObject(raw)
 	if err != nil {
@@ -270,14 +316,18 @@ func decodeResult(o object) (Frame, error) {
 func decodeError(o object) (Frame, error) {
 	var frame Error
 	_, hasRequestID := o["request_id"]
+	_, hasDetail := o["detail"]
 	err := o.decode(map[string]any{"code": &frame.Code}, map[string]any{
-		"request_id": &frame.RequestID, "supported_major": &frame.SupportedMajor,
+		"request_id": &frame.RequestID, "supported_major": &frame.SupportedMajor, "detail": &frame.Detail,
 	})
 	if err != nil {
 		return nil, err
 	}
 	if !tokenPattern.MatchString(frame.Code) || (hasRequestID && !validRequestID(frame.RequestID)) {
 		return nil, errors.New("localipc: invalid error code or request_id")
+	}
+	if hasDetail && (!hasRequestID || frame.Detail == "") {
+		return nil, errors.New("localipc: nonempty detail is allowed only on command errors")
 	}
 	if frame.Code == "version_mismatch" {
 		if hasRequestID || frame.SupportedMajor == nil {
@@ -307,9 +357,10 @@ func signature(req Request) requestSignature {
 }
 
 type receipt struct {
-	signature requestSignature
-	done      chan struct{}
-	bytes     []byte // immutable once done closes
+	signature     requestSignature
+	done          chan struct{}
+	bytes         []byte // both encodings are immutable once done closes
+	detailedBytes []byte
 }
 
 // WaitWrites waits for every write registered at the time of the call. A
@@ -355,7 +406,7 @@ func (s *Server) registerWrite(req Request) (*receipt, string) {
 
 	go func() {
 		value, err := executeWrite(s.host, req)
-		r.bytes = encodeReply(req.RequestID, value, err, maxReceiptBytes)
+		r.bytes, r.detailedBytes = encodeReply(req.RequestID, value, err, maxReceiptBytes)
 		close(r.done)
 	}()
 	return r, ""
@@ -376,23 +427,55 @@ func executeWrite(host Host, req Request) (any, error) {
 	}
 }
 
-func encodeReply(id string, value any, err error, maxFrameBytes int) []byte {
+func encodeReply(id string, value any, err error, maxFrameBytes int) (legacy, detailed []byte) {
 	var frame Frame = Result{RequestID: id, Value: value}
 	var commandErr CommandError
 	switch {
 	case errors.As(err, &commandErr) && tokenPattern.MatchString(string(commandErr)):
 		frame = Error{RequestID: id, Code: string(commandErr)}
 	case err != nil:
-		return errorReply(id, "command_failed")
+		return errorReply(id, "command_failed"), nil
 	}
 	encoded, encodeErr := EncodeFrame(frame)
 	if errors.Is(encodeErr, ErrFrameSize) || len(encoded) > maxFrameBytes {
-		return errorReply(id, "receipt_too_large")
+		return errorReply(id, "receipt_too_large"), nil
 	}
 	if encodeErr != nil {
-		return errorReply(id, "invalid_result")
+		return errorReply(id, "invalid_result"), nil
 	}
-	return encoded
+	if commandFrame, ok := frame.(Error); ok {
+		var diagnostic DetailedError
+		if errors.As(err, &diagnostic) {
+			detailed = encodeDetailedReply(commandFrame, diagnostic.CommandDetail(), maxFrameBytes)
+		}
+	}
+	return encoded, detailed
+}
+
+func encodeDetailedReply(frame Error, detail string, maxFrameBytes int) []byte {
+	if detail == "" || !utf8.ValidString(detail) {
+		return nil
+	}
+	// Try the whole detail first, then use encoded sizes to account for JSON escaping.
+	size := min(len(detail), maxFrameBytes)
+	var best []byte
+	for low, high := 1, size; low <= high; size = low + (high-low)/2 {
+		end := size
+		for end < len(detail) && !utf8.RuneStart(detail[end]) {
+			end--
+		}
+		frame.Detail = detail[:end]
+		raw, err := EncodeFrame(frame)
+		if err != nil || len(raw) > maxFrameBytes {
+			high = size - 1
+			continue
+		}
+		if end != 0 {
+			best = raw
+		}
+		low = size + 1
+	}
+	return best
 }
 
 func errorReply(id, code string) []byte {

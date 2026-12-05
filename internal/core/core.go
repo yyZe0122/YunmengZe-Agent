@@ -125,7 +125,7 @@ func start(ctx context.Context, configDir string, options startOptions) (*Core, 
 		factory: options.factory, drivers: drivers, idleFor: options.idleFor, done: make(chan struct{}),
 		conns: make(map[net.Conn]struct{}), trees: make(map[string]*turnTree),
 	}
-	c.server, err = localipc.NewServer(c.instance, []string{"tree", localipc.TurnSelection}, c)
+	c.server, err = localipc.NewServer(c.instance, []string{"tree", localipc.TurnSelection, localipc.TurnRules}, c)
 	if err != nil {
 		_ = listener.Close()
 		return nil, err

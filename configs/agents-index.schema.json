@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "StarsCode AGENTS rule index",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "provider": {
+      "description": "Exact provider instance names.",
+      "$ref": "#/$defs/ruleMap"
+    },
+    "model": {
+      "description": "Exact full model references, including the provider and any further slashes.",
+      "$ref": "#/$defs/ruleMap"
+    },
+    "role": {
+      "description": "Exact task role names.",
+      "$ref": "#/$defs/ruleMap"
+    }
+  },
+  "$defs": {
+    "ruleMap": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "description": "Directory containing AGENTS.md under the same agents directory.",
+        "pattern": "^rule-[a-z0-9][a-z0-9_-]{0,47}$",
+        "maxLength": 53
+      }
+    }
+  }
+}

@@ -73,8 +73,24 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 	if err != nil {
 		return "", err
 	}
+	rules := options.Rules
+	if rules == nil {
+		role := s.Kind
+		if role == "" {
+			role = driver.RoleGeneral
+		}
+		resolved, err := providerconfig.ResolveRules(e.ConfigDir, s.Workspace, driver.Selection{
+			Driver: driver.NativeID, Provider: b.config.ProviderID, Model: b.config.SelectionRef, Role: role,
+		})
+		if err != nil {
+			return "", err
+		}
+		rules = &resolved
+	}
+	confirmRules := options.RulesApplied
 	if options.taskStart != nil {
-		if err := options.taskStart(); err != nil {
+		confirmRules, err = options.taskStart()
+		if err != nil {
 			return "", err
 		}
 		startedTask = true
@@ -101,7 +117,7 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 	defs := registry.Definitions(env)
 	toolTokens := contextpack.EstimateTools(defs)
 	inputWindow := contextpack.UsableWindow(b.config.ContextWindow, b.config.MaxTokens, 0)
-	system := e.systemMessages(s, catalog, skillCatalogBudget(inputWindow, toolTokens))
+	system := e.systemMessages(s, catalog, skillCatalogBudget(inputWindow, toolTokens), rules.Text)
 	key := calibrationKey{b.config.ProviderID, b.config.ModelID, requestMain}
 	if env.Child {
 		key.kind = requestChild
@@ -195,9 +211,19 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 		if err := budget.claim(ctx); err != nil {
 			return last, err
 		}
-		response, partial, streamErr := e.stream(ctx, b, providerapi.CompletionRequest{
+		request := providerapi.CompletionRequest{
 			Model: b.config.ModelID, Messages: packed.Messages, Tools: defs, MaxOutputTokens: b.config.MaxTokens,
-		}, options)
+		}
+		if confirmRules != nil && rules.Text != "" {
+			if err := runExpiry(ctx); err != nil {
+				return last, err
+			}
+			if err := confirmRules(rules.SHA256()); err != nil {
+				return last, err
+			}
+			confirmRules = nil
+		}
+		response, partial, streamErr := e.stream(ctx, b, request, options)
 		if streamErr != nil {
 			if partial.Content == "" && partial.Thinking == "" && !overflowAttempted && e.Config.CompactionEnabled() && providerapi.IsContextOverflow(streamErr) && !runExpired(ctx) {
 				overflowAttempted = true

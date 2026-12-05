@@ -14,6 +14,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/agent"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 )
 
@@ -356,7 +357,7 @@ func TestTreeViewReplayAndSlowSubscriber(t *testing.T) {
 		}
 		run := <-calls
 		p := localipc.RunParams{TreeID: start.TreeID, RunID: start.RunID}
-		slow, healthy := connectTest(t, l), connectTest(t, l)
+		slow, healthy := versionedPeer(t, l, 0, "tree"), versionedPeer(t, l, 1, "tree")
 		for _, peer := range []*localipc.Client{slow, healthy} {
 			if got := subscribeWire(t, peer, "stream", start.TreeID, 1); got != (localipc.SubscribeResult{Mode: "replay", HeadSeq: 1}) {
 				t.Fatalf("initial subscription = %+v", got)
@@ -375,10 +376,15 @@ func TestTreeViewReplayAndSlowSubscriber(t *testing.T) {
 		}
 		for idx, original := range output {
 			if original.Type == "task_start" {
-				if err := run.tasks.Start(original, driver.Selection{
+				selection := driver.Selection{
 					Driver: driver.NativeID, Provider: "test", Model: "test/model", Role: driver.RoleGeneral,
 					RequestedMode: driver.Agent, Mode: driver.Agent, Permission: driver.FileWrite | driver.Shell, BackendRef: childID,
-				}); err != nil {
+				}
+				bundle, err := providerconfig.ResolveRules(config, dir, selection)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := run.tasks.Start(original, selection, bundle.Summary()); err != nil {
 					t.Fatal(err)
 				}
 			} else {
@@ -413,6 +419,11 @@ func TestTreeViewReplayAndSlowSubscriber(t *testing.T) {
 			TaskID: start.TreeID, Text: "root-" + strings.Repeat("界", (partialTextLimit-len("root-"))/3), Truncated: true,
 		}) {
 			t.Fatalf("bounded root text: task=%q length=%d truncated=%v", got.TaskID, len(got.Text), got.Truncated)
+		}
+		rootRules, childRules := queryRules(t, c, start, 0), queryRules(t, c, start, 1)
+		if len(rootRules) != 1 || rootRules[0].StartSeq != 1 || rootRules[0].State != driver.RulesEmpty ||
+			len(childRules) != 1 || childRules[0].StartSeq != 3 || childRules[0].TaskID != childID || childRules[0].State != driver.RulesEmpty {
+			t.Fatalf("rules after subscription eviction: root=%+v leaf=%+v", rootRules, childRules)
 		}
 		if got := snapshot.View.PartialText[1]; got != (localipc.PartialText{TaskID: childID, Text: "child text"}) {
 			t.Fatalf("child text = %+v", got)

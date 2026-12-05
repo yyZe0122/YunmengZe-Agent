@@ -41,7 +41,7 @@ func (d Driver) Open(ctx context.Context, spec driver.TurnSpec) (driver.Handle, 
 	if err != nil {
 		return nil, err
 	}
-	return d.handle(ref, spec.Selection), nil
+	return d.handle(ref, spec), nil
 }
 
 func (d Driver) Resume(ctx context.Context, ref string, spec driver.TurnSpec) (driver.Handle, error) {
@@ -50,23 +50,26 @@ func (d Driver) Resume(ctx context.Context, ref string, spec driver.TurnSpec) (d
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return d.handle(ref, spec.Selection), nil
+	return d.handle(ref, spec), nil
 }
 
-func (d Driver) handle(ref string, selection driver.Selection) turnHandle {
-	selection.BackendRef = ref
-	return turnHandle{engine: d.engine, selection: selection}
+func (d Driver) handle(ref string, spec driver.TurnSpec) turnHandle {
+	spec.Selection.BackendRef = ref
+	return turnHandle{engine: d.engine, selection: spec.Selection, rules: spec.Rules}
 }
 
 type turnHandle struct {
 	engine    Engine
 	selection driver.Selection
+	rules     driver.RuleBundle
 }
 
 func (h turnHandle) Ref() string { return h.selection.BackendRef }
 
 func (h turnHandle) RunTurn(ctx context.Context, input string, opts driver.TurnOptions) (string, error) {
-	return h.engine.Run(ctx, h.Ref(), input, agent.RunOptions{Emit: opts.Emit, Selection: &h.selection, Tasks: opts.Tasks})
+	return h.engine.Run(ctx, h.Ref(), input, agent.RunOptions{
+		Emit: opts.Emit, Selection: &h.selection, Tasks: opts.Tasks, Rules: &h.rules, RulesApplied: opts.RulesApplied,
+	})
 }
 
 // Close releases the turn handle. Core owns the shared workspace Engine.

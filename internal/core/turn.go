@@ -66,6 +66,7 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (localipc.StartTurnRes
 		treeID    string
 		handle    driver.Handle
 		selection driver.Selection
+		rules     rulesRecord
 		accepted  bool
 	)
 	defer func() {
@@ -89,6 +90,7 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (localipc.StartTurnRes
 			return noRun, err
 		}
 		selection = choice.spec.Selection
+		rules = rulesRecord(choice.spec.Rules.Summary())
 		if selection.Driver == driver.NativeID {
 			w, err = c.workspace(path, info, id)
 			if err != nil {
@@ -199,6 +201,7 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (localipc.StartTurnRes
 			return noRun, c.driverFailure(errors.New("driver changed the backend reference on resume"))
 		}
 		selection = choice.spec.Selection
+		rules = rulesRecord(choice.spec.Rules.Summary())
 	}
 	if !workspaceMatches(path, info, id) || (w != nil && !workspaceMatches(w.path, info, id)) {
 		if w != nil {
@@ -215,7 +218,10 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (localipc.StartTurnRes
 	if !c.beginActivity() {
 		return noRun, errClosing
 	}
-	started := startRecord{RunID: r.id, InstanceID: c.instance, Workspace: r.workspace, WorkspaceID: r.workspaceID, Selection: selectionRecord(selection)}
+	started := startRecord{
+		RunID: r.id, InstanceID: c.instance, Workspace: r.workspace, WorkspaceID: r.workspaceID,
+		Selection: selectionRecord(selection), Rules: &rules,
+	}
 	if err := c.commit(c.life, t, runStarted, started); err != nil {
 		c.endActivity()
 		if err == context.Canceled {
@@ -225,7 +231,11 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (localipc.StartTurnRes
 	}
 	r.phase.Store(turnRunning)
 	accepted = true
-	go c.run(t, r, handle, params.Input)
+	var receipt driver.RuleReceipt
+	if selection.Driver == driver.NativeID {
+		receipt = c.ruleReceipt(t, r, t.id, t.state.view.Seq)
+	}
+	go c.run(t, r, handle, params.Input, receipt)
 	handle = nil
 	return localipc.StartTurnResult{TreeID: treeID, RunID: r.id}, nil
 }
@@ -289,7 +299,7 @@ func (c *Core) claim(t *turnTree, fresh bool, path string, info os.FileInfo, id 
 	return r, nil
 }
 
-func (c *Core) run(t *turnTree, r *turn, handle driver.Handle, input string) {
+func (c *Core) run(t *turnTree, r *turn, handle driver.Handle, input string, receipt driver.RuleReceipt) {
 	defer c.endActivity()
 	defer r.cancel()
 	// A published start can race shutdown before its executor gets to run.
@@ -299,7 +309,8 @@ func (c *Core) run(t *turnTree, r *turn, handle driver.Handle, input string) {
 	var runErr error
 	if dispatch {
 		_, runErr = handle.RunTurn(r.ctx, input, driver.TurnOptions{
-			Emit: func(event driver.Event) { c.emit(t, r, outputRecord{RunID: r.id, Event: event}) },
+			Emit:         func(event driver.Event) { c.emit(t, r, outputRecord{RunID: r.id, Event: event}) },
+			RulesApplied: receipt,
 			Tasks: driver.TaskHooks{
 				Lookup: func(taskID string) (driver.Selection, bool) {
 					t.mu.Lock()
@@ -307,8 +318,17 @@ func (c *Core) run(t *turnTree, r *turn, handle driver.Handle, input string) {
 					selection, ok := t.state.tasks[taskID]
 					return selection, ok
 				},
-				Start: func(event driver.Event, selection driver.Selection) error {
-					return c.emit(t, r, outputRecord{RunID: r.id, Event: event, Selection: selectionRecord(selection)})
+				Start: func(event driver.Event, selection driver.Selection, summary driver.RuleSummary) (driver.RuleReceipt, error) {
+					t.mu.Lock()
+					defer t.mu.Unlock()
+					rules := rulesRecord(summary.Clone())
+					err := c.commitRunning(t, r, driverOutput, outputRecord{
+						RunID: r.id, Event: event, Selection: selectionRecord(selection), Rules: &rules,
+					})
+					if err != nil {
+						return nil, err
+					}
+					return c.ruleReceipt(t, r, event.TaskID, t.state.view.Seq), nil
 				},
 			},
 		})
@@ -345,11 +365,29 @@ func (c *Core) run(t *turnTree, r *turn, handle driver.Handle, input string) {
 func (c *Core) emit(t *turnTree, r *turn, record outputRecord) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	return c.commitRunning(t, r, driverOutput, record)
+}
+
+func (c *Core) ruleReceipt(t *turnTree, r *turn, taskID string, startSeq int64) driver.RuleReceipt {
+	return func(sha256 string) error {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		return c.commitRunning(t, r, rulesApplied, rulesReceiptRecord{
+			RunID: r.id, TaskID: taskID, StartSeq: startSeq, SHA256: sha256,
+		})
+	}
+}
+
+// The caller holds the tree lock and keeps the receipt bound to this lease.
+func (c *Core) commitRunning(t *turnTree, r *turn, typ string, record any) error {
 	if t.lease.Load() != r || r.phase.Load() != turnRunning || r.ctx.Err() != nil {
 		return context.Canceled
 	}
-	err := c.commit(r.ctx, t, driverOutput, record)
+	err := c.commit(r.ctx, t, typ, record)
 	if err != nil && err != context.Canceled {
+		if !errors.Is(err, errStorage) {
+			err = commandError(errStorage, err)
+		}
 		r.failure = err
 		r.cancel()
 	}

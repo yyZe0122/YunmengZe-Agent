@@ -737,7 +737,7 @@ func TestRunAutomaticCompactionUsesStrictCalibratedThresholdAndTail(t *testing.T
 			messageBudget := 4096 - compactionTestToolTokens(engine, s) // 6144 / 1.5 minus tools.
 			current := strings.Repeat("x", int(4*(messageBudget/3+1-contextpack.PerMessageOverhead)))
 			catalog, _ := engine.Skills(s.Workspace)
-			system = engine.systemMessages(s, catalog, 0)
+			system = engine.systemMessages(s, catalog, 0, "")
 			fixed := contextpack.EstimateMessages(system) + contextpack.EstimateMessages([]providerapi.Message{
 				{Role: providerapi.RoleUser},
 				{Role: providerapi.RoleAssistant, Content: oldAnswer},

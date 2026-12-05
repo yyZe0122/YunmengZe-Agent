@@ -130,7 +130,7 @@ func EncodeFrame(frame Frame) ([]byte, error) {
 			return nil, err
 		}
 	case Error:
-		if err := checkFrameStrings(m.RequestID, m.Code); err != nil {
+		if err := checkFrameStrings(m.RequestID, m.Code, m.Detail); err != nil {
 			return nil, err
 		}
 	default:
@@ -183,7 +183,7 @@ func checkSnapshotText(m Snapshot) error {
 	return nil
 }
 
-// Match decodeParams before JSON encoding can invoke a marshaler.
+// Check outbound parameter types before JSON encoding can invoke a marshaler.
 func checkRequestParams(method string, params any) error {
 	switch method {
 	case methodPing:
@@ -191,6 +191,13 @@ func checkRequestParams(method string, params any) error {
 	case methodStatus, methodCancelRun:
 		return checkTypedRequestParams(params, func(p RunParams) error {
 			return checkFrameStrings(p.TreeID, p.RunID)
+		})
+	case TurnRules:
+		return checkTypedRequestParams(params, func(p TurnRulesParams) error {
+			if err := checkFrameStrings(p.TreeID, p.RunID); err != nil {
+				return err
+			}
+			return checkTurnRulesParams(p)
 		})
 	case methodStartTurn:
 		return checkTypedRequestParams(params, func(p StartTurnParams) error {
@@ -264,6 +271,20 @@ func checkResultValue(value any) error {
 	case SubscribeResult:
 		return checkFrameStrings(v.Mode)
 	case *SubscribeResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case TurnRulesResult:
+		for _, record := range v {
+			if !utf8.Valid(record.Rules) {
+				return errFrameUTF8
+			}
+			if err := checkFrameStrings(record.TaskID, record.State); err != nil {
+				return err
+			}
+		}
+		return nil
+	case *TurnRulesResult:
 		if v != nil {
 			return checkResultValue(*v)
 		}

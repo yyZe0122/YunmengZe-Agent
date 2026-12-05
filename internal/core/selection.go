@@ -136,15 +136,31 @@ func (c *Core) chooseRoot(params localipc.StartTurnParams, workspace string, pre
 	if err != nil {
 		return rootChoice{}, selectionFailure(err)
 	}
+	rules, err := providerconfig.ResolveRules(c.endpoint.ConfigDir(), workspace, selected)
+	if err != nil {
+		return rootChoice{}, selectionFailure(err)
+	}
 	return rootChoice{
-		spec: driver.TurnSpec{Workspace: workspace, Selection: selected, ModelID: resolved.ModelID}, adapter: adapter, resolved: resolved,
+		spec: driver.TurnSpec{Workspace: workspace, Selection: selected, ModelID: resolved.ModelID, Rules: rules}, adapter: adapter, resolved: resolved,
 	}, nil
 }
 
 func selectionFailure(err error) error {
 	var code driver.SelectionError
 	if errors.As(err, &code) {
-		return commandError(localipc.CommandError(code), err)
+		failure := commandError(localipc.CommandError(code), err)
+		if code == driver.RulesError {
+			return rulesCommandError{failure, strings.TrimPrefix(err.Error(), string(code)+": ")}
+		}
+		return failure
 	}
 	return commandError("engine_error", err)
 }
+
+type rulesCommandError struct {
+	error
+	detail string
+}
+
+func (e rulesCommandError) Unwrap() error         { return e.error }
+func (e rulesCommandError) CommandDetail() string { return e.detail }

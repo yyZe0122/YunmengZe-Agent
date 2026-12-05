@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 )
 
 func findConfigPath(configDir string) (string, error) {
@@ -85,12 +87,12 @@ func EnsureAgentsFile(configDir string) (created bool, err error) {
 	info, statErr := os.Lstat(path)
 	if statErr == nil {
 		if !info.Mode().IsRegular() {
-			return false, fmt.Errorf("AGENTS.md is not a regular file: %s", path)
+			return false, ruleError(driver.GlobalRules, AgentsFilename, errors.New("expected a regular file"))
 		}
 		return false, nil
 	}
 	if !errors.Is(statErr, os.ErrNotExist) {
-		return false, fmt.Errorf("inspect AGENTS.md %s: %w", path, statErr)
+		return false, ruleError(driver.GlobalRules, AgentsFilename, statErr)
 	}
 	if err := os.WriteFile(path, []byte(defaultAgentsMarkdown), 0o600); err != nil {
 		return false, fmt.Errorf("write AGENTS.md %s: %w", path, err)

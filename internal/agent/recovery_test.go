@@ -704,7 +704,7 @@ data: {"type":"message_stop"}
 				}
 			}
 			catalog, _ := engine.Skills(s.Workspace)
-			messages, historyStart := appendHistory(engine.systemMessages(s, catalog, 0), s, records, b.config)
+			messages, historyStart := appendHistory(engine.systemMessages(s, catalog, 0, ""), s, records, b.config)
 			if historyStart != 2 || len(messages) != 3 || messages[2].Role != providerapi.RoleUser {
 				t.Fatalf("request view includes empty assistant history: %+v", messages)
 			}

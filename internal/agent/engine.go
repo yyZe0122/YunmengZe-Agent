@@ -64,10 +64,12 @@ type RunOptions struct {
 	Ask   func(context.Context, Question) (string, error)
 	Inbox <-chan string
 
-	Selection *driver.Selection
-	Tasks     driver.TaskHooks
-	taskStart func() error
-	taskEnd   func(error)
+	Selection    *driver.Selection
+	Tasks        driver.TaskHooks
+	Rules        *driver.RuleBundle
+	RulesApplied driver.RuleReceipt
+	taskStart    func() (driver.RuleReceipt, error)
+	taskEnd      func(error)
 }
 
 type OpenOptions struct {
