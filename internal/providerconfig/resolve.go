@@ -10,8 +10,30 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/modelcatalog"
 )
+
+func (r *taskRoles) UnmarshalJSON(data []byte) error {
+	var roles []string
+	if err := json.Unmarshal(data, &roles); err != nil || roles == nil {
+		return errors.New("roles must be an array of task role names")
+	}
+	seen := make(map[string]bool, len(roles))
+	for _, role := range roles {
+		switch {
+		case !driver.ValidRole(role):
+			return fmt.Errorf("roles: %q must match ^[a-z][a-z0-9_-]{0,63}$", role)
+		case driver.BuiltinRole(role):
+			return fmt.Errorf("roles: %q is a built-in role", role)
+		case seen[role]:
+			return fmt.Errorf("roles: duplicate role %q", role)
+		}
+		seen[role] = true
+	}
+	*r = roles
+	return nil
+}
 
 // Role names and reference syntax remain strict even for disabled capabilities.
 func validateModelRoles(config File) error {
@@ -109,19 +131,13 @@ func decodeConfigFile(path string) (File, error) {
 }
 
 // resolveProvider consumes credentials already resolved by the config loader.
-func resolveProvider(path, providerID, modelID string, provider Provider) (Resolved, error) {
+func resolveProvider(path, providerID, modelID string, provider Provider, modelConfig Model) (Resolved, error) {
 	protocol, err := resolveProtocol(provider.Protocol, provider.Type)
 	if err != nil {
 		return Resolved{}, fmt.Errorf("provider %q: %w", providerID, err)
 	}
 	// OpenCode: selection = providerID + "/" + modelID; modelID may contain '/'.
 	// Wire id = models.<key>.id if set, else modelID (never strip provider prefix).
-	providerID = strings.TrimSpace(providerID)
-	modelID = strings.TrimSpace(modelID)
-	modelConfig, modelConfigured := lookupModel(provider.Models, providerID, modelID)
-	if len(provider.Models) > 0 && !modelConfigured {
-		return Resolved{}, errModelNotInCatalog(providerID, modelID, provider.Models)
-	}
 	wireID := strings.TrimSpace(modelConfig.ID)
 	if wireID == "" {
 		wireID = modelID

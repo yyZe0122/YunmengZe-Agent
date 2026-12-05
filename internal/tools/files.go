@@ -15,6 +15,8 @@ import (
 	"sync"
 	"syscall"
 	"unicode/utf8"
+
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 )
 
 // Serialize built-in mutations and the registration of read snapshots.
@@ -133,7 +135,7 @@ func (r *Registry) files(versions *FileVersions) {
 			required = []string{"path", "old_text", "new_text"}
 			description = "Replace exact text after reading the file in this session or providing expected_sha256. Ambiguous matches fail unless all=true."
 		}
-		r.Register(Tool{Name: name, Description: description, Schema: Schema(properties, required...), Handler: func(ctx context.Context, e Env, raw json.RawMessage) (any, error) {
+		r.Register(Tool{Name: name, Description: description, Schema: Schema(properties, required...), Effects: driver.FileWrite, Handler: func(ctx context.Context, e Env, raw json.RawMessage) (any, error) {
 			var a struct {
 				Path     string  `json:"path"`
 				Expected *string `json:"expected_sha256"`

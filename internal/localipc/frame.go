@@ -194,8 +194,10 @@ func checkRequestParams(method string, params any) error {
 		})
 	case methodStartTurn:
 		return checkTypedRequestParams(params, func(p StartTurnParams) error {
-			if p.SessionID != nil && !utf8.ValidString(*p.SessionID) {
-				return errFrameUTF8
+			for _, value := range []*string{p.SessionID, p.Driver, p.Provider, p.Model, p.Mode, p.Role} {
+				if value != nil && !utf8.ValidString(*value) {
+					return errFrameUTF8
+				}
 			}
 			return checkFrameStrings(p.Workspace, p.Input)
 		})

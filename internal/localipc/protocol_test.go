@@ -411,7 +411,7 @@ func TestHandshakeAndDirectionsIsolateConnections(t *testing.T) {
 		t.Fatal(err)
 	}
 	ack := client.Negotiated()
-	if ack.Major != 1 || ack.Minor != 0 || ack.InstanceID != testInstance ||
+	if ack.Major != 1 || ack.Minor != ProtocolMinor || ack.InstanceID != testInstance ||
 		!slices.Equal(ack.Capabilities, []string{"alpha", "z"}) {
 		t.Fatalf("bad negotiation: %#v", ack)
 	}

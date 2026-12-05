@@ -789,6 +789,7 @@ func newTestEngineWithStore(t *testing.T, b binding, dir string, store *session.
 
 func makeTestEngine(t *testing.T, b binding, dir string, store *session.Store) *Engine {
 	t.Helper()
+	b.config.SelectionRef = "test/model"
 	life, cancel := context.WithCancel(t.Context())
 	off := false
 	disabled := &providerconfig.ChatFeatureConfig{Enabled: &off}

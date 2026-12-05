@@ -11,7 +11,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/agent"
-	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/driver/native"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
@@ -21,29 +20,16 @@ import (
 const errInvalidWorkspace = localipc.CommandError("invalid_workspace")
 
 type workspaceEngine interface {
-	driver.TurnRunner
-	NewSession(context.Context, session.Mode, string) (session.Session, error)
+	native.Engine
+	PrepareModel(providerconfig.Resolved) error
 	GetSession(context.Context, string) (session.Session, error)
 	CloseBy(time.Time) error
 }
 
 type engineFactory func(context.Context, string, string, agent.OpenOptions) (workspaceEngine, error)
 
-type nativeEngine struct {
-	*agent.Engine
-	driver.TurnRunner
-}
-
 func openNative(ctx context.Context, config, dir string, options agent.OpenOptions) (workspaceEngine, error) {
-	engine, err := agent.Open(ctx, config, dir, options)
-	if err != nil {
-		return nil, err
-	}
-	runner, err := native.NewTurnRunner(engine)
-	if err != nil {
-		return nil, errors.Join(err, engine.Close())
-	}
-	return nativeEngine{Engine: engine, TurnRunner: runner}, nil
+	return agent.Open(ctx, config, dir, options)
 }
 
 type workspace struct {

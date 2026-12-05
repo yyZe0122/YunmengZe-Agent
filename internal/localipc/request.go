@@ -67,6 +67,15 @@ type StartTurnParams struct {
 	Workspace string  `json:"workspace"`
 	Input     string  `json:"input"`
 	SessionID *string `json:"session_id,omitempty"`
+	Driver    *string `json:"driver,omitempty"`
+	Provider  *string `json:"provider,omitempty"`
+	Model     *string `json:"model,omitempty"`
+	Mode      *string `json:"mode,omitempty"`
+	Role      *string `json:"role,omitempty"`
+}
+
+func (p StartTurnParams) hasSelection() bool {
+	return p.Driver != nil || p.Provider != nil || p.Model != nil || p.Mode != nil || p.Role != nil
 }
 
 type ApprovalParams struct {
@@ -163,7 +172,10 @@ func decodeParams(method string, o object, raw json.RawMessage) (any, error) {
 	case methodStartTurn:
 		var p StartTurnParams
 		err := o.decode(map[string]any{"workspace": &p.Workspace, "input": &p.Input},
-			map[string]any{"session_id": &p.SessionID})
+			map[string]any{
+				"session_id": &p.SessionID, "driver": &p.Driver, "provider": &p.Provider,
+				"model": &p.Model, "mode": &p.Mode, "role": &p.Role,
+			})
 		return p, err
 	case methodApproval:
 		var p ApprovalParams
@@ -286,7 +298,7 @@ type requestSignature struct {
 
 func signature(req Request) requestSignature {
 	// All of the idempotent methods have already been decoded to concrete
-	// structs of strings and integers, including the optional session ID.
+	// structs, preserving the presence of optional turn fields.
 	canonical, err := json.Marshal(req.Params)
 	if err != nil {
 		panic(err)

@@ -23,3 +23,51 @@ func NewTurnRunner(engine *agent.Engine) (driver.TurnRunner, error) {
 func (r turnRunner) RunTurn(ctx context.Context, req driver.TurnRequest, opts driver.TurnOptions) (string, error) {
 	return r.run(ctx, req.SessionID, req.Input, agent.RunOptions{Emit: opts.Emit})
 }
+
+// Engine is the workspace-owned Native session and turn API.
+type Engine interface {
+	NewSelectedSession(context.Context, driver.Selection) (string, error)
+	Run(context.Context, string, string, agent.RunOptions) (string, error)
+}
+
+type Driver struct{ engine Engine }
+
+func NewDriver(engine Engine) Driver { return Driver{engine: engine} }
+
+func (Driver) Describe() driver.Capabilities { return agent.NativeCapabilities() }
+
+func (d Driver) Open(ctx context.Context, spec driver.TurnSpec) (driver.Handle, error) {
+	ref, err := d.engine.NewSelectedSession(ctx, spec.Selection)
+	if err != nil {
+		return nil, err
+	}
+	return d.handle(ref, spec.Selection), nil
+}
+
+func (d Driver) Resume(ctx context.Context, ref string, spec driver.TurnSpec) (driver.Handle, error) {
+	// Core has checked ownership of this private root. The run will acquire
+	// its Engine session lease before it uses the new selection.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return d.handle(ref, spec.Selection), nil
+}
+
+func (d Driver) handle(ref string, selection driver.Selection) turnHandle {
+	selection.BackendRef = ref
+	return turnHandle{engine: d.engine, selection: selection}
+}
+
+type turnHandle struct {
+	engine    Engine
+	selection driver.Selection
+}
+
+func (h turnHandle) Ref() string { return h.selection.BackendRef }
+
+func (h turnHandle) RunTurn(ctx context.Context, input string, opts driver.TurnOptions) (string, error) {
+	return h.engine.Run(ctx, h.Ref(), input, agent.RunOptions{Emit: opts.Emit, Selection: &h.selection, Tasks: opts.Tasks})
+}
+
+// Close releases the turn handle. Core owns the shared workspace Engine.
+func (turnHandle) Close(context.Context) error { return nil }

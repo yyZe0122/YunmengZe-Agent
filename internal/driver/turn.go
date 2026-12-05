@@ -21,9 +21,37 @@ type TurnRequest struct {
 }
 
 type TurnOptions struct {
-	Emit func(Event)
+	Emit  func(Event)
+	Tasks TaskHooks
 }
 
 type TurnRunner interface {
 	RunTurn(ctx context.Context, req TurnRequest, opts TurnOptions) (string, error)
+}
+
+// Driver opens or resumes a backend session with a binding for one turn.
+type Driver interface {
+	Describe() Capabilities
+	Open(ctx context.Context, spec TurnSpec) (Handle, error)
+	Resume(ctx context.Context, backendRef string, spec TurnSpec) (Handle, error)
+}
+
+type TurnSpec struct {
+	Workspace string
+	Selection Selection
+	ModelID   string // provider wire ID, independent of Selection.Model
+}
+
+// Handle is owned by the caller. Ref is a non-sensitive continuation ID.
+type Handle interface {
+	Ref() string
+	RunTurn(ctx context.Context, input string, opts TurnOptions) (string, error)
+	Close(ctx context.Context) error
+}
+
+// TaskHooks let the host supply a leaf's original binding and commit its start
+// before the synchronous Native task runs.
+type TaskHooks struct {
+	Lookup func(taskID string) (Selection, bool)
+	Start  func(Event, Selection) error
 }

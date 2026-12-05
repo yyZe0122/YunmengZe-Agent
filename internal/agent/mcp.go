@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/mcp"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
@@ -133,7 +134,7 @@ func (e *Engine) registerMCP(r *tools.Registry) {
 		return
 	}
 	for name, server := range e.mcp.Servers {
-		r.Register(tools.Tool{Name: "mcp_" + name, Description: "MCP server " + name + ". Omit tool to list its tools and schemas; otherwise call tool with arguments. Available only in agent mode.", Schema: tools.Schema(`{"tool":{"type":"string"},"arguments":{"type":"object"}}`), Handler: func(ctx context.Context, env tools.Env, raw json.RawMessage) (any, error) {
+		r.Register(tools.Tool{Name: "mcp_" + name, Effects: driver.MCP, Description: "MCP server " + name + ". Omit tool to list its tools and schemas; otherwise call tool with arguments. Available only in agent mode.", Schema: tools.Schema(`{"tool":{"type":"string"},"arguments":{"type":"object"}}`), Handler: func(ctx context.Context, env tools.Env, raw json.RawMessage) (any, error) {
 			var a struct {
 				Tool      string          `json:"tool"`
 				Arguments json.RawMessage `json:"arguments"`

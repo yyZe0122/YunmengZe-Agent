@@ -36,6 +36,7 @@ type Engine struct {
 	Workspace    string
 	Main         string
 	Roles        map[string]string
+	taskRoles    []string
 	Models       []providerconfig.ModelRef
 	appendResult func(context.Context, string, string, providerapi.Message, providerapi.Usage) (int64, error)
 	mcp          providerconfig.MCPConfig
@@ -62,6 +63,11 @@ type RunOptions struct {
 	Emit  func(Event)
 	Ask   func(context.Context, Question) (string, error)
 	Inbox <-chan string
+
+	Selection *driver.Selection
+	Tasks     driver.TaskHooks
+	taskStart func() error
+	taskEnd   func(error)
 }
 
 type OpenOptions struct {
@@ -104,9 +110,11 @@ func Open(ctx context.Context, configDir, workspace string, options OpenOptions)
 			cancel()
 		}
 	}()
-	e := &Engine{Config: config, ConfigDir: dir, Workspace: workspace, Main: main, Roles: snapshot.Roles, Models: snapshot.Models, mcp: snapshot.MCP, providers: map[string]binding{}, snapshot: snapshot, life: life, cancel: cancel, mcpClients: map[string]*mcpConnection{}}
-	if _, err = e.resolve(main); err != nil {
-		return nil, err
+	e := &Engine{Config: config, ConfigDir: dir, Workspace: workspace, Main: main, Roles: snapshot.Roles, taskRoles: snapshot.TaskRoles(), Models: snapshot.Models, mcp: snapshot.MCP, providers: map[string]binding{}, snapshot: snapshot, life: life, cancel: cancel, mcpClients: map[string]*mcpConnection{}}
+	if options.Snapshot == nil {
+		if _, err := e.resolve(main); err != nil {
+			return nil, err
+		}
 	}
 	if options.Ephemeral {
 		e.store = session.NewMemory()
@@ -220,15 +228,41 @@ func (e *Engine) resolve(ref string) (binding, error) {
 	if err != nil {
 		return binding{}, err
 	}
-	p, err := providers.NewConfigured(*resolved)
-	if err != nil {
-		return binding{}, err
+	return e.bindModel(*resolved)
+}
+
+// PrepareModel validates the chosen adapter locally and caches it for Run.
+func (e *Engine) PrepareModel(resolved providerconfig.Resolved) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	_, err := e.bindModel(resolved)
+	return err
+}
+
+// bindModel is called with e.mu held.
+func (e *Engine) bindModel(resolved providerconfig.Resolved) (binding, error) {
+	if b, ok := e.providers[resolved.SelectionRef]; ok {
+		return b, nil
 	}
-	b := binding{provider: p, config: *resolved}
-	e.providers[ref] = b
+	p, err := providers.NewConfigured(resolved)
+	if err != nil {
+		return binding{}, fmt.Errorf("%w: %w", driver.ModelUnavailable, err)
+	}
+	b := binding{provider: p, config: resolved}
+	e.providers[resolved.SelectionRef] = b
 	return b, nil
 }
+
 func (e *Engine) NewSession(ctx context.Context, mode session.Mode, model string) (session.Session, error) {
+	return e.newSession(ctx, mode, model, driver.RoleGeneral)
+}
+
+func (e *Engine) NewSelectedSession(ctx context.Context, selection driver.Selection) (string, error) {
+	item, err := e.newSession(ctx, session.Mode(selection.Mode), selection.Model, selection.Role)
+	return item.ID, err
+}
+
+func (e *Engine) newSession(ctx context.Context, mode session.Mode, model, role string) (session.Session, error) {
 	ctx, finish, err := e.beginRun(ctx)
 	if err != nil {
 		return session.Session{}, err
@@ -240,7 +274,7 @@ func (e *Engine) NewSession(ctx context.Context, mode session.Mode, model string
 	if _, err := e.resolve(model); err != nil {
 		return session.Session{}, err
 	}
-	return e.store.Create(ctx, session.Session{Workspace: e.Workspace, Mode: mode, Model: model})
+	return e.store.Create(ctx, session.Session{Workspace: e.Workspace, Mode: mode, Model: model, Kind: role})
 }
 func (e *Engine) SetModel(ctx context.Context, s session.Session, ref string) error {
 	return e.ConfigureSession(ctx, s.ID, s.Mode, ref)

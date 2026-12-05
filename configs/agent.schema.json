@@ -25,6 +25,16 @@
         }
       }
     },
+    "roles": {
+      "description": "Additional task roles. Built-in roles are general, explore, and web.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+        "not": {"enum": ["general", "explore", "web"]}
+      }
+    },
     "provider": {
       "type": "object",
       "additionalProperties": {

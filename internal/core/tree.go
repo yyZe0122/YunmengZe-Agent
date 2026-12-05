@@ -73,18 +73,23 @@ type treeState struct {
 	workspaceID string
 	active      string
 	runs        map[string]string
+	selection   driver.Selection
+	firstRoot   driver.Selection
+	tasks       map[string]driver.Selection // first committed selection is the leaf's ceiling
 }
 
 type startRecord struct {
-	RunID       string `json:"run_id"`
-	InstanceID  string `json:"instance_id"`
-	Workspace   string `json:"workspace"`
-	WorkspaceID string `json:"workspace_id"`
+	RunID       string          `json:"run_id"`
+	InstanceID  string          `json:"instance_id"`
+	Workspace   string          `json:"workspace"`
+	WorkspaceID string          `json:"workspace_id"`
+	Selection   selectionRecord `json:"selection,omitzero"`
 }
 
 type outputRecord struct {
-	RunID string       `json:"run_id"`
-	Event driver.Event `json:"event"`
+	RunID     string          `json:"run_id"`
+	Event     driver.Event    `json:"event"`
+	Selection selectionRecord `json:"selection,omitzero"`
 }
 
 type finishRecord struct {
@@ -134,7 +139,7 @@ func (c *Core) stopTree(t *turnTree, err error) error {
 }
 
 func emptyTree(id string) *treeState {
-	return &treeState{view: localipc.TreeView{TreeID: id}, runs: make(map[string]string)}
+	return &treeState{view: localipc.TreeView{TreeID: id}, runs: make(map[string]string), tasks: make(map[string]driver.Selection)}
 }
 
 // loadTree runs with t.mu held. The local lease owns the in-memory head
@@ -180,6 +185,7 @@ func (c *Core) syncTree(t *turnTree) (*treeState, error) {
 		if t.seeded && len(pending) == 0 {
 			draft := *state
 			draft.runs = maps.Clone(state.runs)
+			draft.tasks = maps.Clone(state.tasks)
 			state = &draft
 		}
 		for _, row := range page {
@@ -231,20 +237,24 @@ func (c *Core) syncTree(t *turnTree) (*treeState, error) {
 func decodeTreeRecord(row session.TreeEvent) (any, error) {
 	switch row.Type {
 	case runStarted:
-		return decodeRecord[startRecord](row.Payload)
+		var record startRecord
+		err := decodeRecordFields(row.Payload, map[string]any{
+			"run_id": &record.RunID, "instance_id": &record.InstanceID,
+			"workspace": &record.Workspace, "workspace_id": &record.WorkspaceID,
+		}, map[string]any{"selection": &record.Selection})
+		return record, err
 	case driverOutput:
-		return decodeRecord[outputRecord](row.Payload)
+		var record outputRecord
+		err := decodeRecordFields(row.Payload, map[string]any{"run_id": &record.RunID, "event": &record.Event},
+			map[string]any{"selection": &record.Selection})
+		return record, err
 	case runFinished:
-		return decodeRecord[finishRecord](row.Payload)
+		var record finishRecord
+		err := decodeRecordFields(row.Payload, map[string]any{"run_id": &record.RunID, "state": &record.State}, nil)
+		return record, err
 	default:
 		return nil, fmt.Errorf("unexpected Core event type %q", row.Type)
 	}
-}
-
-func decodeRecord[T startRecord | outputRecord | finishRecord](payload json.RawMessage) (any, error) {
-	var record T
-	err := json.Unmarshal(payload, &record)
-	return record, err
 }
 
 // commit serializes projection, durable append and publication under t.mu.
@@ -333,6 +343,9 @@ func (s *treeState) project(seq int64, record any) (localipc.TreeView, error) {
 			(s.workspace != "" && (row.Workspace != s.workspace || row.WorkspaceID != s.workspaceID)) {
 			return bad, errors.New("invalid run start")
 		}
+		if err := s.checkRootSelection(driver.Selection(row.Selection)); err != nil {
+			return bad, err
+		}
 		view.TreeState = []localipc.TreeNode{{TaskID: view.TreeID, State: running}}
 		view.PartialText = nil
 	case outputRecord:
@@ -341,6 +354,9 @@ func (s *treeState) project(seq int64, record any) (localipc.TreeView, error) {
 			!utf8.ValidString(e.TaskID) || !utf8.ValidString(e.Purpose) ||
 			!utf8.ValidString(e.Text) || !utf8.ValidString(e.Tool) {
 			return bad, errors.New("invalid driver event")
+		}
+		if err := s.checkTaskSelection(row); err != nil {
+			return bad, err
 		}
 		view = projectOutput(view, e)
 	case finishRecord:
@@ -365,6 +381,16 @@ func (s *treeState) apply(view localipc.TreeView, record any) {
 		s.workspaceID = row.WorkspaceID
 		s.active = row.RunID
 		s.runs[row.RunID] = running
+		s.selection = driver.Selection(row.Selection)
+		if s.firstRoot.Driver == "" && row.Selection.Driver != "" {
+			s.firstRoot = s.selection
+		}
+	case outputRecord:
+		if row.Selection.Driver != "" {
+			if _, exists := s.tasks[row.Event.TaskID]; !exists {
+				s.tasks[row.Event.TaskID] = driver.Selection(row.Selection)
+			}
+		}
 	case finishRecord:
 		s.active = ""
 		s.runs[row.RunID] = row.State

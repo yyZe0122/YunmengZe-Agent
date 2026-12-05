@@ -21,9 +21,10 @@ const (
 type File struct {
 	Schema string `json:"$schema,omitempty"`
 	Model  string `json:"model"`
-	// Models maps optional role → provider/model . Unset role falls back to Model.
+	// Models maps optional model-use slots to provider/model references.
 	// Allowed keys: subagent, compact, web. Unknown keys are rejected.
 	Models   map[string]string   `json:"models,omitempty"`
+	Roles    taskRoles           `json:"roles,omitempty"`
 	Provider map[string]Provider `json:"provider"`
 	// Chat configures optional features of the local loop.
 	Chat *ChatConfig `json:"chat,omitempty"`
@@ -31,7 +32,9 @@ type File struct {
 	MCP *MCPConfig `json:"mcp,omitempty"`
 }
 
-// Model role names for optional models map .
+type taskRoles []string
+
+// Model-use slot names for the optional models map.
 const (
 	RoleMain     = "main"
 	RoleSubagent = "subagent"

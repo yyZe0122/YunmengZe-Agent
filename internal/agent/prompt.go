@@ -22,6 +22,9 @@ func (e *Engine) systemMessages(s session.Session, catalog *skillcatalog.Catalog
 	stable += skillPrompt(catalog, skillBudget)
 
 	dynamic := fmt.Sprintf("UTC date: %s\nWorkspace: %s\nModel: %s\nMode: %s.\n", time.Now().UTC().Format("2006-01-02"), s.Workspace, s.Model, s.Mode)
+	if s.Kind != "" {
+		dynamic += "Role: " + s.Kind + ".\n"
+	}
 	if s.Mode == session.Plan {
 		dynamic += "Plan mode is read-only. Inspect and explain; do not try to bypass unavailable tools."
 	} else {

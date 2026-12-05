@@ -13,15 +13,17 @@ import (
 	"strings"
 	"time"
 
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 type Env struct {
-	Workspace string
-	SessionID string
-	ReadOnly  bool
-	Child     bool
-	Progress  func(string)
+	Workspace  string
+	SessionID  string
+	ReadOnly   bool
+	Child      bool
+	Permission *driver.Permission
+	Progress   func(string)
 }
 
 // Result carries tool text and the pre-truncation outcome used for repeat detection.
@@ -48,6 +50,7 @@ type Tool struct {
 	Schema      json.RawMessage
 	ReadOnly    bool
 	RootOnly    bool
+	Effects     driver.Permission
 	Handler     Handler
 }
 type Registry struct {
@@ -70,6 +73,7 @@ func NewWithFileVersions(versions *FileVersions) *Registry {
 		Name:        "shell",
 		Description: "Execute a shell command in the workspace. Includes stdout, stderr and exit code.",
 		Schema:      Schema(`{"command":{"type":"string"},"timeout_seconds":{"type":"integer","minimum":1,"maximum":600}}`, "command"),
+		Effects:     driver.Shell,
 		Handler: func(ctx context.Context, env Env, raw json.RawMessage) (any, error) {
 			return runShell(ctx, env, raw, r.MaxOutput)
 		},
@@ -95,7 +99,7 @@ func (r *Registry) Register(t Tool) {
 func (r *Registry) Definitions(env Env) []providerapi.ToolDefinition {
 	var out []providerapi.ToolDefinition
 	for _, t := range r.tools {
-		if env.ReadOnly && !t.ReadOnly || env.Child && t.RootOnly {
+		if t.denied(env) != "" {
 			continue
 		}
 		out = append(out, providerapi.ToolDefinition{Name: t.Name, Description: t.Description, InputSchema: t.Schema})
@@ -103,16 +107,27 @@ func (r *Registry) Definitions(env Env) []providerapi.ToolDefinition {
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
 }
+
+func (t Tool) denied(env Env) string {
+	if env.ReadOnly && !t.ReadOnly {
+		return " is unavailable in plan mode"
+	}
+	if env.Child && t.RootOnly {
+		return " is unavailable in child sessions"
+	}
+	if env.Permission != nil && t.Effects&^*env.Permission != 0 {
+		return " is unavailable under the turn's permissions"
+	}
+	return ""
+}
+
 func (r *Registry) Execute(ctx context.Context, env Env, name string, args json.RawMessage) (Result, error) {
 	t, ok := r.tools[name]
 	if !ok {
 		return Result{}, fmt.Errorf("unknown tool %q", name)
 	}
-	if env.ReadOnly && !t.ReadOnly {
-		return Result{}, fmt.Errorf("%s is unavailable in plan mode", name)
-	}
-	if env.Child && t.RootOnly {
-		return Result{}, fmt.Errorf("%s is unavailable in child sessions", name)
+	if reason := t.denied(env); reason != "" {
+		return Result{}, errors.New(name + reason)
 	}
 	if err := validateArguments(args, t.Schema); err != nil {
 		return Result{}, err

@@ -11,6 +11,7 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 )
 
@@ -50,50 +51,85 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (localipc.StartTurnRes
 	if strings.TrimSpace(params.Input) == "" || !utf8.ValidString(params.Input) {
 		return noRun, localipc.CommandError("invalid_input")
 	}
+	if err := checkRootSelection(params); err != nil {
+		return noRun, selectionFailure(err)
+	}
 	path, info, id, err := resolveWorkspace(params.Workspace)
 	if err != nil {
 		return noRun, commandError(errInvalidWorkspace, err)
 	}
 
-	var w *workspace
-	var treeID string
+	var (
+		w         *workspace
+		t         *turnTree
+		r         *turn
+		treeID    string
+		handle    driver.Handle
+		selection driver.Selection
+		accepted  bool
+	)
+	defer func() {
+		if handle != nil {
+			c.recordShutdownError(handle.Close(c.cutoff))
+		}
+		if t != nil {
+			if r != nil && !accepted {
+				r.cancel()
+				t.mu.Lock()
+				t.lease.Store(nil)
+				t.mu.Unlock()
+			}
+			c.releaseTree(t)
+		}
+	}()
 	fresh := params.SessionID == nil
 	if fresh {
-		w, err = c.workspace(path, info, id)
+		choice, err := c.chooseRoot(params, path, driver.Selection{}, nil)
 		if err != nil {
 			return noRun, err
 		}
-		root, err := w.engine.NewSession(c.life, session.Agent, "")
-		if err != nil {
-			return noRun, commandError("engine_error", err)
+		selection = choice.spec.Selection
+		if selection.Driver == driver.NativeID {
+			w, err = c.workspace(path, info, id)
+			if err != nil {
+				return noRun, err
+			}
+			path = w.path
+			choice.spec.Workspace = path
 		}
-		treeID = root.ID
+		backend, err := choice.backend(w)
+		if err != nil {
+			return noRun, selectionFailure(err)
+		}
+		if c.life.Err() != nil {
+			return noRun, errClosing
+		}
+		handle, err = backend.Open(c.life, choice.spec)
+		if err != nil {
+			return noRun, c.driverFailure(err)
+		}
+		selection.BackendRef = handle.Ref()
+		if selection.Driver == driver.NativeID {
+			treeID = selection.BackendRef
+			if !idPattern.MatchString(treeID) {
+				return noRun, c.driverFailure(errors.New("native driver returned an invalid session ID"))
+			}
+		} else {
+			treeID = session.NewID()
+		}
 	} else {
 		treeID = *params.SessionID
 		if !idPattern.MatchString(treeID) {
 			return noRun, errUnsupportedTree
 		}
 	}
-	t := c.tree(treeID)
-	defer c.releaseTree(t)
-
-	if fresh {
-		path = w.path
-	}
-	r, err := c.claim(t, fresh, path, info, id)
+	t = c.tree(treeID)
+	r, err = c.claim(t, fresh, path, info, id)
 	if err != nil {
 		return noRun, err
 	}
-	accepted := false
-	defer func() {
-		if !accepted {
-			r.cancel()
-			t.mu.Lock()
-			t.lease.Store(nil)
-			t.mu.Unlock()
-		}
-	}()
-	if !fresh {
+	var root session.Session
+	if !fresh && (t.state.selection.Driver == "" || t.state.selection.Driver == driver.NativeID) {
 		w, err = c.workspace(path, info, id)
 		if errors.Is(err, errInvalidWorkspace) {
 			return noRun, errWorkspaceMismatch
@@ -101,7 +137,7 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (localipc.StartTurnRes
 		if err != nil {
 			return noRun, err
 		}
-		root, err := w.engine.GetSession(c.life, treeID)
+		root, err = w.engine.GetSession(c.life, treeID)
 		if errors.Is(err, fs.ErrNotExist) {
 			return noRun, errNotFound
 		}
@@ -130,21 +166,56 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (localipc.StartTurnRes
 		if state.active != "" {
 			return noRun, errRunUnresolved
 		}
+		if state.workspaceID != id || !workspaceMatches(state.workspace, info, id) {
+			return noRun, errWorkspaceMismatch
+		}
+		previous := state.selection
+		if previous.Driver == "" {
+			previous, err = legacyRoot(root)
+			if err != nil {
+				return noRun, commandError(errStorage, err)
+			}
+		}
+		var limit *driver.Permission
+		if state.firstRoot.Driver != "" && state.firstRoot.Role == driver.RoleExplore {
+			limit = &state.firstRoot.Permission
+		}
+		choice, err := c.chooseRoot(params, state.workspace, previous, limit)
+		if err != nil {
+			return noRun, err
+		}
+		backend, err := choice.backend(w)
+		if err != nil {
+			return noRun, selectionFailure(err)
+		}
+		if c.life.Err() != nil {
+			return noRun, errClosing
+		}
+		handle, err = backend.Resume(c.life, previous.BackendRef, choice.spec)
+		if err != nil {
+			return noRun, c.driverFailure(err)
+		}
+		if handle.Ref() != previous.BackendRef {
+			return noRun, c.driverFailure(errors.New("driver changed the backend reference on resume"))
+		}
+		selection = choice.spec.Selection
 	}
-	if !workspaceMatches(w.path, info, id) {
-		c.markWorkspaceStale(w)
+	if !workspaceMatches(path, info, id) || (w != nil && !workspaceMatches(w.path, info, id)) {
+		if w != nil {
+			c.markWorkspaceStale(w)
+		}
 		if fresh {
-			return noRun, workspaceChanged(w.path)
+			return noRun, workspaceChanged(path)
 		}
 		return noRun, errWorkspaceMismatch
 	}
-	if !fresh && (state.workspaceID != id || !workspaceMatches(state.workspace, info, id)) {
-		return noRun, errWorkspaceMismatch
+	if !driver.SelectionValue(selection.BackendRef) {
+		return noRun, c.driverFailure(errors.New("driver returned an invalid backend reference"))
 	}
 	if !c.beginActivity() {
 		return noRun, errClosing
 	}
-	started := startRecord{RunID: r.id, InstanceID: c.instance, Workspace: r.workspace, WorkspaceID: r.workspaceID}
+	started := startRecord{RunID: r.id, InstanceID: c.instance, Workspace: r.workspace, WorkspaceID: r.workspaceID, Selection: selectionRecord(selection)}
 	if err := c.commit(c.life, t, runStarted, started); err != nil {
 		c.endActivity()
 		if err == context.Canceled {
@@ -154,8 +225,27 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (localipc.StartTurnRes
 	}
 	r.phase.Store(turnRunning)
 	accepted = true
-	go c.run(t, r, w.engine, params.Input)
+	go c.run(t, r, handle, params.Input)
+	handle = nil
 	return localipc.StartTurnResult{TreeID: treeID, RunID: r.id}, nil
+}
+
+func legacyRoot(root session.Session) (driver.Selection, error) {
+	provider, _, _ := strings.Cut(root.Model, "/")
+	mode := driver.Mode(root.Mode)
+	if !providerconfig.ValidModelRef(root.Model) || !mode.Valid() || !driver.ValidRole(root.Kind) || root.Kind == driver.RoleWeb {
+		return driver.Selection{}, errors.New("legacy native root has an invalid selection")
+	}
+	return driver.Selection{
+		Driver: driver.NativeID, Provider: strings.TrimSpace(provider), Model: root.Model, Role: root.Kind, RequestedMode: mode, BackendRef: root.ID,
+	}, nil
+}
+
+func (c *Core) driverFailure(err error) error {
+	if c.life.Err() != nil {
+		return errClosing
+	}
+	return selectionFailure(err)
 }
 
 func (c *Core) claim(t *turnTree, fresh bool, path string, info os.FileInfo, id string) (*turn, error) {
@@ -199,7 +289,7 @@ func (c *Core) claim(t *turnTree, fresh bool, path string, info os.FileInfo, id 
 	return r, nil
 }
 
-func (c *Core) run(t *turnTree, r *turn, runner driver.TurnRunner, input string) {
+func (c *Core) run(t *turnTree, r *turn, handle driver.Handle, input string) {
 	defer c.endActivity()
 	defer r.cancel()
 	// A published start can race shutdown before its executor gets to run.
@@ -208,10 +298,26 @@ func (c *Core) run(t *turnTree, r *turn, runner driver.TurnRunner, input string)
 	c.mu.Unlock()
 	var runErr error
 	if dispatch {
-		_, runErr = runner.RunTurn(r.ctx, driver.TurnRequest{SessionID: t.id, Input: input},
-			driver.TurnOptions{Emit: func(event driver.Event) { c.emit(t, r, event) }})
+		_, runErr = handle.RunTurn(r.ctx, input, driver.TurnOptions{
+			Emit: func(event driver.Event) { c.emit(t, r, outputRecord{RunID: r.id, Event: event}) },
+			Tasks: driver.TaskHooks{
+				Lookup: func(taskID string) (driver.Selection, bool) {
+					t.mu.Lock()
+					defer t.mu.Unlock()
+					selection, ok := t.state.tasks[taskID]
+					return selection, ok
+				},
+				Start: func(event driver.Event, selection driver.Selection) error {
+					return c.emit(t, r, outputRecord{RunID: r.id, Event: event, Selection: selectionRecord(selection)})
+				},
+			},
+		})
 	}
 	phase := r.phase.Swap(turnSealed)
+	if err := handle.Close(c.cutoff); err != nil {
+		c.recordShutdownError(err)
+		runErr = errors.Join(runErr, err)
+	}
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -236,16 +342,18 @@ func (c *Core) run(t *turnTree, r *turn, runner driver.TurnRunner, input string)
 	}
 }
 
-func (c *Core) emit(t *turnTree, r *turn, event driver.Event) {
+func (c *Core) emit(t *turnTree, r *turn, record outputRecord) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.lease.Load() != r || r.phase.Load() != turnRunning || r.ctx.Err() != nil {
-		return
+		return context.Canceled
 	}
-	if err := c.commit(r.ctx, t, driverOutput, outputRecord{RunID: r.id, Event: event}); err != nil && err != context.Canceled {
+	err := c.commit(r.ctx, t, driverOutput, record)
+	if err != nil && err != context.Canceled {
 		r.failure = err
 		r.cancel()
 	}
+	return err
 }
 
 func (c *Core) Status(params localipc.RunParams) (localipc.StatusResult, error) {

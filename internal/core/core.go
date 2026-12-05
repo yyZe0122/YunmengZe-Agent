@@ -1,4 +1,4 @@
-// Package core hosts Native turns and their committed views over local IPC.
+// Package core hosts turns and their committed views over local IPC.
 package core
 
 import (
@@ -30,6 +30,7 @@ type Core struct {
 	server   *localipc.Server
 	log      treeLog
 	factory  engineFactory
+	drivers  map[string]registeredDriver
 	idleFor  time.Duration
 	life     context.Context
 	cancel   context.CancelFunc
@@ -82,6 +83,7 @@ type startOptions struct {
 	listen  func(context.Context, endpoint.Endpoint) (net.Listener, error)
 	log     treeLog
 	factory engineFactory
+	drivers []driverRegistration
 	idleFor time.Duration
 }
 
@@ -91,6 +93,10 @@ func Start(ctx context.Context, configDir string) (*Core, error) {
 }
 
 func start(ctx context.Context, configDir string, options startOptions) (*Core, error) {
+	drivers, err := registerDrivers(options.drivers)
+	if err != nil {
+		return nil, err
+	}
 	ep, err := endpoint.Resolve(configDir)
 	if err != nil {
 		return nil, err
@@ -116,10 +122,10 @@ func start(ctx context.Context, configDir string, options startOptions) (*Core, 
 	}
 	c := &Core{
 		endpoint: ep, listener: listener, instance: session.NewID(), log: options.log,
-		factory: options.factory, idleFor: options.idleFor, done: make(chan struct{}),
+		factory: options.factory, drivers: drivers, idleFor: options.idleFor, done: make(chan struct{}),
 		conns: make(map[net.Conn]struct{}), trees: make(map[string]*turnTree),
 	}
-	c.server, err = localipc.NewServer(c.instance, []string{"tree"}, c)
+	c.server, err = localipc.NewServer(c.instance, []string{"tree", localipc.TurnSelection}, c)
 	if err != nil {
 		_ = listener.Close()
 		return nil, err

@@ -1,6 +1,7 @@
 {
   "$schema": "./agent.schema.json",
   "model": "deepseek1/deepseek-chat",
+  "roles": ["reviewer"],
   "provider": {
     "deepseek1": {
       "type": "openai-compatible",

@@ -1,0 +1,150 @@
+package core
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/native"
+	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+)
+
+type driverRegistration struct {
+	id      string
+	backend driver.Driver
+}
+
+type registeredDriver struct {
+	capabilities driver.Capabilities
+	bind         func(native.Engine) driver.Driver
+}
+
+func registerDrivers(extra []driverRegistration) (map[string]registeredDriver, error) {
+	registered := map[string]registeredDriver{
+		driver.NativeID: {
+			capabilities: (native.Driver{}).Describe(),
+			bind:         func(engine native.Engine) driver.Driver { return native.NewDriver(engine) },
+		},
+	}
+	for _, entry := range extra {
+		if _, exists := registered[entry.id]; exists {
+			return nil, fmt.Errorf("duplicate driver %q", entry.id)
+		}
+		if !driver.SelectionValue(entry.id) || entry.backend == nil {
+			return nil, errors.New("driver registration requires an ID and a backend")
+		}
+		caps := entry.backend.Describe()
+		caps.Modes = slices.Clone(caps.Modes)
+		registered[entry.id] = registeredDriver{capabilities: caps, bind: func(native.Engine) driver.Driver { return entry.backend }}
+	}
+	return registered, nil
+}
+
+type rootChoice struct {
+	spec     driver.TurnSpec
+	adapter  registeredDriver
+	resolved *providerconfig.Resolved
+}
+
+func (choice rootChoice) backend(w *workspace) (driver.Driver, error) {
+	if choice.spec.Selection.Driver == driver.NativeID {
+		if err := w.engine.PrepareModel(*choice.resolved); err != nil {
+			return nil, err
+		}
+		return choice.adapter.bind(w.engine), nil
+	}
+	return choice.adapter.bind(nil), nil
+}
+
+func checkRootSelection(p localipc.StartTurnParams) error {
+	for _, value := range []*string{p.Driver, p.Provider, p.Model, p.Mode, p.Role} {
+		if value != nil && !driver.SelectionValue(*value) {
+			return driver.InvalidSelection
+		}
+	}
+	if p.Model != nil {
+		if _, _, ok := driver.SplitModelRef(*p.Model); !ok {
+			return driver.InvalidSelection
+		}
+	}
+	if p.Mode != nil && !driver.Mode(*p.Mode).Valid() {
+		return driver.InvalidSelection
+	}
+	return nil
+}
+
+func (c *Core) chooseRoot(params localipc.StartTurnParams, workspace string, previous driver.Selection, limit *driver.Permission) (rootChoice, error) {
+	resuming := previous.Driver != ""
+	selected := previous
+	if !resuming {
+		selected = driver.Selection{Driver: driver.NativeID, Role: driver.RoleGeneral, RequestedMode: driver.Agent}
+	}
+	if params.Driver != nil {
+		selected.Driver = *params.Driver
+	}
+	if params.Role != nil {
+		selected.Role = *params.Role
+	}
+	if resuming && (selected.Driver != previous.Driver || selected.Role != previous.Role) {
+		return rootChoice{}, selectionFailure(driver.BindingMismatch)
+	}
+	adapter, known := c.drivers[selected.Driver]
+	if !known {
+		return rootChoice{}, selectionFailure(driver.UnknownDriver)
+	}
+	if params.Mode != nil {
+		selected.RequestedMode = driver.Mode(*params.Mode)
+	}
+	snapshot, err := c.loadSnapshot()
+	if err != nil {
+		return rootChoice{}, err
+	}
+	if !snapshot.HasRole(selected.Role) {
+		return rootChoice{}, selectionFailure(driver.UnknownRole)
+	}
+	if selected.Role == driver.RoleWeb {
+		return rootChoice{}, selectionFailure(driver.InvalidSelection)
+	}
+	ref := selected.Model
+	if ref == "" {
+		ref = snapshot.Main
+	}
+	if params.Model != nil {
+		ref = *params.Model
+	}
+	if params.Provider != nil {
+		prefix, _, _ := strings.Cut(ref, "/")
+		if *params.Provider != strings.TrimSpace(prefix) {
+			return rootChoice{}, selectionFailure(driver.InvalidSelection)
+		}
+	}
+	resolved, err := snapshot.Resolve(ref)
+	if err != nil {
+		return rootChoice{}, selectionFailure(err)
+	}
+	selected.Model, selected.Provider = resolved.SelectionRef, resolved.ProviderID
+	if resuming && selected.Driver != driver.NativeID && selected.Model != previous.Model {
+		return rootChoice{}, selectionFailure(driver.BindingMismatch)
+	}
+	selected, err = selected.Admit(adapter.capabilities, driver.Admission{
+		Ancestor: driver.AllEffects, Requested: providerconfig.EffectPermissions(snapshot.Chat, snapshot.MCP),
+		NodeLimit: limit, Resume: resuming,
+	})
+	if err != nil {
+		return rootChoice{}, selectionFailure(err)
+	}
+	return rootChoice{
+		spec: driver.TurnSpec{Workspace: workspace, Selection: selected, ModelID: resolved.ModelID}, adapter: adapter, resolved: resolved,
+	}, nil
+}
+
+func selectionFailure(err error) error {
+	var code driver.SelectionError
+	if errors.As(err, &code) {
+		return commandError(localipc.CommandError(code), err)
+	}
+	return commandError("engine_error", err)
+}

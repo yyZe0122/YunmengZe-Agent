@@ -341,11 +341,12 @@ func TestSnapshotReservesSpaceForTerminal(t *testing.T) {
 
 func TestTreeViewReplayAndSlowSubscriber(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
-	writeCoreConfig(t, config, "http://127.0.0.1")
+	writeCoreConfigTask(t, config, "http://127.0.0.1", true)
 	synctest.Test(t, func(t *testing.T) {
 		log := session.NewMemoryTreeLog()
 		l := newTestListener()
 		calls := make(chan driverCall, 2)
+		childID := session.NewID()
 		c := startTestCore(t, config, l, log, func(_ context.Context, _, dir string, _ agent.OpenOptions) (workspaceEngine, error) {
 			return &testEngine{dir: dir, store: session.NewMemory(), run: controlledRunner(calls)}, nil
 		})
@@ -363,17 +364,26 @@ func TestTreeViewReplayAndSlowSubscriber(t *testing.T) {
 		}
 		output := []driver.Event{
 			{Type: "delta", Text: "root-"},
-			{Type: "task_start", TaskID: "child"},
-			{Type: "delta", TaskID: "child", Text: "child text"},
+			{Type: "task_start", TaskID: childID, Text: driver.RoleGeneral},
+			{Type: "delta", TaskID: childID, Text: "child text"},
 			{Type: "delta", Text: strings.Repeat("界", 4000)},
-			{Type: "task_end", TaskID: "child", Text: "completed"},
+			{Type: "task_end", TaskID: childID, Text: "completed"},
 			{Type: "assistant_end"},
 		}
 		for range 65 {
 			output = append(output, driver.Event{Type: "info", Text: "next"})
 		}
 		for idx, original := range output {
-			run.emit(original)
+			if original.Type == "task_start" {
+				if err := run.tasks.Start(original, driver.Selection{
+					Driver: driver.NativeID, Provider: "test", Model: "test/model", Role: driver.RoleGeneral,
+					RequestedMode: driver.Agent, Mode: driver.Agent, Permission: driver.FileWrite | driver.Shell, BackendRef: childID,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				run.emit(original)
+			}
 			f, ok := readWire(t, healthy).(localipc.Event)
 			var row outputRecord
 			if !ok || f.Event.Seq != int64(idx+2) || f.Event.Type != driverOutput ||
@@ -395,7 +405,7 @@ func TestTreeViewReplayAndSlowSubscriber(t *testing.T) {
 		expectedHead := int64(len(output) + 1)
 		if !ok || boundary.Mode != "snapshot" || boundary.HeadSeq != expectedHead || snapshot.View.Seq != expectedHead ||
 			len(snapshot.View.TreeState) != 2 || snapshot.View.TreeState[0] != (localipc.TreeNode{TaskID: start.TreeID, State: running}) ||
-			snapshot.View.TreeState[1] != (localipc.TreeNode{TaskID: "child", ParentTaskID: start.TreeID, State: completed}) ||
+			snapshot.View.TreeState[1] != (localipc.TreeNode{TaskID: childID, ParentTaskID: start.TreeID, State: completed}) ||
 			len(snapshot.View.PartialText) != 2 || len(snapshot.View.Pending) != 0 {
 			t.Fatalf("late snapshot = %+v, initial boundary %+v", snapshot, boundary)
 		}
@@ -404,7 +414,7 @@ func TestTreeViewReplayAndSlowSubscriber(t *testing.T) {
 		}) {
 			t.Fatalf("bounded root text: task=%q length=%d truncated=%v", got.TaskID, len(got.Text), got.Truncated)
 		}
-		if got := snapshot.View.PartialText[1]; got != (localipc.PartialText{TaskID: "child", Text: "child text"}) {
+		if got := snapshot.View.PartialText[1]; got != (localipc.PartialText{TaskID: childID, Text: "child text"}) {
 			t.Fatalf("child text = %+v", got)
 		}
 		run.finish <- errors.New("failure after assistant_end")

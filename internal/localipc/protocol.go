@@ -11,7 +11,8 @@ import (
 
 const (
 	ProtocolMajor     = 1
-	ProtocolMinor     = 0
+	ProtocolMinor     = 1
+	TurnSelection     = "turn_selection"
 	frameTimeout      = 5 * time.Second
 	maxControlReplies = 32
 )
@@ -29,6 +30,10 @@ type HelloAck struct {
 	Minor        uint32   `json:"minor"`
 	Capabilities []string `json:"capabilities"`
 	InstanceID   string   `json:"instance_id"`
+}
+
+func (h HelloAck) supportsTurnSelection() bool {
+	return h.Minor >= 1 && slices.Contains(h.Capabilities, TurnSelection)
 }
 
 func (Hello) frameKind() string    { return "hello" }
@@ -192,38 +197,42 @@ func (c frameConn) write(raw []byte, handshakeDeadline time.Time) error {
 // after the complete hello_ack has been written and ends when conn is closed.
 func (s *Server) Serve(conn net.Conn) error {
 	wire := frameConn{Conn: conn, now: s.now}
-	if err := s.handshake(wire); err != nil {
+	ack, err := s.handshake(wire)
+	if err != nil {
 		_ = conn.Close()
 		return err
 	}
 	c := &serverConn{
-		server: s, wire: wire,
+		server: s, wire: wire, selection: ack.supportsTurnSelection(),
 		subscriptions: make(map[string]*tree), requests: make(map[string]localReceipt),
 		wake: make(chan struct{}, 1), done: make(chan struct{}),
 	}
 	return c.serveReady()
 }
 
-func (s *Server) handshake(wire frameConn) error {
+func (s *Server) handshake(wire frameConn) (HelloAck, error) {
 	deadline := wire.now().Add(frameTimeout)
 	frame, err := wire.readHandshake(deadline)
 	if err != nil {
-		return err
+		return HelloAck{}, err
 	}
 	hello, ok := frame.(Hello)
 	switch {
 	case !ok:
-		return failHandshake(wire, deadline, Error{Code: "protocol_error"})
+		return HelloAck{}, failHandshake(wire, deadline, Error{Code: "protocol_error"})
 	case hello.Major != ProtocolMajor:
 		major := uint32(ProtocolMajor)
-		return failHandshake(wire, deadline, Error{Code: "version_mismatch", SupportedMajor: &major})
+		return HelloAck{}, failHandshake(wire, deadline, Error{Code: "version_mismatch", SupportedMajor: &major})
 	default:
 		ack := HelloAck{
 			Major: ProtocolMajor, Minor: min(hello.Minor, ProtocolMinor),
 			Capabilities: intersectCapabilities(s.capabilities, hello.Capabilities),
 			InstanceID:   s.instanceID,
 		}
-		return wire.write(fixedFrame(ack), deadline)
+		if ack.Minor < 1 {
+			ack.Capabilities = slices.DeleteFunc(ack.Capabilities, func(name string) bool { return name == TurnSelection })
+		}
+		return ack, wire.write(fixedFrame(ack), deadline)
 	}
 }
 
@@ -248,8 +257,9 @@ type outbound struct {
 }
 
 type serverConn struct {
-	server *Server
-	wire   frameConn
+	server    *Server
+	wire      frameConn
+	selection bool
 
 	// Only the reader changes the connection's subscription and request maps.
 	subscriptions map[string]*tree
@@ -325,6 +335,10 @@ func (c *serverConn) dispatch(req Request) {
 			}()
 		}
 	case methodStartTurn, methodCancelRun, methodApproval, methodQuestion:
+		if p, ok := req.Params.(StartTurnParams); ok && p.hasSelection() && !c.selection {
+			c.reply(errorReply(req.RequestID, "unsupported_command"))
+			return
+		}
 		r, code := c.server.registerWrite(req)
 		if code != "" {
 			c.reply(errorReply(req.RequestID, code))
@@ -593,6 +607,16 @@ func (c *Client) Negotiated() HelloAck {
 }
 
 func (c *Client) Send(id, method string, params any) error {
+	if method == methodStartTurn && !c.ack.supportsTurnSelection() {
+		if err := checkTypedRequestParams(params, func(p StartTurnParams) error {
+			if p.hasSelection() {
+				return Error{RequestID: id, Code: "unsupported_command"}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
 	frame, err := EncodeFrame(Request{InstanceID: c.ack.InstanceID, RequestID: id, Method: method, Params: params})
 	if err != nil {
 		return err

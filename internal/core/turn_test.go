@@ -27,13 +27,14 @@ type driverCall struct {
 	ctx     context.Context
 	request driver.TurnRequest
 	emit    func(driver.Event)
+	tasks   driver.TaskHooks
 	finish  chan error
 }
 
 func controlledRunner(calls chan<- driverCall) func(context.Context, driver.TurnRequest, driver.TurnOptions) (string, error) {
 	return func(ctx context.Context, request driver.TurnRequest, options driver.TurnOptions) (string, error) {
 		finish := make(chan error, 1)
-		calls <- driverCall{ctx: ctx, request: request, emit: options.Emit, finish: finish}
+		calls <- driverCall{ctx: ctx, request: request, emit: options.Emit, tasks: options.Tasks, finish: finish}
 		return "", <-finish
 	}
 }

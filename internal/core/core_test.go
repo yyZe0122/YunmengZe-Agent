@@ -69,19 +69,22 @@ type testEngine struct {
 	close func(time.Time) error
 }
 
-func (e *testEngine) NewSession(ctx context.Context, mode session.Mode, model string) (session.Session, error) {
-	return e.store.Create(ctx, session.Session{Workspace: e.dir, Mode: mode, Model: model})
+func (e *testEngine) NewSelectedSession(ctx context.Context, selection driver.Selection) (string, error) {
+	item, err := e.store.Create(ctx, session.Session{Workspace: e.dir, Mode: session.Mode(selection.Mode), Model: selection.Model, Kind: selection.Role})
+	return item.ID, err
 }
+
+func (*testEngine) PrepareModel(providerconfig.Resolved) error { return nil }
 
 func (e *testEngine) GetSession(ctx context.Context, id string) (session.Session, error) {
 	return e.store.Get(ctx, id)
 }
 
-func (e *testEngine) RunTurn(ctx context.Context, request driver.TurnRequest, options driver.TurnOptions) (string, error) {
+func (e *testEngine) Run(ctx context.Context, id, input string, options agent.RunOptions) (string, error) {
 	if e.run == nil {
 		return "", nil
 	}
-	return e.run(ctx, request, options)
+	return e.run(ctx, driver.TurnRequest{SessionID: id, Input: input}, driver.TurnOptions{Emit: options.Emit, Tasks: options.Tasks})
 }
 
 func (e *testEngine) CloseBy(deadline time.Time) error {
@@ -91,16 +94,27 @@ func (e *testEngine) CloseBy(deadline time.Time) error {
 	return e.store.Close()
 }
 
+type quietEngine struct{ *agent.Engine }
+
+func (quietEngine) Run(context.Context, string, string, agent.RunOptions) (string, error) {
+	return "", nil
+}
+
 func memoryFactory(_ context.Context, _, dir string, _ agent.OpenOptions) (workspaceEngine, error) {
 	return &testEngine{dir: dir, store: session.NewMemory()}, nil
 }
 
 func writeCoreConfig(t *testing.T, config, baseURL string) {
 	t.Helper()
+	writeCoreConfigTask(t, config, baseURL, false)
+}
+
+func writeCoreConfigTask(t *testing.T, config, baseURL string, task bool) {
+	t.Helper()
 	content := fmt.Sprintf(`{"model":"test/model","provider":{"test":{"protocol":"openai-chat",
 		"options":{"baseURL":%q},"models":{"model":{}}}},
-		"chat":{"skills":{"enabled":false},"task":{"enabled":false},"web":{"enabled":false},"compaction":{"enabled":false}},
-		"mcp":{"enabled":false}}`, baseURL)
+		"chat":{"skills":{"enabled":false},"task":{"enabled":%t},"web":{"enabled":false},"compaction":{"enabled":false}},
+		"mcp":{"enabled":false}}`, baseURL, task)
 	if err := os.WriteFile(filepath.Join(config, providerconfig.Filename), []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -628,7 +642,7 @@ func TestContinuationRechecksTreeAfterEngineLookup(t *testing.T) {
 				log := session.NewMemoryTreeLog()
 				store := session.NewMemory()
 				t.Cleanup(func() { _ = store.Close() })
-				root, err := store.Create(t.Context(), session.Session{Workspace: path, Mode: session.Agent})
+				root, err := store.Create(t.Context(), session.Session{Workspace: path, Mode: session.Agent, Model: "test/model"})
 				if err != nil {
 					t.Fatal(err)
 				}

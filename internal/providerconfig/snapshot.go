@@ -4,8 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/modelcatalog"
 )
 
@@ -140,6 +142,14 @@ func loadSnapshot(path string) (*Snapshot, error) {
 	}
 	return snapshot, nil
 }
+
+// TaskRoles are the configured additions to the built-in task roles.
+func (s *Snapshot) TaskRoles() []string { return slices.Clone([]string(s.file.Roles)) }
+
+func (s *Snapshot) HasRole(role string) bool {
+	return driver.BuiltinRole(role) || slices.Contains(s.file.Roles, role)
+}
+
 func (s *Snapshot) Resolve(ref string) (*Resolved, error) {
 	ref = strings.TrimSpace(ref)
 	if result, ok := s.resolutions[ref]; ok {
@@ -156,15 +166,34 @@ func (s *Snapshot) resolve(ref string) (*Resolved, error) {
 	provider, model, ok := strings.Cut(ref, "/")
 	provider, model = strings.TrimSpace(provider), strings.TrimSpace(model)
 	if !ok || provider == "" || model == "" {
-		return nil, errors.New("model must use provider/model format")
+		return nil, fmt.Errorf("%w: model must use provider/model format", driver.InvalidSelection)
 	}
 	configured, exists := s.file.Provider[provider]
 	if !exists {
-		return nil, fmt.Errorf("selected provider %q is not configured", provider)
+		return nil, fmt.Errorf("%w: selected provider %q is not configured", driver.UnknownProvider, provider)
+	}
+	modelConfig, exists := lookupModel(configured.Models, provider, model)
+	if !exists {
+		return nil, fmt.Errorf("%w: %w", driver.UnknownModel, errModelNotInCatalog(provider, model, configured.Models))
 	}
 	if err := s.providerErrors[provider]; err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", driver.ModelUnavailable, err)
 	}
-	resolved, err := resolveProvider(s.path, provider, model, configured)
-	return &resolved, err
+	resolved, err := resolveProvider(s.path, provider, model, configured, modelConfig)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", driver.ModelUnavailable, err)
+	}
+	return &resolved, nil
+}
+
+// EffectPermissions narrows the available effects to the enabled features.
+func EffectPermissions(chat ChatConfig, mcp MCPConfig) driver.Permission {
+	permission := driver.AllEffects
+	if !chat.TaskEnabled() {
+		permission &^= driver.Task
+	}
+	if !mcp.IsEnabled() {
+		permission &^= driver.MCP
+	}
+	return permission
 }

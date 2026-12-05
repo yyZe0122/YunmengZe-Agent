@@ -65,7 +65,9 @@ func respond(handle providerapi.StreamHandler, content string, calls ...provider
 func enableChildModel(engine *Engine, p runTestProvider) {
 	engine.Config.Task = nil
 	engine.Roles = map[string]string{providerconfig.RoleSubagent: "test/child"}
-	engine.providers["test/child"] = runBinding(p)
+	b := runBinding(p)
+	b.config.ProviderID, b.config.SelectionRef = "test", "test/child"
+	engine.providers["test/child"] = b
 }
 
 func TestRunSharesLastStepBetweenIndependentChildren(t *testing.T) {

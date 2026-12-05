@@ -432,7 +432,7 @@ func TestCoreBindsLiteralConfigDirectory(t *testing.T) {
 				c := startTestCore(t, literal, newTestListener(), nil, func(ctx context.Context, config, dir string, options agent.OpenOptions) (workspaceEngine, error) {
 					var err error
 					opened, err = agent.Open(ctx, config, dir, options)
-					return nativeEngine{Engine: opened, TurnRunner: &testEngine{}}, err
+					return quietEngine{opened}, err
 				})
 				info, configID, err := directoryInfo(literal)
 				if err != nil {

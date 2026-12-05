@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/yyZe0122/starscode/v2/internal/contextpack"
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 	"github.com/yyZe0122/starscode/v2/internal/tools"
@@ -40,18 +41,43 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 	if err != nil {
 		return "", err
 	}
+	var startedTask bool
 	defer func() {
 		if releaseErr := release(); releaseErr != nil {
 			err = errors.Join(err, releaseErr)
+		}
+		if startedTask {
+			options.taskEnd(runContextError(ctx, err))
 		}
 	}()
 	s, err := e.store.Get(ctx, id)
 	if err != nil {
 		return "", err
 	}
+	permission := providerconfig.EffectPermissions(e.Config, e.mcp)
+	if selected := options.Selection; selected != nil {
+		// The tree event is the binding. Apply it only to this leased run.
+		s.Mode, s.Model, s.Kind = session.Mode(selected.Mode), selected.Model, selected.Role
+		permission &= selected.Permission
+	}
+	if s.Kind == driver.RoleExplore {
+		s.Mode = session.Plan
+	}
+	if s.Mode == session.Plan {
+		permission &^= driver.MutatingEffects
+	}
+	if s.ParentID != "" {
+		permission &^= driver.Task
+	}
 	b, err := e.resolve(s.Model)
 	if err != nil {
 		return "", err
+	}
+	if options.taskStart != nil {
+		if err := options.taskStart(); err != nil {
+			return "", err
+		}
+		startedTask = true
 	}
 	catalog, diagnostics := e.Skills(s.Workspace)
 	for _, diagnostic := range diagnostics {
@@ -71,7 +97,7 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 	if _, err = e.store.AppendWithLease(ctx, id, token, providerapi.Message{Role: providerapi.RoleUser, Content: input}, providerapi.Usage{}); err != nil {
 		return "", err
 	}
-	env := tools.Env{Workspace: s.Workspace, SessionID: id, ReadOnly: s.Mode == session.Plan, Child: s.ParentID != ""}
+	env := tools.Env{Workspace: s.Workspace, SessionID: id, ReadOnly: s.Mode == session.Plan, Child: s.ParentID != "", Permission: &permission}
 	defs := registry.Definitions(env)
 	toolTokens := contextpack.EstimateTools(defs)
 	inputWindow := contextpack.UsableWindow(b.config.ContextWindow, b.config.MaxTokens, 0)
