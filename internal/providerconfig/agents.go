@@ -16,8 +16,7 @@ const AgentsPreamble = "The following user/project agent rules guide this reply.
 
 // ReadAgentsFile loads dir/AGENTS.md as a labeled system overlay (fail-closed).
 func ReadAgentsFile(dir, label string) string {
-	dir = strings.TrimSpace(dir)
-	if dir == "" {
+	if strings.TrimSpace(dir) == "" {
 		return ""
 	}
 	path := filepath.Join(dir, AgentsFilename)
@@ -64,8 +63,7 @@ func OverlayAgents(configDir, workspace string) string {
 	if block := ReadAgentsFile(configDir, "global"); block != "" {
 		parts = append(parts, block)
 	}
-	workspace = strings.TrimSpace(workspace)
-	if workspace != "" {
+	if strings.TrimSpace(workspace) != "" {
 		if block := ReadAgentsFile(filepath.Join(workspace, ".starscode"), "project"); block != "" {
 			parts = append(parts, block)
 		}

@@ -1,12 +1,16 @@
 package providerconfig
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/yyZe0122/starscode/v2/internal/modelcatalog"
 )
 
 func TestSnapshotUsesConfigDirLocalFirst(t *testing.T) {
@@ -60,6 +64,118 @@ func TestSnapshotUsesConfigDirLocalFirst(t *testing.T) {
 	}
 	if len(entries) != 3 {
 		t.Fatalf("read-only snapshot changed the config directory: %v", entries)
+	}
+}
+
+func TestConfigDirectoryPreservesTrailingSpace(t *testing.T) {
+	const key = "STARSCODE_TEST_LITERAL_CONFIG"
+	embedded, err := os.ReadFile(filepath.Join("..", "modelcatalog", "data", "models.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var models map[string]json.RawMessage
+	if err := json.Unmarshal(embedded, &models); err != nil {
+		t.Fatal(err)
+	}
+	writeCatalog := func(t *testing.T, dir string, raw []byte) {
+		t.Helper()
+		cache := filepath.Join(dir, modelcatalog.CacheDirName)
+		if err := os.MkdirAll(cache, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cache, modelcatalog.CacheFilename), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reset := t.TempDir()
+	writeCatalog(t, reset, embedded)
+	plainLimits, literalLimits := modelcatalog.Limits{Context: 12000, Output: 1200}, modelcatalog.Limits{Context: 24000, Output: 2400}
+	for _, sibling := range []string{"with_plain_sibling", "literal_only"} {
+		t.Run(sibling, func(t *testing.T) {
+			t.Cleanup(func() { modelcatalog.Init(reset) })
+			plain := filepath.Join(t.TempDir(), "cfg")
+			literal := plain + " "
+			if runtime.GOOS == "windows" {
+				literal = `\\?\` + literal
+			}
+			write := func(path, value string) {
+				t.Helper()
+				if err := os.WriteFile(path, []byte(value), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			setup := func(dir, suffix string, limits modelcatalog.Limits) {
+				t.Helper()
+				if err := os.MkdirAll(filepath.Join(dir, ".starscode"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				writeConfig(t, filepath.Join(dir, Filename), "provider/"+suffix, "https://"+suffix+".example")
+				write(filepath.Join(dir, EnvFilename), key+"="+suffix+"\n")
+				write(filepath.Join(dir, AgentsFilename), "Use "+suffix+" global rules.")
+				write(filepath.Join(dir, ".starscode", AgentsFilename), "Use "+suffix+" project rules.")
+				models["provider/literal"] = json.RawMessage(fmt.Sprintf(`{"id":"provider/literal","limit":{"context":%d,"output":%d}}`, limits.Context, limits.Output))
+				raw, err := json.Marshal(models)
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeCatalog(t, dir, raw)
+			}
+			if sibling == "with_plain_sibling" {
+				setup(plain, "plain", plainLimits)
+			}
+			t.Cleanup(func() {
+				if err := os.RemoveAll(literal); err != nil {
+					t.Error(err)
+				}
+			})
+			setup(literal, "literal", literalLimits)
+
+			t.Setenv(key, "")
+			snapshot, err := LoadSnapshot(literal)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if snapshot.Main != "provider/literal" || snapshot.path != filepath.Join(literal, Filename) || os.Getenv(key) != "literal" {
+				t.Fatalf("literal snapshot = %q at %q, env %q", snapshot.Main, snapshot.path, os.Getenv(key))
+			}
+			resolved, err := snapshot.Resolve("provider/literal")
+			if err != nil || resolved.ContextWindow != literalLimits.Context || resolved.MaxTokens != literalLimits.Output {
+				t.Fatalf("literal model limits = %+v, %v; want %+v", resolved, err, literalLimits)
+			}
+			t.Setenv(key, "")
+			if err := LoadEnvFromConfigDir(literal); err != nil || os.Getenv(key) != "literal" {
+				t.Fatalf("literal directory env = %q, %v", os.Getenv(key), err)
+			}
+			t.Setenv(key, "")
+			envPath := filepath.Join(literal, "alternate-env ")
+			write(envPath, key+"=literal-file\n")
+			if err := LoadEnvFile(envPath); err != nil || os.Getenv(key) != "literal-file" {
+				t.Fatalf("literal env filename = %q, %v", os.Getenv(key), err)
+			}
+			want := AgentsPreamble + "\n\n### global\nUse literal global rules.\n\n### project\nUse literal project rules."
+			if got := OverlayAgents(literal, literal); got != want {
+				t.Fatalf("literal overlay = %q", got)
+			}
+			for _, file := range []string{EnvFilename, AgentsFilename} {
+				if err := os.Remove(filepath.Join(literal, file)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := EnsureConfig(literal)
+			if err != nil || got.Created || got.Path != snapshot.path {
+				t.Fatalf("ensure literal directory = %+v, %v", got, err)
+			}
+			for _, file := range []string{EnvFilename, AgentsFilename} {
+				if _, err := os.Stat(filepath.Join(literal, file)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if sibling == "literal_only" {
+				if _, err := os.Stat(plain); !os.IsNotExist(err) {
+					t.Fatalf("plain sibling unexpectedly exists: %v", err)
+				}
+			}
+		})
 	}
 }
 

@@ -1,0 +1,436 @@
+package core
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"maps"
+	"math"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"unicode/utf8"
+
+	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/internal/session"
+)
+
+const (
+	runStarted   = "run.started"
+	driverOutput = "driver.event"
+	runFinished  = "run.finished"
+
+	running   = "running"
+	completed = "completed"
+	failed    = "failed"
+	cancelled = "cancelled"
+
+	partialTextLimit = 8 * 1024
+)
+
+const (
+	errNotFound          = localipc.CommandError("not_found")
+	errUnsupportedTree   = localipc.CommandError("unsupported_session")
+	errWorkspaceMismatch = localipc.CommandError("workspace_mismatch")
+	errRunBusy           = localipc.CommandError("run_busy")
+	errRunUnresolved     = localipc.CommandError("run_unresolved")
+	errStorage           = localipc.CommandError("storage_error")
+)
+
+var (
+	idPattern           = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	longestSubscription = strings.Repeat("s", 64)
+)
+
+type treeLog interface {
+	AppendEvent(context.Context, string, int64, string, json.RawMessage) (session.TreeEvent, error)
+	ConfirmEvent(context.Context, string, session.TreeEvent) (session.TreeEvent, error)
+	OpenReplay(context.Context, string, int64) (*session.TreeReplay, error)
+}
+
+type turnTree struct {
+	mu              sync.Mutex
+	id              string
+	state           *treeState
+	seeded          bool
+	lease           atomic.Pointer[turn] // assigned under mu, also read by contenders
+	problem         error
+	problemRecorded bool
+
+	refs   int  // protected by Core.mu
+	cached bool // protected by Core.mu
+}
+
+type treeState struct {
+	view        localipc.TreeView
+	workspace   string
+	workspaceID string
+	active      string
+	runs        map[string]string
+}
+
+type startRecord struct {
+	RunID       string `json:"run_id"`
+	InstanceID  string `json:"instance_id"`
+	Workspace   string `json:"workspace"`
+	WorkspaceID string `json:"workspace_id"`
+}
+
+type outputRecord struct {
+	RunID string       `json:"run_id"`
+	Event driver.Event `json:"event"`
+}
+
+type finishRecord struct {
+	RunID string `json:"run_id"`
+	State string `json:"state"`
+}
+
+func (c *Core) tree(id string) *turnTree {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t := c.trees[id]
+	if t == nil {
+		t = &turnTree{id: id}
+		c.trees[id] = t
+	}
+	t.refs++
+	return t
+}
+
+func (c *Core) releaseTree(t *turnTree) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t.refs--
+	if t.refs == 0 && !t.cached {
+		delete(c.trees, t.id)
+	}
+}
+
+func (c *Core) retainTree(t *turnTree) {
+	c.mu.Lock()
+	t.cached = true
+	c.mu.Unlock()
+}
+
+func (c *Core) stopTree(t *turnTree, err error) error {
+	if t.problem == nil {
+		if r := t.lease.Load(); r != nil {
+			r.phase.Store(turnSealed)
+		}
+		t.problem = commandError(errStorage, err)
+		c.retainTree(t)
+	}
+	if !t.problemRecorded && c.recordShutdownError(t.problem) {
+		t.problemRecorded = true
+	}
+	return t.problem
+}
+
+func emptyTree(id string) *treeState {
+	return &treeState{view: localipc.TreeView{TreeID: id}, runs: make(map[string]string)}
+}
+
+// loadTree runs with t.mu held. The local lease owns the in-memory head
+// until it is released. An idle tree can still advance on disk.
+func (c *Core) loadTree(t *turnTree) (*treeState, error) {
+	if t.lease.Load() != nil {
+		return t.state, nil
+	}
+	return c.syncTree(t)
+}
+
+// syncTree validates and confirms the whole new boundary before publishing
+// any part of it. The caller holds t.mu.
+func (c *Core) syncTree(t *turnTree) (*treeState, error) {
+	state := t.state
+	if !t.seeded {
+		state = emptyTree(t.id)
+	}
+	replay, err := c.log.OpenReplay(c.life, t.id, state.view.Seq)
+	if !t.seeded && errors.Is(err, fs.ErrNotExist) {
+		return nil, errNotFound
+	}
+	if err != nil {
+		return nil, commandError(errStorage, err)
+	}
+	defer replay.Close()
+
+	type publication struct {
+		row    session.TreeEvent
+		view   localipc.TreeView
+		record any
+	}
+	var pending []publication
+	var last session.TreeEvent
+	for {
+		page, err := replay.Next(c.life, 64)
+		if err != nil {
+			return nil, commandError(errStorage, err)
+		}
+		if len(page) == 0 {
+			break
+		}
+		if t.seeded && len(pending) == 0 {
+			draft := *state
+			draft.runs = maps.Clone(state.runs)
+			state = &draft
+		}
+		for _, row := range page {
+			if row.Seq == 1 && row.Type != runStarted {
+				return nil, errUnsupportedTree
+			}
+			record, err := decodeTreeRecord(row)
+			if err != nil {
+				return nil, commandError(errStorage, err)
+			}
+			view, err := state.project(row.Seq, record)
+			if err != nil {
+				return nil, commandError(errStorage, err)
+			}
+			if err := checkFrames(view, row.Type, row.Payload); err != nil {
+				return nil, commandError(errStorage, err)
+			}
+			state.apply(view, record)
+			last = row
+			if t.seeded {
+				pending = append(pending, publication{row: row, view: view, record: record})
+			}
+		}
+	}
+	if last.Seq == 0 {
+		return state, nil
+	}
+	if _, err := c.log.ConfirmEvent(c.life, t.id, last); err != nil {
+		return nil, commandError(errStorage, err)
+	}
+	if t.seeded {
+		for _, event := range pending {
+			if err := c.server.Publish(t.id, ipcEvent(t.id, event.row), event.view); err != nil {
+				return nil, c.stopTree(t, err)
+			}
+			t.state.apply(event.view, event.record)
+		}
+		return t.state, nil
+	}
+	if err := c.server.Seed(t.id, state.view.Seq, state.view); err != nil {
+		return nil, c.stopTree(t, err)
+	}
+	t.state = state
+	t.seeded = true
+	c.retainTree(t)
+	return state, nil
+}
+
+func decodeTreeRecord(row session.TreeEvent) (any, error) {
+	switch row.Type {
+	case runStarted:
+		return decodeRecord[startRecord](row.Payload)
+	case driverOutput:
+		return decodeRecord[outputRecord](row.Payload)
+	case runFinished:
+		return decodeRecord[finishRecord](row.Payload)
+	default:
+		return nil, fmt.Errorf("unexpected Core event type %q", row.Type)
+	}
+}
+
+func decodeRecord[T startRecord | outputRecord | finishRecord](payload json.RawMessage) (any, error) {
+	var record T
+	err := json.Unmarshal(payload, &record)
+	return record, err
+}
+
+// commit serializes projection, durable append and publication under t.mu.
+func (c *Core) commit(ctx context.Context, t *turnTree, typ string, record any) error {
+	state := t.state
+	seq := state.view.Seq + 1
+	view, err := state.project(seq, record)
+	if err != nil {
+		return err
+	}
+	payload, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
+	if err := checkFrames(view, typ, payload); err != nil {
+		return err
+	}
+	event, err := c.log.AppendEvent(ctx, t.id, state.view.Seq, typ, payload)
+	if errors.Is(err, session.ErrTreeCommitUnknown) {
+		event, err = c.log.ConfirmEvent(c.cutoff, t.id, event)
+		if err != nil {
+			return c.stopTree(t, err)
+		}
+	}
+	if err != nil {
+		if errors.Is(err, session.ErrInvalidTreeInput) {
+			return err
+		}
+		if errors.Is(err, context.Canceled) && ctx.Err() == context.Canceled {
+			return context.Canceled
+		}
+		return c.stopTree(t, err)
+	}
+	if event.Seq != seq || event.Type != typ || !bytes.Equal(event.Payload, payload) {
+		return c.stopTree(t, errors.New("committed event does not match the pending projection"))
+	}
+	if !t.seeded {
+		if err := c.server.Seed(t.id, 0, state.view); err != nil {
+			return c.stopTree(t, err)
+		}
+		t.seeded = true
+		c.retainTree(t)
+	}
+	if err := c.server.Publish(t.id, ipcEvent(t.id, event), view); err != nil {
+		return c.stopTree(t, err)
+	}
+	state.apply(view, record)
+	return nil
+}
+
+func ipcEvent(treeID string, row session.TreeEvent) localipc.TreeEvent {
+	return localipc.TreeEvent{TreeID: treeID, Seq: row.Seq, At: row.At, Type: row.Type, Payload: row.Payload}
+}
+
+func checkFrames(view localipc.TreeView, typ string, payload json.RawMessage) error {
+	// Use the longest timestamp and subscription ID the committed event can have.
+	event := session.TreeEvent{Seq: view.Seq, At: "2000-01-01T00:00:00.123456789Z", Type: typ, Payload: payload}
+	if _, err := localipc.EncodeFrame(localipc.Event{SubscriptionID: longestSubscription, Event: ipcEvent(view.TreeID, event)}); err != nil {
+		return err
+	}
+	if typ != runFinished {
+		if view.Seq == math.MaxInt64 {
+			return errors.New("tree cannot reserve a terminal sequence")
+		}
+		// The next sequence and the longest terminal state can only make
+		// this snapshot larger. The terminal event itself has fixed size.
+		view.Seq++
+		view.TreeState = finishNodes(view.TreeState, cancelled)
+	}
+	_, err := localipc.EncodeFrame(localipc.Snapshot{SubscriptionID: longestSubscription, View: view})
+	return err
+}
+
+func (s *treeState) project(seq int64, record any) (localipc.TreeView, error) {
+	var bad localipc.TreeView
+	if seq <= 0 || seq != s.view.Seq+1 {
+		return bad, errors.New("nonconsecutive Core event sequence")
+	}
+	view := s.view
+	view.Seq = seq
+	switch row := record.(type) {
+	case startRecord:
+		if s.active != "" || s.runs[row.RunID] != "" || !idPattern.MatchString(row.RunID) ||
+			!idPattern.MatchString(row.InstanceID) || !utf8.ValidString(row.Workspace) || row.Workspace == "" ||
+			row.WorkspaceID == "" || !utf8.ValidString(row.WorkspaceID) ||
+			(s.workspace != "" && (row.Workspace != s.workspace || row.WorkspaceID != s.workspaceID)) {
+			return bad, errors.New("invalid run start")
+		}
+		view.TreeState = []localipc.TreeNode{{TaskID: view.TreeID, State: running}}
+		view.PartialText = nil
+	case outputRecord:
+		e := row.Event
+		if s.active == "" || s.active != row.RunID || e.Type == "" || !utf8.ValidString(e.Type) ||
+			!utf8.ValidString(e.TaskID) || !utf8.ValidString(e.Purpose) ||
+			!utf8.ValidString(e.Text) || !utf8.ValidString(e.Tool) {
+			return bad, errors.New("invalid driver event")
+		}
+		view = projectOutput(view, e)
+	case finishRecord:
+		if s.active == "" || s.active != row.RunID {
+			return bad, errors.New("run finish does not match the active run")
+		}
+		switch row.State {
+		case completed, failed, cancelled:
+			view.TreeState = finishNodes(view.TreeState, row.State)
+		default:
+			return bad, errors.New("invalid run terminal state")
+		}
+	}
+	return view, nil
+}
+
+func (s *treeState) apply(view localipc.TreeView, record any) {
+	s.view = view
+	switch row := record.(type) {
+	case startRecord:
+		s.workspace = row.Workspace
+		s.workspaceID = row.WorkspaceID
+		s.active = row.RunID
+		s.runs[row.RunID] = running
+	case finishRecord:
+		s.active = ""
+		s.runs[row.RunID] = row.State
+	}
+}
+
+func finishNodes(nodes []localipc.TreeNode, state string) []localipc.TreeNode {
+	nodes = slices.Clone(nodes)
+	for i := range nodes {
+		if nodes[i].State == running {
+			nodes[i].State = state
+		}
+	}
+	return nodes
+}
+
+func projectOutput(view localipc.TreeView, event driver.Event) localipc.TreeView {
+	taskID := event.TaskID
+	if taskID == "" {
+		taskID = view.TreeID
+	}
+	if taskID != view.TreeID {
+		index := slices.IndexFunc(view.TreeState, func(node localipc.TreeNode) bool { return node.TaskID == taskID })
+		if index < 0 {
+			index = len(view.TreeState)
+			view.TreeState = append(slices.Clone(view.TreeState), localipc.TreeNode{
+				TaskID: taskID, ParentTaskID: view.TreeID, State: running,
+			})
+		}
+		switch event.Type {
+		case "task_start":
+			view.TreeState = slices.Clone(view.TreeState)
+			view.TreeState[index].State = running
+		case "task_end":
+			view.TreeState = slices.Clone(view.TreeState)
+			view.TreeState[index].State = failed
+			if event.Text == completed {
+				view.TreeState[index].State = completed
+			}
+		}
+	}
+	if event.Type == "delta" && event.Text != "" {
+		view.PartialText = appendPartial(view.PartialText, taskID, event.Text)
+	}
+	return view
+}
+
+func appendPartial(texts []localipc.PartialText, taskID, delta string) []localipc.PartialText {
+	i := slices.IndexFunc(texts, func(text localipc.PartialText) bool { return text.TaskID == taskID })
+	if i >= 0 && texts[i].Truncated {
+		return texts
+	}
+	texts = slices.Clone(texts)
+	if i < 0 {
+		i = len(texts)
+		texts = append(texts, localipc.PartialText{TaskID: taskID})
+	}
+	item := &texts[i]
+	end := partialTextLimit - len(item.Text)
+	if len(delta) > end {
+		for end > 0 && !utf8.RuneStart(delta[end]) {
+			end--
+		}
+		delta = delta[:end]
+		item.Truncated = true
+	}
+	item.Text += delta
+	return texts
+}

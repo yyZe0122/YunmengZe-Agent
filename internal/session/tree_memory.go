@@ -35,45 +35,45 @@ func lockMemoryTree(ctx context.Context, tree *memoryTree, timeout time.Duration
 	return nil
 }
 
-func (l *TreeLog) appendMemory(ctx context.Context, id string, expected int64, typ string, payload json.RawMessage) (int64, error) {
+func (l *TreeLog) appendMemory(ctx context.Context, id string, expected int64, typ string, payload json.RawMessage) (TreeEvent, error) {
 	value, exists := l.memory.Load(id)
 	if !exists {
 		if expected != 0 {
-			return 0, treeSeqConflict(id, expected, 0)
+			return TreeEvent{}, treeSeqConflict(id, expected, 0)
 		}
-		line, head, err := nextTreeLine(treeHead{}, typ, payload)
+		line, head, event, err := nextTreeCommit(treeHead{}, typ, payload)
 		if err != nil {
-			return 0, err
+			return TreeEvent{}, err
 		}
 		if err := ioContextErr(ctx); err != nil {
-			return 0, err
+			return TreeEvent{}, err
 		}
 		first := &memoryTree{sem: make(chan struct{}, 1), head: head, lines: [][]byte{line}}
 		value, exists = l.memory.LoadOrStore(id, first)
 		if !exists {
-			return head.Seq, nil
+			return event, nil
 		}
 	}
 
 	tree := value.(*memoryTree)
 	if err := lockMemoryTree(ctx, tree, l.lockTimeout); err != nil {
-		return 0, err
+		return TreeEvent{}, err
 	}
 	defer func() { <-tree.sem }()
 	if expected != tree.head.Seq {
-		return 0, treeSeqConflict(id, expected, tree.head.Seq)
+		return TreeEvent{}, treeSeqConflict(id, expected, tree.head.Seq)
 	}
-	line, head, err := nextTreeLine(tree.head, typ, payload)
+	line, head, event, err := nextTreeCommit(tree.head, typ, payload)
 	if err != nil {
-		return 0, err
+		return TreeEvent{}, err
 	}
 	if err := ioContextErr(ctx); err != nil {
-		return 0, err
+		return TreeEvent{}, err
 	}
 	// Encoded lines are owned by the tree and immutable after publication.
 	tree.lines = append(tree.lines, line)
 	tree.head = head
-	return head.Seq, nil
+	return event, nil
 }
 
 func (l *TreeLog) replayMemory(ctx context.Context, id string, after int64) (*TreeReplay, error) {

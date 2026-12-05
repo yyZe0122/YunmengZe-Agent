@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -63,7 +65,9 @@ type RunOptions struct {
 }
 
 type OpenOptions struct {
-	Ephemeral bool
+	Ephemeral  bool
+	Snapshot   *providerconfig.Snapshot
+	SessionDir string
 }
 
 func (o RunOptions) emit(e Event) {
@@ -73,22 +77,24 @@ func (o RunOptions) emit(e Event) {
 }
 
 func Open(ctx context.Context, configDir, workspace string, options OpenOptions) (*Engine, error) {
-	dir, err := filepath.Abs(configDir)
+	dir, err := absoluteEnginePath(configDir)
 	if err != nil {
 		return nil, err
 	}
-	workspace, err = filepath.Abs(workspace)
+	workspace, err = absoluteEnginePath(workspace)
 	if err != nil {
 		return nil, err
 	}
-	var snapshot *providerconfig.Snapshot
-	if options.Ephemeral {
-		snapshot, err = providerconfig.LoadSnapshot(dir)
-	} else {
-		snapshot, err = providerconfig.PrepareSnapshot(dir)
-	}
-	if err != nil {
-		return nil, err
+	snapshot := options.Snapshot
+	if snapshot == nil {
+		if options.Ephemeral {
+			snapshot, err = providerconfig.LoadSnapshot(dir)
+		} else {
+			snapshot, err = providerconfig.PrepareSnapshot(dir)
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 	config, main := snapshot.Chat, snapshot.Main
 	life, cancel := context.WithCancel(ctx)
@@ -105,7 +111,11 @@ func Open(ctx context.Context, configDir, workspace string, options OpenOptions)
 	if options.Ephemeral {
 		e.store = session.NewMemory()
 	} else {
-		e.store, err = session.Open(filepath.Join(dir, "sessions"))
+		sessionDir := options.SessionDir
+		if sessionDir == "" {
+			sessionDir = filepath.Join(dir, "sessions")
+		}
+		e.store, err = session.Open(sessionDir)
 		if err != nil {
 			return nil, err
 		}
@@ -114,7 +124,21 @@ func Open(ctx context.Context, configDir, workspace string, options OpenOptions)
 	opened = true
 	return e, nil
 }
+
+func absoluteEnginePath(path string) (string, error) {
+	if runtime.GOOS == "windows" && strings.HasPrefix(path, `\\?\`) {
+		return path, nil
+	}
+	return filepath.Abs(path)
+}
+
 func (e *Engine) Close() error {
+	return e.CloseBy(time.Now().Add(teardownGrace))
+}
+
+// CloseBy seals Engine admission and shares the first close result. The host
+// supplies an absolute deadline so late closers use the same remaining budget.
+func (e *Engine) CloseBy(deadline time.Time) error {
 	e.mu.Lock()
 	if done := e.closeDone; done != nil {
 		e.mu.Unlock()
@@ -125,17 +149,16 @@ func (e *Engine) Close() error {
 	trigger := time.Now()
 	e.runsDone = make(chan struct{})
 	if len(e.runs) == 0 {
-		e.finishRuns(trigger)
+		e.finishRuns(time.Time{})
 	}
 	clients := e.mcpClients
 	e.mcpClients = nil
 	for run := range e.runs {
-		run.stop(trigger, context.Canceled)
+		run.stopBy(trigger, deadline)
 	}
 	e.cancel()
 	e.mu.Unlock()
 
-	deadline := trigger.Add(teardownGrace)
 	ctx, cancel := teardownContext(context.Background(), deadline)
 	defer cancel()
 	e.closeErr = closeMCPConnections(ctx, clients)
@@ -150,12 +173,34 @@ func (e *Engine) Close() error {
 	default:
 	}
 	if exitedInTime {
-		e.closeErr = errors.Join(e.closeErr, e.store.Close())
+		storeDone := make(chan error, 1)
+		go func() { storeDone <- e.store.Close() }()
+		select {
+		case err := <-storeDone:
+			e.closeErr = errors.Join(e.closeErr, err)
+		case <-ctx.Done():
+			e.closeErr = errors.Join(e.closeErr, fmt.Errorf("engine closing session store: %w", ctx.Err()))
+		}
 	} else {
 		e.closeErr = errors.Join(e.closeErr, fmt.Errorf("engine teardown waiting for active runs: %w", context.DeadlineExceeded))
 	}
 	close(e.closeDone)
 	return e.closeErr
+}
+
+// A shorter close budget can tighten cleanup already using this lifetime.
+func (r *runLifetime) stopBy(trigger, deadline time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.finished {
+		return
+	}
+	r.latchCaller()
+	r.latch(trigger, context.Canceled)
+	if limit := deadline.Add(-teardownGrace); limit.Before(r.trigger) {
+		r.latch(limit, r.cause)
+	}
+	r.cancel(context.Canceled)
 }
 
 func (e *Engine) finishRuns(at time.Time) {

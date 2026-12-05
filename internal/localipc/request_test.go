@@ -2,15 +2,65 @@ package localipc
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+func TestWaitWritesAcrossPeerDisconnect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		entered := make(chan string, 2)
+		first, second := make(chan struct{}), make(chan struct{})
+		server := testServer(t, &fakeHost{start: func(p StartTurnParams) (StartTurnResult, error) {
+			entered <- p.Input
+			if p.Input == "first" {
+				<-first
+			} else {
+				<-second
+			}
+			return StartTurnResult{TreeID: testTree, RunID: p.Input}, nil
+		}})
+		peer, serveDone := startPeer(t, server, nil)
+		client := connectClient(t, peer)
+		for _, id := range []string{"first", "second"} {
+			sendClient(t, client, id, methodStartTurn, StartTurnParams{Workspace: "w", Input: id})
+		}
+		<-entered
+		<-entered
+		_ = client.Close()
+		<-serveDone
+		done := make(chan error, 1)
+		go func() { done <- server.WaitWrites(t.Context()) }()
+		synctest.Wait()
+		close(first)
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("returned before the second write completed: %v", err)
+		default:
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+		defer cancel()
+		if err := server.WaitWrites(ctx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("WaitWrites deadline = %v", err)
+		}
+		close(second)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if err := server.WaitWrites(ctx); err != nil {
+			t.Fatalf("finished receipts required waiting: %v", err)
+		}
+	})
+}
 
 func TestConcurrentWriteRetriesShareCanonicalReceipt(t *testing.T) {
 	started := make(chan StartTurnParams, 2)

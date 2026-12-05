@@ -9,8 +9,7 @@ import (
 )
 
 func findConfigPath(configDir string) (string, error) {
-	configDir = strings.TrimSpace(configDir)
-	if configDir == "" {
+	if strings.TrimSpace(configDir) == "" {
 		return "", errors.New("config directory is required")
 	}
 	candidates := []string{
@@ -44,8 +43,7 @@ type EnsureResult struct {
 //  2. If ConfigDir already has a config file, use it
 //  3. Else write a default template (env-based keys, no secrets) as Filename
 func EnsureConfig(configDir string) (EnsureResult, error) {
-	configDir = strings.TrimSpace(configDir)
-	if configDir == "" {
+	if strings.TrimSpace(configDir) == "" {
 		return EnsureResult{}, errors.New("config directory is required")
 	}
 	if err := os.MkdirAll(configDir, 0o750); err != nil {
@@ -77,8 +75,7 @@ func EnsureConfig(configDir string) (EnsureResult, error) {
 
 // EnsureAgentsFile writes ConfigDir/AGENTS.md when missing. Existing files are left untouched.
 func EnsureAgentsFile(configDir string) (created bool, err error) {
-	configDir = strings.TrimSpace(configDir)
-	if configDir == "" {
+	if strings.TrimSpace(configDir) == "" {
 		return false, errors.New("config directory is required")
 	}
 	if err := os.MkdirAll(configDir, 0o750); err != nil {

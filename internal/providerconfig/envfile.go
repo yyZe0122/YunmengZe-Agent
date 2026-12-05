@@ -17,8 +17,7 @@ const EnvFilename = "env"
 // that are unset or empty. Existing non-empty env wins. Missing file is a no-op.
 // Lines starting with # and blank lines are ignored. Values may be single- or double-quoted.
 func LoadEnvFile(path string) error {
-	path = strings.TrimSpace(path)
-	if path == "" {
+	if strings.TrimSpace(path) == "" {
 		return nil
 	}
 	f, err := os.Open(path)
@@ -72,8 +71,7 @@ func LoadEnvFile(path string) error {
 
 // LoadEnvFromConfigDir loads ConfigDir/env if present.
 func LoadEnvFromConfigDir(configDir string) error {
-	configDir = strings.TrimSpace(configDir)
-	if configDir == "" {
+	if strings.TrimSpace(configDir) == "" {
 		return nil
 	}
 	return LoadEnvFile(filepath.Join(configDir, EnvFilename))
@@ -81,8 +79,7 @@ func LoadEnvFromConfigDir(configDir string) error {
 
 // EnsureEnvFile writes a template env file when missing (mode 0600).
 func EnsureEnvFile(configDir string) (created bool, path string, err error) {
-	configDir = strings.TrimSpace(configDir)
-	if configDir == "" {
+	if strings.TrimSpace(configDir) == "" {
 		return false, "", fmt.Errorf("config directory is required")
 	}
 	if err := os.MkdirAll(configDir, 0o750); err != nil {

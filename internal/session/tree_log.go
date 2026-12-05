@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"strings"
 	"sync"
 	"time"
 )
@@ -64,9 +66,13 @@ func OpenTreeLog(configDir string) (*TreeLog, error) {
 	if configDir == "" {
 		return nil, fmt.Errorf("%w: empty config directory", ErrInvalidTreeInput)
 	}
-	dir, err := filepath.Abs(configDir)
-	if err != nil {
-		return nil, err
+	dir := configDir
+	if runtime.GOOS != "windows" || !strings.HasPrefix(dir, `\\?\`) {
+		var err error
+		dir, err = filepath.Abs(configDir)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return &TreeLog{
 		dir:         filepath.Join(dir, "platform", "v2", "trees"),
@@ -83,22 +89,66 @@ func OpenTreeLog(configDir string) (*TreeLog, error) {
 // Append commits one event if expectedSeq matches the current head. Only an
 // expected sequence of zero can create a tree.
 func (l *TreeLog) Append(ctx context.Context, treeID string, expectedSeq int64, typ string, payload json.RawMessage) (int64, error) {
+	event, err := l.AppendEvent(ctx, treeID, expectedSeq, typ, payload)
+	if err != nil {
+		return 0, err
+	}
+	return event.Seq, nil
+}
+
+// AppendEvent returns the exact encoded event. On ErrTreeCommitUnknown it
+// returns the candidate for ConfirmEvent. Other errors return no event.
+func (l *TreeLog) AppendEvent(ctx context.Context, treeID string, expectedSeq int64, typ string, payload json.RawMessage) (TreeEvent, error) {
 	if !treeIDPattern.MatchString(treeID) || expectedSeq < 0 || !treeTypePattern.MatchString(typ) {
-		return 0, fmt.Errorf("%w: invalid tree ID, expected sequence or event type", ErrInvalidTreeInput)
+		return TreeEvent{}, fmt.Errorf("%w: invalid tree ID, expected sequence or event type", ErrInvalidTreeInput)
 	}
 	if len(payload) > treeMaxLineBytes {
-		return 0, fmt.Errorf("%w: payload exceeds %d bytes", ErrInvalidTreeInput, treeMaxLineBytes)
+		return TreeEvent{}, fmt.Errorf("%w: payload exceeds %d bytes", ErrInvalidTreeInput, treeMaxLineBytes)
 	}
 	if err := validateJSON(payload); err != nil {
-		return 0, fmt.Errorf("%w: payload: %v", ErrInvalidTreeInput, err)
+		return TreeEvent{}, fmt.Errorf("%w: payload: %v", ErrInvalidTreeInput, err)
 	}
 	if err := ioContextErr(ctx); err != nil {
-		return 0, err
+		return TreeEvent{}, err
 	}
 	if l.dir == "" {
 		return l.appendMemory(ctx, treeID, expectedSeq, typ, payload)
 	}
 	return l.appendFile(ctx, treeID, expectedSeq, typ, payload)
+}
+
+// ConfirmEvent checks the committed row and synchronizes its directory
+// before a caller publishes the row or a view replayed through it.
+func (l *TreeLog) ConfirmEvent(ctx context.Context, treeID string, candidate TreeEvent) (TreeEvent, error) {
+	if candidate.Seq <= 0 {
+		return TreeEvent{}, fmt.Errorf("%w: missing append candidate for tree %q", ErrTreeCommitUnknown, treeID)
+	}
+	replay, err := l.OpenReplay(ctx, treeID, candidate.Seq-1)
+	if err != nil {
+		return TreeEvent{}, fmt.Errorf("%w: %w", ErrTreeCommitUnknown, err)
+	}
+	defer replay.Close()
+	page, err := replay.Next(ctx, 1)
+	if err != nil {
+		return TreeEvent{}, fmt.Errorf("%w: %w", ErrTreeCommitUnknown, err)
+	}
+	if len(page) != 1 || page[0].At != candidate.At || page[0].Type != candidate.Type ||
+		!bytes.Equal(page[0].Payload, candidate.Payload) {
+		return TreeEvent{}, fmt.Errorf("%w: tree %q does not contain the candidate at seq %d", ErrTreeCommitUnknown, treeID, candidate.Seq)
+	}
+	if l.dir != "" {
+		dir := l.dir
+		if candidate.Seq > 1 {
+			dir = filepath.Join(dir, treeID)
+		}
+		if err := l.syncDirectory(dir); err != nil {
+			return TreeEvent{}, fmt.Errorf("%w: confirm tree %q publication: %w", ErrTreeCommitUnknown, treeID, err)
+		}
+	}
+	if err := ioContextErr(ctx); err != nil {
+		return TreeEvent{}, fmt.Errorf("%w: %w", ErrTreeCommitUnknown, err)
+	}
+	return page[0], nil
 }
 
 // OpenReplay opens a fixed snapshot positioned just after afterSeq.
@@ -199,26 +249,32 @@ func (r *TreeReplay) Close() error {
 }
 
 func nextTreeLine(head treeHead, typ string, payload json.RawMessage) ([]byte, treeHead, error) {
+	line, next, _, err := nextTreeCommit(head, typ, payload)
+	return line, next, err
+}
+
+func nextTreeCommit(head treeHead, typ string, payload json.RawMessage) ([]byte, treeHead, TreeEvent, error) {
 	const maxInt64 = 1<<63 - 1
 	if head.Seq == maxInt64 {
-		return nil, treeHead{}, fmt.Errorf("%w: event sequence would overflow", ErrInvalidTreeInput)
+		return nil, treeHead{}, TreeEvent{}, fmt.Errorf("%w: event sequence would overflow", ErrInvalidTreeInput)
 	}
 	event := TreeEvent{Seq: head.Seq + 1, At: now(), Type: typ, Payload: payload}
 	raw, err := json.Marshal(event)
 	if err != nil {
-		return nil, treeHead{}, fmt.Errorf("%w: encode event: %v", ErrInvalidTreeInput, err)
+		return nil, treeHead{}, TreeEvent{}, fmt.Errorf("%w: encode event: %v", ErrInvalidTreeInput, err)
 	}
 	line := encodeTreeEnvelope("event", raw)
 	if len(line) > treeMaxLineBytes {
-		return nil, treeHead{}, fmt.Errorf("%w: event line exceeds %d bytes", ErrInvalidTreeInput, treeMaxLineBytes)
+		return nil, treeHead{}, TreeEvent{}, fmt.Errorf("%w: event line exceeds %d bytes", ErrInvalidTreeInput, treeMaxLineBytes)
 	}
 	if head.End > maxInt64-int64(len(line)) {
-		return nil, treeHead{}, fmt.Errorf("%w: event offset would overflow", ErrInvalidTreeInput)
+		return nil, treeHead{}, TreeEvent{}, fmt.Errorf("%w: event offset would overflow", ErrInvalidTreeInput)
 	}
-	if _, err := decodeTreeEvent(line, event.Seq); err != nil {
-		return nil, treeHead{}, fmt.Errorf("%w: encoded event: %v", ErrInvalidTreeInput, err)
+	committed, err := decodeTreeEvent(line, event.Seq)
+	if err != nil {
+		return nil, treeHead{}, TreeEvent{}, fmt.Errorf("%w: encoded event: %v", ErrInvalidTreeInput, err)
 	}
-	return line, treeHead{Seq: event.Seq, End: head.End + int64(len(line))}, nil
+	return line, treeHead{Seq: committed.Seq, End: head.End + int64(len(line))}, committed, nil
 }
 
 func encodeTreeHead(head treeHead) []byte {

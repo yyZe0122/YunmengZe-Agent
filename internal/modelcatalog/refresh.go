@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -30,6 +31,9 @@ var embedCount = sync.OnceValue(func() int {
 // Init loads ConfigDir/cache/models.dev.json when it has at least as many
 // models as the embed, else embed. Network is never used here; Refresh is explicit.
 func Init(configDir string) {
+	if strings.TrimSpace(configDir) == "" {
+		return
+	}
 	file, err := os.Open(cachePath(configDir))
 	if err != nil {
 		return
@@ -106,12 +110,11 @@ func Refresh(ctx context.Context, configDir string) error {
 }
 
 func cachePath(configDir string) string {
-	return filepath.Join(trimSpace(configDir), CacheDirName, CacheFilename)
+	return filepath.Join(configDir, CacheDirName, CacheFilename)
 }
 
 func writeCache(configDir string, raw []byte) error {
-	configDir = trimSpace(configDir)
-	if configDir == "" {
+	if strings.TrimSpace(configDir) == "" {
 		return errors.New("config directory is required")
 	}
 	dir := filepath.Join(configDir, CacheDirName)

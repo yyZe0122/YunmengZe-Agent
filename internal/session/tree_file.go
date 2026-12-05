@@ -16,97 +16,97 @@ const treeCommitName = "commit.json"
 
 var errTreeAlreadyPublished = errors.New("tree was published by another writer")
 
-func (l *TreeLog) appendFile(ctx context.Context, id string, expected int64, typ string, payload json.RawMessage) (int64, error) {
+func (l *TreeLog) appendFile(ctx context.Context, id string, expected int64, typ string, payload json.RawMessage) (TreeEvent, error) {
 	dir := filepath.Join(l.dir, id)
 	file, head, err := l.openTreeSnapshot(ctx, dir, id)
 	if errors.Is(err, fs.ErrNotExist) {
 		if err := ioContextErr(ctx); err != nil {
-			return 0, err
+			return TreeEvent{}, err
 		}
 		if expected != 0 {
-			return 0, treeSeqConflict(id, expected, 0)
+			return TreeEvent{}, treeSeqConflict(id, expected, 0)
 		}
-		seq, createErr := l.createFileTree(ctx, dir, id, typ, payload)
+		event, createErr := l.createFileTree(ctx, dir, id, typ, payload)
 		if !errors.Is(createErr, errTreeAlreadyPublished) {
-			return seq, createErr
+			return event, createErr
 		}
 		file, head, err = l.openTreeSnapshot(ctx, dir, id)
 		if err != nil {
-			return 0, err
+			return TreeEvent{}, err
 		}
 	} else if err != nil {
-		return 0, err
+		return TreeEvent{}, err
 	}
 	for retry := false; ; retry = true {
 		_, err := l.scanPrefix(ctx, file, id, head, 0)
 		_ = file.Close()
 		if err != nil {
-			return 0, err
+			return TreeEvent{}, err
 		}
 		if retry && expected != head.Seq {
-			return 0, treeSeqConflict(id, expected, head.Seq)
+			return TreeEvent{}, treeSeqConflict(id, expected, head.Seq)
 		}
 
 		lock, err := l.lockTreeIO(ctx, dir, id, true)
 		if err != nil {
-			return 0, err
+			return TreeEvent{}, err
 		}
 		current, err := readTreeHead(dir, id)
 		if err != nil {
 			_ = unlockFile(lock)
-			return 0, err
+			return TreeEvent{}, err
 		}
 		if current != head {
 			// Capture and validate the new prefix outside the exclusive lock.
 			if err := unlockFile(lock); err != nil {
-				return 0, err
+				return TreeEvent{}, err
 			}
 			if err := ioContextErr(ctx); err != nil {
-				return 0, err
+				return TreeEvent{}, err
 			}
 			file, head, err = l.openTreeSnapshot(ctx, dir, id)
 			if err != nil {
-				return 0, err
+				return TreeEvent{}, err
 			}
 			continue
 		}
 		defer unlockFile(lock)
 		if err := ioContextErr(ctx); err != nil {
-			return 0, err
+			return TreeEvent{}, err
 		}
 		if expected != current.Seq {
-			return 0, treeSeqConflict(id, expected, current.Seq)
+			return TreeEvent{}, treeSeqConflict(id, expected, current.Seq)
 		}
-		line, next, err := nextTreeLine(current, typ, payload)
+		line, next, event, err := nextTreeCommit(current, typ, payload)
 		if err != nil {
-			return 0, err
+			return TreeEvent{}, err
 		}
-		return l.commitTreeLine(ctx, dir, id, current, next, line)
+		return l.commitTreeLine(ctx, dir, id, current, next, line, event)
 	}
 }
 
-func (l *TreeLog) createFileTree(ctx context.Context, dir, id, typ string, payload json.RawMessage) (int64, error) {
-	line, head, err := nextTreeLine(treeHead{}, typ, payload)
+func (l *TreeLog) createFileTree(ctx context.Context, dir, id, typ string, payload json.RawMessage) (TreeEvent, error) {
+	line, head, event, err := nextTreeCommit(treeHead{}, typ, payload)
 	if err != nil {
-		return 0, err
+		return TreeEvent{}, err
 	}
 	if err := ioContextErr(ctx); err != nil {
-		return 0, err
+		return TreeEvent{}, err
 	}
 	if err := ensureTreeRoot(l.dir, l.syncDirectory); err != nil {
-		return 0, err
+		return TreeEvent{}, err
 	}
 	staged, err := os.MkdirTemp(l.dir, ".create-*")
 	if err != nil {
-		return 0, err
+		return TreeEvent{}, err
 	}
 	defer os.RemoveAll(staged)
 	log, err := os.OpenFile(filepath.Join(staged, logName), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 	if err != nil {
-		return 0, err
+		return TreeEvent{}, err
 	}
 	if err := errors.Join(l.writeLine(log, line, 0), log.Close()); err != nil {
-		return 0, err
+		return TreeEvent{}, err
 	}
 	for _, entry := range []struct {
 		name string
@@ -117,96 +117,96 @@ func (l *TreeLog) createFileTree(ctx context.Context, dir, id, typ string, paylo
 	} {
 		file, err := os.OpenFile(filepath.Join(staged, entry.name), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 		if err != nil {
-			return 0, err
+			return TreeEvent{}, err
 		}
 		if err := writeTreeFile(file, entry.data); err != nil {
-			return 0, err
+			return TreeEvent{}, err
 		}
 	}
 	if err := l.syncDirectory(staged); err != nil {
-		return 0, err
+		return TreeEvent{}, err
 	}
 	if err := ioContextErr(ctx); err != nil {
-		return 0, err
+		return TreeEvent{}, err
 	}
 	if err := publishDir(staged, dir); err != nil {
 		// Windows and Unix can report different errors for an existing
 		// destination. A competing publication is handled by the normal CAS.
 		if _, statErr := os.Stat(dir); statErr == nil {
-			return 0, errTreeAlreadyPublished
+			return TreeEvent{}, errTreeAlreadyPublished
 		}
-		return 0, err
+		return TreeEvent{}, err
 	}
 	if err := l.syncDirectory(l.dir); err != nil {
-		return 0, fmt.Errorf("%w: publish tree %q: %w", ErrTreeCommitUnknown, id, err)
+		return event, fmt.Errorf("%w: publish tree %q: %w", ErrTreeCommitUnknown, id, err)
 	}
-	return head.Seq, nil
+	return event, nil
 }
 
 // commitTreeLine runs under the exclusive io.lock with a validated prefix.
-func (l *TreeLog) commitTreeLine(ctx context.Context, dir, id string, old, next treeHead, line []byte) (int64, error) {
+func (l *TreeLog) commitTreeLine(ctx context.Context, dir, id string, old, next treeHead, line []byte, event TreeEvent) (TreeEvent, error) {
 	if err := ioContextErr(ctx); err != nil {
-		return 0, err
+		return TreeEvent{}, err
 	}
 	// An initial publication may be visible while its parent sync is still
 	// pending or has failed. Durably publish the directory entry before
 	// committing the second event.
 	if old.Seq == 1 {
 		if err := l.syncDirectory(l.dir); err != nil {
-			return 0, err
+			return TreeEvent{}, err
 		}
 	}
 	path := filepath.Join(dir, logName)
 	file, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
-		return 0, treeCorrupt(id, old.End, err)
+		return TreeEvent{}, treeCorrupt(id, old.End, err)
 	}
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
-		return 0, err
+		return TreeEvent{}, err
 	}
 	if err := ioContextErr(ctx); err != nil {
-		return 0, err
+		return TreeEvent{}, err
 	}
 	switch {
 	case info.Size() < old.End:
-		return 0, treeCorrupt(id, old.End, errors.New("committed offset is past EOF"))
+		return TreeEvent{}, treeCorrupt(id, old.End, errors.New("committed offset is past EOF"))
 	case info.Size() > old.End:
 		if err := file.Truncate(old.End); err != nil {
-			return 0, err
+			return TreeEvent{}, err
 		}
 		if err := file.Sync(); err != nil {
-			return 0, err
+			return TreeEvent{}, err
 		}
 	}
 	if err := ioContextErr(ctx); err != nil {
-		return 0, err
+		return TreeEvent{}, err
 	}
 	if err := l.writeLine(file, line, old.End); err != nil {
-		return 0, err
+		return TreeEvent{}, err
 	}
 	if err := ioContextErr(ctx); err != nil {
-		return 0, err
+		return TreeEvent{}, err
 	}
 	temp, err := os.CreateTemp(dir, ".commit-*")
 	if err != nil {
-		return 0, err
+		return TreeEvent{}, err
 	}
 	defer os.Remove(temp.Name())
 	if err := writeTreeFile(temp, encodeTreeHead(next)); err != nil {
-		return 0, err
+		return TreeEvent{}, err
 	}
 	if err := ioContextErr(ctx); err != nil {
-		return 0, err
+		return TreeEvent{}, err
 	}
 	if err := l.replaceCommit(temp.Name(), filepath.Join(dir, treeCommitName)); err != nil {
-		return 0, err
+		return TreeEvent{}, err
 	}
 	if err := l.syncDirectory(dir); err != nil {
-		return 0, fmt.Errorf("%w: publish commit for tree %q: %w", ErrTreeCommitUnknown, id, err)
+		return event, fmt.Errorf("%w: publish commit for tree %q: %w", ErrTreeCommitUnknown, id, err)
 	}
-	return next.Seq, nil
+	return event, nil
 }
 
 func writeTreeFile(file *os.File, data []byte) error {

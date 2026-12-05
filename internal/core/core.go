@@ -1,0 +1,349 @@
+// Package core hosts Native turns and their committed views over local IPC.
+package core
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"sync"
+	"time"
+
+	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/internal/localipc/endpoint"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/internal/session"
+)
+
+const (
+	idleTimeout = 60 * time.Second
+	closeGrace  = 3 * time.Second
+)
+
+const errClosing = localipc.CommandError("core_closing")
+
+// Core owns one listening generation. The caller closes it on process shutdown.
+type Core struct {
+	endpoint endpoint.Endpoint
+	listener net.Listener
+	instance string
+	server   *localipc.Server
+	log      treeLog
+	factory  engineFactory
+	idleFor  time.Duration
+	life     context.Context
+	cancel   context.CancelFunc
+	cutoff   *shutdownCutoff
+
+	mu          sync.Mutex
+	closing     bool
+	deadline    time.Time
+	active      int
+	idle        *time.Timer
+	idleEpoch   uint64
+	conns       map[net.Conn]struct{}
+	workspaces  []*workspace
+	trees       map[string]*turnTree
+	workers     sync.WaitGroup
+	done        chan struct{}
+	closeErr    error
+	shutdownErr error
+
+	configMu sync.Mutex
+	snapshot *providerconfig.Snapshot
+}
+
+// shutdownCutoff keeps terminal writes independent of run cancellation and
+// exposes the same shutdown deadline to writes already in progress.
+type shutdownCutoff struct {
+	core *Core
+	done chan struct{}
+}
+
+func (ctx *shutdownCutoff) Deadline() (time.Time, bool) {
+	ctx.core.mu.Lock()
+	defer ctx.core.mu.Unlock()
+	return ctx.core.deadline, ctx.core.closing
+}
+
+func (ctx *shutdownCutoff) Done() <-chan struct{} { return ctx.done }
+func (ctx *shutdownCutoff) Value(any) any         { return nil }
+
+func (ctx *shutdownCutoff) Err() error {
+	select {
+	case <-ctx.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+type startOptions struct {
+	listen  func(context.Context, endpoint.Endpoint) (net.Listener, error)
+	log     treeLog
+	factory engineFactory
+	idleFor time.Duration
+}
+
+// Start takes ownership of the endpoint. ctx applies only to startup.
+func Start(ctx context.Context, configDir string) (*Core, error) {
+	return start(ctx, configDir, startOptions{})
+}
+
+func start(ctx context.Context, configDir string, options startOptions) (*Core, error) {
+	ep, err := endpoint.Resolve(configDir)
+	if err != nil {
+		return nil, err
+	}
+	if options.log == nil {
+		options.log, err = session.OpenTreeLog(ep.ConfigDir())
+		if err != nil {
+			return nil, err
+		}
+	}
+	if options.factory == nil {
+		options.factory = openNative
+	}
+	if options.listen == nil {
+		options.listen = endpoint.Listen
+	}
+	if options.idleFor == 0 {
+		options.idleFor = idleTimeout
+	}
+	listener, err := options.listen(ctx, ep)
+	if err != nil {
+		return nil, err
+	}
+	c := &Core{
+		endpoint: ep, listener: listener, instance: session.NewID(), log: options.log,
+		factory: options.factory, idleFor: options.idleFor, done: make(chan struct{}),
+		conns: make(map[net.Conn]struct{}), trees: make(map[string]*turnTree),
+	}
+	c.server, err = localipc.NewServer(c.instance, []string{"tree"}, c)
+	if err != nil {
+		_ = listener.Close()
+		return nil, err
+	}
+	c.life, c.cancel = context.WithCancel(context.Background())
+	c.cutoff = &shutdownCutoff{core: c, done: make(chan struct{})}
+	c.workers.Add(1)
+	c.mu.Lock()
+	c.armIdleLocked()
+	c.mu.Unlock()
+	go c.accept()
+	return c, nil
+}
+
+func (c *Core) InstanceID() string          { return c.instance }
+func (c *Core) Endpoint() endpoint.Endpoint { return c.endpoint }
+
+// Wait returns the result of the single shutdown.
+func (c *Core) Wait() error {
+	<-c.done
+	return c.closeErr
+}
+
+// Close begins shutdown if necessary, then waits for its shared result.
+func (c *Core) Close() error {
+	c.mu.Lock()
+	c.closeLocked(nil)
+	c.mu.Unlock()
+	return c.Wait()
+}
+
+func (c *Core) accept() {
+	defer c.workers.Done()
+	for {
+		conn, err := c.listener.Accept()
+		if err != nil {
+			if errors.Is(err, endpoint.ErrIdentityMismatch) {
+				continue
+			}
+			c.mu.Lock()
+			c.closeLocked(err)
+			c.mu.Unlock()
+			return
+		}
+		c.mu.Lock()
+		if c.closing {
+			c.mu.Unlock()
+			_ = conn.Close()
+			return
+		}
+		c.conns[conn] = struct{}{}
+		c.beginLocked()
+		c.mu.Unlock()
+		go c.serve(conn)
+	}
+}
+
+func (c *Core) serve(conn net.Conn) {
+	defer c.endActivity()
+	_ = c.server.Serve(conn)
+	c.mu.Lock()
+	delete(c.conns, conn)
+	last := len(c.conns) == 0
+	c.mu.Unlock()
+	if last {
+		// Keep this activity registered across the gap between receipt
+		// registration and the start of the write's host goroutine.
+		_ = c.server.WaitWrites(context.Background())
+	}
+}
+
+func (c *Core) beginActivity() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closing {
+		return false
+	}
+	c.beginLocked()
+	return true
+}
+
+func (c *Core) beginLocked() {
+	c.workers.Add(1)
+	c.active++
+	c.disarmIdleLocked()
+}
+
+func (c *Core) endActivity() {
+	c.mu.Lock()
+	c.active--
+	c.armIdleLocked()
+	c.mu.Unlock()
+	c.workers.Done()
+}
+
+func (c *Core) armIdleLocked() {
+	if c.closing || c.active != 0 {
+		return
+	}
+	c.idleEpoch++
+	epoch := c.idleEpoch
+	c.idle = time.AfterFunc(c.idleFor, func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if !c.closing && c.active == 0 && c.idleEpoch == epoch {
+			c.closeLocked(nil)
+		}
+	})
+}
+
+func (c *Core) disarmIdleLocked() {
+	if c.idle != nil {
+		c.idleEpoch++
+		c.idle.Stop()
+		c.idle = nil
+	}
+}
+
+func (c *Core) closeLocked(cause error) {
+	if c.closing {
+		return
+	}
+	c.closing = true
+	c.deadline = time.Now().Add(closeGrace)
+	timer := time.AfterFunc(closeGrace, func() { close(c.cutoff.done) })
+	c.disarmIdleLocked()
+	conns := make([]net.Conn, 0, len(c.conns))
+	for conn := range c.conns {
+		conns = append(conns, conn)
+	}
+	engines := make([]workspaceEngine, 0, len(c.workspaces))
+	for _, w := range c.workspaces {
+		if w.engine != nil {
+			engines = append(engines, w.engine)
+		}
+	}
+	c.cancel()
+	go c.shutdown(cause, c.deadline, timer, conns, engines)
+}
+
+type shutdownResult struct {
+	err    error
+	doneAt time.Time
+}
+
+func (c *Core) shutdown(cause error, deadline time.Time, timer *time.Timer, conns []net.Conn, engines []workspaceEngine) {
+	jobs := 2 + len(conns) + len(engines)
+	results := make(chan shutdownResult, jobs)
+	runJob := func(job func() error) {
+		err := job()
+		results <- shutdownResult{err: err, doneAt: time.Now()}
+	}
+	go runJob(c.listener.Close)
+	for _, conn := range conns {
+		go runJob(func() error {
+			err := conn.Close()
+			if errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			return err
+		})
+	}
+	for _, engine := range engines {
+		go runJob(func() error { return engine.CloseBy(deadline) })
+	}
+	go runJob(func() error {
+		c.workers.Wait()
+		return c.server.WaitWrites(c.cutoff)
+	})
+	closeErr := collectShutdown(deadline, jobs, results, c.cutoff.Done())
+	timer.Stop()
+	c.mu.Lock()
+	c.closeErr = errors.Join(cause, closeErr, c.shutdownErr)
+	close(c.done)
+	c.mu.Unlock()
+}
+
+func collectShutdown(deadline time.Time, jobs int, results <-chan shutdownResult, cutoff <-chan struct{}) error {
+	var closeErr error
+	completed := 0
+	timedOut := false
+	record := func(result shutdownResult) {
+		completed++
+		closeErr = errors.Join(closeErr, result.err)
+		if result.doneAt.After(deadline) {
+			timedOut = true
+		}
+	}
+collect:
+	for completed < jobs {
+		select {
+		case result := <-results:
+			record(result)
+		case <-cutoff:
+			for completed < jobs {
+				select {
+				case result := <-results:
+					record(result)
+				default:
+					timedOut = true
+					break collect
+				}
+			}
+		}
+	}
+	if timedOut && !errors.Is(closeErr, context.DeadlineExceeded) {
+		closeErr = errors.Join(closeErr, fmt.Errorf("core shutdown: %w", context.DeadlineExceeded))
+	}
+	return closeErr
+}
+
+func (c *Core) recordShutdownError(err error) bool {
+	if err == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.closing {
+		return false
+	}
+	c.shutdownErr = errors.Join(c.shutdownErr, err)
+	return true
+}
+
+func commandError(code localipc.CommandError, err error) error {
+	return fmt.Errorf("%w: %w", code, err)
+}

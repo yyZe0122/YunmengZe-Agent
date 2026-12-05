@@ -1,6 +1,7 @@
 package localipc
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -297,6 +298,29 @@ type receipt struct {
 	signature requestSignature
 	done      chan struct{}
 	bytes     []byte // immutable once done closes
+}
+
+// WaitWrites waits for every write registered at the time of the call. A
+// disconnected peer may have registered a write whose host call has yet to run.
+func (s *Server) WaitWrites(ctx context.Context) error {
+	s.writeMu.Lock()
+	var pending []<-chan struct{}
+	for _, r := range s.writes {
+		select {
+		case <-r.done:
+		default:
+			pending = append(pending, r.done)
+		}
+	}
+	s.writeMu.Unlock()
+	for _, done := range pending {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
 }
 
 func (s *Server) registerWrite(req Request) (*receipt, string) {
