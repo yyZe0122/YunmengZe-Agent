@@ -11,7 +11,7 @@
 - provider 的 `apiKey` / `headers`、MCP 的 `env` / `headers`、当前搜索后端的 `searxng_url` / `tavily_key` 支持整个值为 `{env:NAME}` 或 `{file:path}`。相对文件基于配置目录，主模型或已启用功能的引用值缺失或为空时阻止启动；其他模型记录为不可用，选择时明确报错。不支持嵌入字符串。认证头的引用值应包含完整 `Bearer ...`。
 - 修改 JSON 或密钥后重启。启动一次读取 JSON、环境和密钥引用，固定为 Engine 快照；以后首次使用其他模型也不重读文件，启动时记录的解析失败也不会重试读取。禁用的 web / MCP 不解析专用密钥引用；未知 JSON 字段仍拒绝。适配器按模型引用惰性创建。已启用的技能在每次运行开始发现，正文按需读取。[文件技能](skills.md#文件技能)
 
-全局 `<config>` 和项目 `<workspace>/.starscode` 各可放置默认 `AGENTS.md`，并用各自的 `agents/index.json` 配置 Provider 实例、完整模型引用和任务角色的规则。规则在每次根轮或 Native 叶子调用启动时读取。[运行规则](skills.md#运行规则) · [规则索引 Schema](../../configs/agents-index.schema.json)
+全局 `<config>` 和项目 `<workspace>/.starscode` 各可放置默认 `AGENTS.md`，并用各自的 `agents/index.json` 配置 Provider 实例、完整模型引用和任务角色的规则。规则在每次根轮或 Native 子任务调用时读取。[运行规则](skills.md#运行规则) · [规则索引 Schema](../../configs/agents-index.schema.json)
 
 `starscode config validate` 使用同一套启动快照规则。主模型和已启用功能依赖通过时返回成功，其他模型的不可用原因写入 stderr；这只确认本地配置解析，不验证远端认证或模型能力，也不逐个创建适配器。未使用模型的缺失凭证可以保留，但 JSON 结构错误、未知字段、非法任务角色名或模型用途槽引用格式错误仍会拒绝加载。
 
@@ -74,7 +74,7 @@
 
 顶层 `roles` 是可省略的字符串数组，例如 `"roles": ["reviewer"]`。名称区分大小写，须匹配 `^[a-z][a-z0-9_-]{0,63}$`。非法名称、重复条目以及使用内置保留名 `general`、`explore`、`web` 都会导致配置加载失败，Core 返回 `config_error`。[角色校验](../../internal/providerconfig/resolve.go)
 
-自定义任务角色可通过 Core 的 `start_turn.role` 或工具的 `task.kind` 选择，沿用所在节点的默认模型和权限计算。新根和新叶子默认 `general`，`explore` 始终只读，`web` 仅用于同时启用 task 和 web 时的叶子。[轮次准入](architecture.md#driver-生命周期与轮次准入) · [子任务工具](tools.md)
+自定义任务角色可通过 Core 的 `start_turn.role` 或工具的 `task.kind` 选择，沿用所在节点的默认模型和权限计算。新根和新子任务默认 `general`，`explore` 始终只读。`web` 是子任务角色，需同时启用 task 和 web。[轮次准入](architecture.md#driver-生命周期与轮次准入) · [子任务工具](tools.md)
 
 ## chat
 
@@ -88,6 +88,7 @@
 | `compaction.enabled` | `true` | 自动压缩和超限重试；不关闭基础打包与手动压缩 |
 | `skills.enabled` | `true` | 技能发现、有界提示词目录、工具、补全和技能 slash 展开。规则与 `chat.commands` 独立可用 |
 | `task.enabled` | `true` | 子任务工具和委派提示 |
+| `task.max_concurrency` | `2` | 整数 1–16。同一 Core 代次内所有工作区和任务树共用这些执行槽，由同一 FIFO 队列发放 |
 | `task.max_depth` | `5` | 整数 0–8。根深度为 0，设为 0 时只允许根节点 |
 | `task.max_tree_nodes` | `128` | 整数 1–256。Core 按节点 ID 跨轮去重计数，包含根节点 |
 | `web.enabled` | `true` | 内置网页工具、web 子任务入口及搜索后端初始化 |
@@ -99,7 +100,7 @@
 
 省略 `chat`、使用 `chat: null` 或省略单项时使用默认值。三个运行上限字段的显式 `null` 和错型值都会报错。每次用户提交新建预算，父会话、子任务和自动压缩共享。手动 `/compact` 独立运行。见[执行流程](architecture.md#执行流程)。
 
-即使 `chat.task.enabled` 为 `false`，启动快照仍会校验 `chat.task.max_depth` 和 `chat.task.max_tree_nodes`。两个字段的显式 `null`、非整数或越界值会导致加载失败，Core 返回 `config_error`。Core 在树的首个新格式根轮冻结两个结构上限，续轮沿用原值，新树采用当前配置快照。[Core 任务树准入](architecture.md#core-任务树准入)
+启动快照会校验 `chat.task.max_concurrency`、`chat.task.max_depth` 和 `chat.task.max_tree_nodes`，包括 `chat.task.enabled` 为 `false` 时。显式 `null`、非整数或越界值会导致配置加载失败，Core 返回 `config_error`。深度和节点数在树的首个新格式根轮冻结。执行槽数量取自本代 Core 的配置快照，重启后按新快照调度已有树的新轮次。[Core 任务树准入](architecture.md#core-任务树准入) · [执行槽调度](architecture.md#core-执行槽调度)
 
 启用技能后，提示词目录额度由本轮初始输入预算和工具定义大小计算。完整目录可通过技能工具及显式技能命令访问。见[技能目录额度](skills.md#文件技能)。
 

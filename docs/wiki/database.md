@@ -55,31 +55,35 @@ Linux 和 macOS 使用 `flock`，Windows 使用 `LockFileEx`。同一会话的�
 
 `OpenReplay` 从指定序号之后读取，允许游标从 0 至快照的提交序号。每次 `Next` 可请求 1 至 64 条，单页读取最多 16 MiB。后续追加只在更新的快照中可见。取消后保留原游标。内存后端同样校验事件并按预期序号提交，持有自己的载荷副本，打开和分页均为进程内操作。源码见[树事件日志](../../internal/session/tree_log.go)和[磁盘存储](../../internal/session/tree_file.go)。
 
-Core 在 `run.started` 和 Native 叶子的 `driver.event`（`event.type` 为 `task_start`）载荷中写入非敏感 `selection`。它记录 `driver`、`provider`、`model`（完整引用）、`role`、`requested_mode`、`effective_mode`、`effective_permission`（数值掩码）和 `backend_ref`（续接标识）。[选择记录](../../internal/driver/selection.go)
+Core 在 `run.started` 和 Native 子任务的 `driver.event`（`event.type` 为 `task_start`）载荷中写入非敏感 `selection`。它记录 `driver`、`provider`、`model`（完整引用）、`role`、`requested_mode`、`effective_mode`、`effective_permission`（数值掩码）和 `backend_ref`（续接标识）。[选择记录](../../internal/driver/selection.go)
 
-冷重放按已提交选择恢复根节点最近的选择及叶子的初始权限上限，并校验节点绑定、角色、模式及父子权限。部分字段缺失、已记录的选择在后续起始事件中消失，或绑定与权限违反约束时，Core 返回 `storage_error`。[树记录校验](../../internal/core/tree_selection.go)
+冷重放按已提交选择恢复根节点最近的选择及子节点的初始权限上限，并校验节点绑定、角色、模式及父子权限。部分字段缺失、已记录的选择在后续起始事件中消失，或绑定与权限违反约束时，Core 返回 `storage_error`。[树记录校验](../../internal/core/tree_selection.go)
 
 早期 Core（M1.3）记录可以整体缺少 `selection`。状态查询可直接重放旧树日志，首次实际续接从同工作区的 Native 私有根会话读取已存模式、模型和角色，并在新提交的 `run.started` 补齐选择。[旧根续接](../../internal/core/turn.go)
 
-当前 `run.started` 和 Native 叶子 `driver.event`（`task_start`）在 `selection` 旁保存 `rules` 摘要，上限 64 KiB。`sources` 按层级记录 `level`、作用域内相对路径 `file`、合并后码点数 `merged_runes` 和保留码点数 `kept_runes`。`overrides` 按覆盖顺序记录 `name`、`from`、`to`、`cleared`。`truncated` 标记是否截断，`bytes` 和 `sha256` 取自最终规则文本，`delivery` 记录 `method` 与 `state`。树日志中的规则摘要只含这些字段。[摘要结构](../../internal/driver/rules.go)
+当前 `run.started` 和 Native 子任务的 `driver.event`（`task_start`）在 `selection` 旁保存 `rules` 摘要，上限 64 KiB。`sources` 按层级记录 `level`、作用域内相对路径 `file`、合并后码点数 `merged_runes` 和保留码点数 `kept_runes`。`overrides` 按覆盖顺序记录 `name`、`from`、`to`、`cleared`。`truncated` 标记是否截断，`bytes` 和 `sha256` 取自最终规则文本，`delivery` 记录 `method` 与 `state`。树日志中的规则摘要只含这些字段。[摘要结构](../../internal/driver/rules.go)
 
 Native 的初始 `delivery.method` 为 `native_system_prompt`。非空规则包的初始状态为 `prepared`，空包为 `empty`。`rules.applied` 回执记录 `run_id`、`task_id`、`start_seq` 和 `sha256`。提交后，`turn_rules` 将该次起始记录的顶层 `state` 投影为 `applied`，摘要仍反映起始时的 `delivery`。[查询与回执校验](../../internal/core/tree_rules.go)
 
-M1.3 的历史起始记录可同时缺少 `selection` 和 `rules`，M2.1 的历史记录带 `selection` 但没有 `rules`。两类记录均可冷重放，`turn_rules` 返回 `unrecorded` 状态。从首个带规则摘要的根轮起，根及其 Native 叶子的每条起始记录都须带完整摘要。
+M1.3 的历史起始记录可同时缺少 `selection` 和 `rules`，M2.1 的历史记录带 `selection` 但没有 `rules`。两类记录均可冷重放，`turn_rules` 返回 `unrecorded` 状态。从首个带规则摘要的根轮起，根及其 Native 子任务的每条起始记录都须带完整摘要。
 
 冷重放从已提交日志验证 CRC32C。Core 在提交和重放时共用校验，检查摘要字段、层级与覆盖链、码点预算、截断标记、字节数和哈希格式，并将回执与当次起始事件的运行、节点、序号和哈希核对。摘要残缺、格式回退及错绑或重复回执均返回 `storage_error`。历史校验只使用当时已提交的记录。[树记录重放](../../internal/core/tree.go)
 
 ### 任务树准入与重放
 
-新格式的 `run.started` 额外保存冻结的 `tree_limits`（`max_depth`、`max_tree_nodes`）和本轮根 `budget`。预算记录用 `duration_ns` 保存整数纳秒，省略 `steps` 时步数不限，可选 `deadline` 使用以 `Z` 结尾的 UTC RFC3339Nano。[根轮记录](../../internal/core/tree.go) · [预算格式](../../internal/core/tree_budget.go)
+`run.started` 保存 `scheduler_version=1`、冻结的 `tree_limits`（`max_depth`、`max_tree_nodes`）和本轮根 `budget`。根节点初始投影为 `queued`，轮级状态在 `run.finished` 前投影为 `running`。预算记录用 `duration_ns` 保存整数纳秒，省略 `steps` 时步数不限，可选 `deadline` 使用以 `Z` 结尾的 UTC RFC3339Nano。[根轮记录](../../internal/core/tree.go) · [预算格式](../../internal/core/tree_budget.go)
 
-每次子节点准入提交一条 `task.admitted`。`run_id`、`task_id`、`parent_task_id`、`parent_seq` 和 `depth` 记录运行、节点和父边。`op` 为 `create` 或 `resume`，`source` 为 `host` 或 `native_sync`，`selection` 保存本次选择和有效权限。`sampled_at`、`remaining`、`budget` 分别保存 UTC 采样时间、采样余量和有效预算。节点首次获准显式绝对截止时另记 `first_deadline`。[准入记录](../../internal/core/tree_tasks.go)
+每次子节点准入提交一条 `task.admitted` 并投影为 `admitted`。`run_id`、`task_id`、`parent_task_id`、`parent_seq` 和 `depth` 记录运行、节点和父边。`op` 为 `create` 或 `resume`，当前 `source` 为 `host`，旧 Native 同步叶子记录为 `native_sync`。`selection` 保存本次选择和有效权限。`sampled_at`、`remaining`、`budget` 分别保存 UTC 采样时间、采样余量和有效预算。节点首次获准显式绝对截止时另记 `first_deadline`。[准入记录](../../internal/core/tree_tasks.go)
 
-Native 叶子的 `driver.event`（`task_start`）用 `admission_seq` 引用本次 `task.admitted`，同时记录实际启动的 `selection` 和 `rules`。`rules.applied.start_seq` 仍指向实际 `task_start`。`TreeView.TreeState` 投影本轮节点，`ParentTaskID` 对应实际父节点。子节点获准后为 `admitted`，Native 叶子实际启动后变为 `running`。[树状态投影](../../internal/core/tree.go) · [启动关联校验](../../internal/core/tree_selection.go)
+`task.state` 用 `admission_seq` 标识当次调用，根调用用 `run.started` 的序号。`task.state(waiting)` 用 `children` 列出当批获准子任务的准入序号，同一条事件将父节点转为 `waiting`、子节点转为 `queued`。根首次获槽及父节点重新获槽时写 `task.state(running)`。Native 子任务首次 `running` 由实际启动的 `driver.event`（`task_start`）投影。[调度状态投影](../../internal/core/tree_scheduler.go)
 
-热提交与冷重放共用结构校验，逐条核验根与父链、父边绑定、深度、节点数以及权限和预算的收窄。重放用记录的 `sampled_at` 核对绝对截止，并校验有效预算不超过采样余量、采样余量不超过祖先上限。新格式的必填字段缺失、非法 `null`、格式回退或违反结构约束均返回 `storage_error`。[结构校验](../../internal/core/tree_tasks.go)
+已启动的子任务以带 `event.state` 的 `task_end` 收口，值为 `completed`、`failed` 或 `cancelled`。启动前结束的子任务使用 `task.state(failed)` 或 `task.state(cancelled)`。最后一个子项结算时，在同一投影中将仍有效的等待父节点转为 `queued`。`task.cancel_requested` 记录首次封住的调用及原因，覆盖该次调用及其后代。`run.finished` 最后确定根节点和轮次终态。[调度记录](../../internal/core/tree_scheduler.go) · [子任务结算](../../internal/core/scheduler_turn.go)
 
-合法的 M1.3、M2.1 和 M2.2 旧树可直接冷重放。旧 Native 叶子按根的直接子节点跨轮去重，保留已记录的首轮权限，首次新格式准入为旧叶子建立预算上限。旧树首次按新格式续写时，若历史深度或节点数超出拟绑定的上限，会返回 `tree_depth_limit` 或 `tree_node_limit`，旧树头保留，仍可查询。[历史投影](../../internal/core/tree.go) · [旧树续写](../../internal/core/turn.go)
+新格式的子任务 `driver.event` 以 `admission_seq` 绑定本次 `task.admitted`，同一节点续接后使用新的序号。`task_start` 保存实际启动时的 `selection` 和 `rules`，`rules.applied.start_seq` 指向该条 `task_start`。`TreeView.TreeState` 投影本轮节点，`ParentTaskID` 对应实际父节点。[树状态投影](../../internal/core/tree.go) · [规则回执校验](../../internal/core/tree_rules.go)
+
+热提交与冷重放共用结构和状态转移校验，只发布已确认的连续日志前缀。重放逐条核验根与父链、父边绑定、深度、节点数以及权限和预算的收窄。`sampled_at` 用于核对绝对截止，有效预算须在采样余量内，采样余量须在祖先上限内。调用进入终态后，晚到的输出、回执、派发或唤醒均被拒绝。日志中出现终态回退、取消标记后向该次子树新增派发、错绑准入序号或结构字段非法时，返回 `storage_error`。[结构校验](../../internal/core/tree_tasks.go) · [调度校验](../../internal/core/tree_scheduler.go)
+
+M1.3–M2.3 的已提交历史按原格式冷重放，包括仅有 `task.admitted` 的旧节点。原父节点可通过宿主续接旧 `native_sync` 子任务，沿用节点 ID、绑定、首轮权限和已记录的预算上限，权限继续排除 `Task`。缺少选择记录的旧叶子在实际续接时核验私有会话，首次按新格式准入时建立预算上限。旧树首次绑定结构上限时，历史深度或节点数超限会分别返回 `tree_depth_limit` 或 `tree_node_limit`，旧树头仍可查询。缺少 `run.finished` 的旧轮查询返回 `run_unresolved`，冷查询直接读取日志。[历史投影](../../internal/core/tree.go) · [续接准入](../../internal/core/tree_tasks.go) · [旧树查询](../../internal/core/turn.go)
 
 ## v1 历史与续写分支
 

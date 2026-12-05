@@ -38,7 +38,7 @@ Engine 的会话 Store 为私有成员，CLI / TUI 通过 Engine 管理会话。
 | 能力 | 装配与边界 | 关闭后的行为 |
 | --- | --- | --- |
 | 技能 | 每次运行复用一次发现结果。[feature_skills.go](../../internal/agent/feature_skills.go) | 跳过目录扫描、提示词目录、技能工具、补全和技能展开 |
-| 子任务 | 负责叶子会话与独立批次调度。[feature_task.go](../../internal/agent/feature_task.go) | 不注册 task，不注入委派提示 |
+| 子任务 | 创建和续接子会话，向 Core 提交任务批次或在直连路径中同步执行。[feature_task.go](../../internal/agent/feature_task.go) | 不注册 task，不注入委派提示 |
 | Web | [feature_web.go](../../internal/agent/feature_web.go)；工具只接收自身 WebConfig | 不注册搜索 / 提取，也不创建或恢复 web 子任务 |
 | MCP | [mcp.go](../../internal/agent/mcp.go)；按会话 / 服务缓存连接，由 Engine 统一关闭 | 不注册工具、不解析专用依赖或连接服务 |
 | 自动压缩 | [compact.go](../../internal/agent/compact.go)与主循环 | 不自动摘要或超限重试；手动压缩和基础打包仍可用 |
@@ -63,13 +63,13 @@ providers 不依赖 tools，tools 不依赖 providerconfig。session 负责会�
 
 `core.Start` 按操作系统用户和规范化配置目录取得监听权，每次启动生成独立的实例 ID。启动、握手、`ping` 和 `status` 无需 Engine。首次有效轮次从现有配置读取快照，同一代的 Engine 共用该快照。实际目录相同的工作区路径共用一次 Engine 装配。缺少配置或凭证时，新轮次返回错误。会话 Store 保持在 Engine 内部，Core 的 Native 会话存入 `<config>/platform/v2/native-sessions/`。[工作区装配](../../internal/core/workspace.go)
 
-每棵树同一时间持有一份运行租约。`start_turn` 提交并发布 `run.started` 后返回树 ID 和运行 ID。Driver 事件和 `run.finished` 按树序号追加，IPC 使用实际落盘事件的时间戳、序号和对应快照。快照按任务投影状态及截短正文。`status` 可装载冷树并建立订阅边界。新一代看到旧轮次尚无终态时返回 `run_unresolved`，后续查询重新读取日志。取消必须匹配树 ID 和运行 ID，轮次在 Driver 退出且终态发布后归还租约。[运行租约](../../internal/core/turn.go) · [树发布与重放](../../internal/core/tree.go)
+每棵树同一时间持有一份运行租约。`start_turn` 提交并发布 `run.started` 后返回树 ID 和运行 ID。Driver 事件和 `run.finished` 按树序号追加，IPC 使用实际落盘事件的时间戳、序号和对应快照。快照按任务投影状态及截短正文。`status` 可装载冷树并建立订阅边界。新一代看到旧轮次尚无终态时返回 `run_unresolved`，后续查询重新读取日志。取消整轮须匹配树 ID 和运行 ID，轮次在 Driver 退出且终态发布后归还租约。[运行租约](../../internal/core/turn.go) · [树发布与重放](../../internal/core/tree.go)
 
 连续 60 秒没有连接、待处理写请求、工作区装配或活动轮次时，Core 停止接入并撤下监听端点。握手、空闲订阅和客户端断连后的待处理写请求都算活动。断连只结束连接。空闲退出和宿主调用 `Close` 共用一次关停，从首次触发起给全部 Engine、终态补写和传输清理同一个 3 秒截止时间。超时返回可识别的截止错误，正在使用的存储由写者保留。[Core 关停](../../internal/core/core.go)
 
 ### Driver 生命周期与轮次准入
 
-`internal/driver` 统一后端会话的生命周期。`Describe` 声明支持的模式、可强制的工具权限、`StrictPlan`、审批桥需求、宿主任务与原生续接能力。`Open` 新建后端会话，`Resume` 使用句柄 `Ref()` 提供的非敏感标识续接。两者返回绑定本轮选择的句柄。Core 确认起始事件已提交并发布后调用 `RunTurn`，每个成功取得的句柄都由 Core 调用 `Close`。当前注册的 `native` 支持 `agent`、严格 `plan` 和原生续接，叶子任务由工作区 Engine 同步执行。[Driver 接口](../../internal/driver/turn.go) · [Native 适配器](../../internal/driver/native/turn.go)
+`internal/driver` 统一后端会话的生命周期。`Describe` 声明支持的模式、可强制的工具权限、`StrictPlan`、审批桥需求、宿主任务与原生续接能力。`Open` 新建后端会话，`Resume` 使用句柄 `Ref()` 提供的非敏感标识续接。两者返回绑定本轮选择的句柄。Core 确认起始事件已提交并发布、根节点获槽后调用 `RunTurn`，每个成功取得的句柄都由 Core 调用 `Close`。当前注册的 `native` 支持 `agent`、严格 `plan` 和原生续接，并声明 `HostTasks=true`。在 Core 路径中，宿主通过为当次调用绑定的 `TaskHooks` 接管同步 `task` 批次的派发和等待，每项工具调用都经过 `Registry.Execute`。[Driver 接口](../../internal/driver/turn.go) · [Native 适配器](../../internal/driver/native/turn.go) · [宿主回调](../../internal/core/scheduler_turn.go)
 
 新根默认使用 `native`、配置的主模型、`agent` 和 `general`。`model` 使用完整 `provider/model` 引用，`provider` 校验引用的实例前缀。同一节点绑定 Driver、后端会话和角色，更换 Driver 或角色会返回 `binding_mismatch`。续轮省略字段时沿用最近一次已提交选择。Native 根可在空闲轮界更换完整模型引用，包括切到另一已配置的 Provider 实例。根角色为 `general` 或自定义角色时，也可在空闲轮界显式切换 `plan` ↔ `agent`。变更须通过本轮准入。[轮次选择](../../internal/core/selection.go)
 
@@ -77,27 +77,35 @@ providers 不依赖 tools，tools 不依赖 providerconfig。session 负责会�
 
 严格只读轮次在 `Open` 或 `Resume` 前要求 Driver 支持 `plan` 且声明 `StrictPlan`，否则返回 `strict_plan_unsupported`。其他无法落实的权限组合、所需审批桥缺席和不支持原生续接分别返回 `permission_unsupported`、`approval_unavailable` 和 `resume_unsupported`。[准入错误](../../internal/driver/selection.go)
 
-Core 在 `Open` 或 `Resume` 前按已准入的选择解析规则，将本轮不可变的 `RuleBundle` 随 `TurnSpec` 交给 Driver。Native 叶子按自己的选择解析规则，新叶子在创建会话前解析，续接时使用已绑定的模型和角色。直连 CLI 和 TUI 由 Engine 在未收到规则包时读取规则。显式传入的空包也是本轮结果。[规则读取顺序](skills.md#运行规则) · [规则包](../../internal/driver/rules.go)
+Core 在 `Open` 或 `Resume` 前按已准入的选择解析规则，将本轮不可变的 `RuleBundle` 随 `TurnSpec` 交给 Driver。Native 子任务按自己的选择解析规则，新子任务在创建会话前解析，续接时使用已绑定的模型和角色。直连 CLI 和 TUI 由 Engine 在未收到规则包时读取规则。显式传入的空包也是本轮结果。[规则读取顺序](skills.md#运行规则) · [规则包](../../internal/driver/rules.go)
 
 ### Core 任务树准入
 
-Core 的 `AdmitChild` 在树锁内核验活动运行租约和父节点当次调用，校验归属、深度、节点数、权限和预算，再提交一条 `task.admitted`。确认提交后才发布节点和推进 IPC 游标。根深度为 0，子深度为父深度加 1，父边在首次准入时固定。`max_tree_nodes` 按整棵树跨轮的不同节点计数，包含根节点。达到节点上限后仍可在原父节点下续接已有节点。[子节点准入](../../internal/core/tree_tasks.go)
+Core 在树锁内核验活动运行租约和父节点当次调用，校验归属、深度、节点数、权限和预算，再提交一条 `task.admitted`。直接父节点须处于 `running`，更上层的祖先可以处于 `waiting`。确认提交后才发布节点和推进 IPC 游标。根深度为 0，子深度为父深度加 1，父边在首次准入时固定。`max_tree_nodes` 按整棵树跨轮的不同节点计数，包含根节点。同一节点的活动调用独占准入，释放后原父节点可用新的准入序号续接，节点数保持原值。[子节点准入](../../internal/core/tree_tasks.go)
 
-父节点须具有 `Task` 权限，子节点的权限沿父链收窄，续接时还受首次获准权限约束。有 `Task` 权限的只读父节点可派生只读子节点。节点达到 `max_depth` 时清除 `Task` 位，`max_depth=0` 时根也适用。Native 同步子任务始终为叶子。Native 的工具列表、执行入口和委派提示均使用本轮有效的 `Task` 位。[根轮选择](../../internal/core/selection.go) · [主循环](../../internal/agent/loop.go)
+父节点须具有 `Task` 权限，子节点的权限沿父链收窄，续接时还受首次获准权限约束。有 `Task` 权限的只读父节点可派生只读子节点。节点达到 `max_depth` 时清除 `Task` 位，`max_depth=0` 时根也适用。绑定宿主派发回调、有效权限含 `Task` 且深度未达上限时，Native 子任务可再委派。Native 的工具列表、执行入口和委派提示均使用本轮有效的 `Task` 位。[根轮选择](../../internal/core/selection.go) · [主循环](../../internal/agent/loop.go)
 
-步数、有效耗时和绝对截止沿祖先链收紧。Core 以祖先上限、准入时采样的实际余量及节点自身已记录的上限共同限制本次预算，显式请求可进一步收窄。兄弟任务共享实际余量，准入授予上限，模型请求按实际消费计步。每个 Native 叶子有独立的有效耗时计时器，和根计时器一起在 `ask_user` 等待时暂停，最后一个问答结束后恢复。绝对截止照常生效。[预算校验](../../internal/core/tree_budget.go) · [Native 计量](../../internal/agent/budget.go)
+步数、有效耗时和绝对截止沿祖先链收紧。Core 以祖先上限、准入时采样的实际余量及节点自身已记录的上限共同限制本次预算，显式请求可进一步收窄。Native 推理或自动压缩每次领步时，原子核验并扣减当前节点及祖先链上的有限步数。让槽等待计入有效耗时，`ask_user` 等待暂停相关有效耗时计时，绝对截止继续按墙钟计算。[预算校验](../../internal/core/tree_budget.go) · [Native 计量](../../internal/agent/budget.go)
+
+### Core 执行槽调度
+
+同一 Core 代次内，新根、获准子任务和恢复运行的父任务共享一个 FIFO 就绪队列，执行槽数量由 `chat.task.max_concurrency` 决定。普通 `task` 形成单项批次，连续的 `independent=true` 调用组成一批。
+
+父任务持槽完成本批准入和拒绝。有子项获准时，Core 在一次调度决定中登记父任务等待的批次、归还父槽并将获准子项送入就绪队列。最后一个子项结算后，仍有效的父任务进入队尾，重新获槽才继续推理或执行后续工具。等待期间父任务保留树和私有会话租约。即使只有一个执行槽，三层 Native 任务 `A → B → C` 也能逐级运行，再按 `C → B → A` 返回。[执行槽与取消](../../internal/core/scheduler.go) · [批次派发与唤醒](../../internal/core/scheduler_turn.go)
 
 ## 本机 IPC 线协议
 
 每帧以 4 字节大端整数记录载荷长度，随后是 1 字节至 1 MiB 的 UTF-8 JSON 对象。`kind` 区分握手、请求、回执、快照和事件。固定字段区分大小写，事件 `payload` 保留原始 JSON 值。所有树游标在线上使用十进制字符串。[帧编解码](../../internal/localipc/frame.go)
 
-首帧 `hello` 按连接协商版本和双方支持的能力，`hello_ack` 返回协商结果及实例 ID。当前版本为 1.2。握手及每次写帧限 5 秒，握手后读帧从首字节开始计时，空闲连接可以继续等待。[连接状态机](../../internal/localipc/protocol.go)
+首帧 `hello` 按连接协商版本和双方支持的能力，`hello_ack` 返回协商结果及实例 ID。当前版本为 1.3。握手及每次写帧限 5 秒，握手后读帧从首字节开始计时，空闲连接可以继续等待。[连接状态机](../../internal/localipc/protocol.go)
 
 `start_turn` 可带五个可选字符串 `driver`、`provider`、`model`、`mode` 和 `role`。客户端在写帧前、服务端在登记写请求前检查该连接是否协商到至少 1.1 且包含 `turn_selection`。未经协商使用任一新字段会返回 `unsupported_command`，显式填写默认值也适用。1.0 请求格式仍可用，新字段参与类型化参数摘要。[写请求参数](../../internal/localipc/request.go)
 
-请求携带实例 ID 和请求 ID。请求 ID 使用 `[A-Za-z0-9_.:-]` 中的 1 至 64 个字符。启动轮次、取消及问答回执在每代实例内按请求 ID、方法和类型化参数去重，成功与失败回执都可在同代重连后取回。每代留存最多 4096 个写请求 ID，单份留存回执最多 1 KiB（含帧长度头）。连接协商 1.2 与 `turn_rules` 后，`start_turn` 的 `rules_error` 回执带有诊断 `detail`，必要时按 UTF-8 字符边界截短，使完整帧符合此上限。[请求分发与回执](../../internal/localipc/request.go)
+协商 1.3 和 `turn_deadline` 后，`start_turn` 可带整数 `timeout_ms`（1–86400000 毫秒）。Core 首次受理根轮时在提交 `run.started` 前取时，将绝对截止写入 `budget.deadline`。根排队、等待子任务和问答等待均计入墙钟。省略该字段时使用既有预算。客户端在写帧前、服务端在登记写请求前核验协商结果，缺少该能力时返回 `unsupported_command`。原始毫秒值参与幂等签名，相同请求重取原回执，计时从首次受理起算。复用请求 ID 并改动该值会返回 `request_id_conflict`。[能力协商](../../internal/localipc/protocol.go) · [写请求和签名](../../internal/localipc/request.go) · [根轮截止](../../internal/core/turn.go)
 
-协商 1.2 与 `turn_rules` 后，可调用同名只读方法查询已提交日志，包括冷树。请求带 `tree_id`、`run_id` 和 `after_seq`。每页返回下一条根或 Native 叶子的起始记录，含 `task_id`、`start_seq`、起始摘要 `rules`（如有记录）和截至本次查询所见树头的投递 `state`。`after_seq` 从 `"0"` 开始，后续用返回的 `start_seq` 续查，两者均为十进制字符串。相同 `task_id` 的多次调用可用 `start_seq` 区分。`[]` 表示已读完，未协商该能力时查询返回 `unsupported_command`。[查询格式](../../internal/localipc/rules.go) · [规则状态投影](../../internal/core/tree_rules.go)
+请求携带实例 ID 和请求 ID。请求 ID 使用 `[A-Za-z0-9_.:-]` 中的 1 至 64 个字符。启动轮次、取消及问答回执在每代实例内按请求 ID、方法和类型化参数去重，成功与失败回执都可在同代重连后取回。每代留存最多 4096 个写请求 ID，单份留存回执最多 1 KiB（含帧长度头）。连接协商至少 1.2 与 `turn_rules` 后，`start_turn` 的 `rules_error` 回执带有诊断 `detail`，必要时按 UTF-8 字符边界截短，使完整帧符合此上限。[请求分发与回执](../../internal/localipc/request.go)
+
+协商至少 1.2 与 `turn_rules` 后，可调用同名只读方法查询已提交日志，包括冷树。请求带 `tree_id`、`run_id` 和 `after_seq`。每页返回下一条根或 Native 子任务的起始记录，含 `task_id`、`start_seq`、起始摘要 `rules`（如有记录）和截至本次查询所见树头的投递 `state`。`after_seq` 从 `"0"` 开始，后续用返回的 `start_seq` 续查，两者均为十进制字符串。相同 `task_id` 的多次调用可用 `start_seq` 区分。`[]` 表示已读完，未协商该能力时查询返回 `unsupported_command`。[查询格式](../../internal/localipc/rules.go) · [规则状态投影](../../internal/core/tree_rules.go)
 
 宿主提交树事件后提供同树、同序号的投影。订阅回执给出树头，之后按游标补发历史或发送该树头的快照，再发送连续的实时事件。每树保留最多 64 帧、4 MiB 历史，按最长合法订阅 ID 对应的完整帧计费。每连接实时队列最多 32 帧、2 MiB，另外可等待或排队发送最多 32 份控制回执。队列溢出只关闭该连接。接收端按最后完整应用的序号续订，退订回执发出后该订阅结束。[树发布与订阅](../../internal/localipc/subscription.go)
 
@@ -137,7 +145,7 @@ Engine 在各轮重建的工具注册表之间共享一份文件证明缓存。�
 
 `read` 使用固定缓冲逐块扫描，只保留当前页。默认模式同时校验 UTF-8、计算原始字节哈希和统计行数。快页读取到页满即停止，字节游标直接定位。初始大小超过 8 MiB 或默认扫描越过上限时使用快页，已有证明保持原值。返回前按完整序列化 JSON 校验页大小，保留可继续的行号或原始字节位置。源码见[文件读取](../../internal/tools/read.go)。
 
-[子会话](../../internal/agent/feature_task.go)通过 task 执行，共享 Engine 和工作目录，但不继承父会话完整消息；父会话只接收结果。子会话都是叶子，权限受父轮和角色约束。`task_id` 续接保留角色、模型及节点权限上限。同一模型批次中连续且显式标为 independent 的 task 使用两个 worker 调度；普通工具和依赖任务串行。独立性由主模型判断，要求目标独立且修改文件不重叠；内置文件写入串行并保留哈希冲突检查，共享目录并不提供 shell / 编辑器事务隔离。主 Agent 负责整合。模型回退规则见[配置](configuration.md)。
+[子会话](../../internal/agent/feature_task.go)通过 `task` 执行，共享 Engine 和工作目录。子会话独立保存消息，父会话接收子任务结果。`task_id` 续接保留角色、模型及节点权限上限。Core 通过执行槽调度子任务。直连 CLI 和 TUI 同步执行叶子子会话，连续的 `independent=true` 调用最多使用两个 worker。调用模型根据目标和修改文件是否重叠判断独立性。内置文件修改串行执行并检查哈希冲突，共享目录中的外部 shell 和编辑器可并行修改文件。模型回退规则见[配置](configuration.md)。
 
 ## 上下文与压缩
 
@@ -145,7 +153,7 @@ Native 的普通推理请求以两条 system 消息开头。第一条按顺序�
 
 运行开始构造这两条消息，并用于每次工具步骤、纠偏、压缩重建和超限重试。工具定义按名称排序并每轮估算一次。两条 system 消息之后依次追加旧的原生回放或文本摘要、必要的续接提示，以及按会话内 ID 增量读取的未归档记录。本地 token 估算包含原始协议状态。参阅[提示词与历史](../../internal/agent/prompt.go)和[技能目录额度](skills.md#文件技能)。
 
-Core 中的 Native 根和叶子使用非空规则包时，在首次主推理请求组装完毕、调用 Provider 前确认 `rules.applied` 回执已提交。提交未确认时停止派发。每次调用最多确认一次，回执只证明本地请求已装入规则。[请求组装](../../internal/agent/loop.go) · [规则回执](database.md#v2-树事件日志)
+Core 中的 Native 根和子任务使用非空规则包时，在首次主推理请求组装完毕、调用 Provider 前确认 `rules.applied` 回执已提交。提交未确认时停止派发。每次调用最多确认一次，回执只证明本地请求已装入规则。[请求组装](../../internal/agent/loop.go) · [规则回执](database.md#v2-树事件日志)
 
 Engine 在内存中按 Provider ID、实际模型 ID 和请求种类分别校准主对话、子对话及文本摘要。倍率初始为 1。完整终态提供正的输入用量时，用 `PromptTokens()` 除以本次实际发送的估算量，将结果限制在 1 到 2 后以精确分数替换倍率。`PromptTokens()` 汇总未缓存输入、缓存读取和缓存写入。主对话及子对话的估算包含打包后的消息和工具定义，文本摘要估算最终两条消息。原生压缩的用量只用于上报。见[用量校准](../../internal/agent/context_budget.go)。
 
@@ -167,7 +175,9 @@ Responses 模型显式开启 `nativeCompaction` 时优先处理全部未归档�
 
 工具错误作为观察保存，供模型下一轮处理。provider 在未交付任何流事件前可进行有限重试，已输出的部分内容会在中断时保存。[StreamAccumulator](../../pkg/providerapi/provider.go)分别累积正文与思考增量，在完成或中断时读取字符串，使用后不复制累加器。主循环会话读写失败会结束本轮。CLI 输出写入失败会取消本轮并返回原始写入错误。
 
-根运行首次取消、有效耗时预算到期或 Engine 关闭时，停止新推理、工具派发和子任务启动，并锁定一次截止时间 `D = 触发时刻 + 3 秒`。父任务、并行子任务、shell / MCP 进程终止、已展示的助手响应与工具结果补写及租约释放共用 `D`。运行会返回原始取消或到期原因，并报告收尾错误。单次工具超时只结束当次调用，每次提交重新计量。
+Core 的 `cancel_run(tree_id, run_id)` 取消整轮。进程内的 `Core.CancelSubtree(driver.ParentRef)` 按树、轮次、节点和准入序号取消当次子树。取消、墙钟到期和 Core 关停会封住对应范围的新派发、移除待派项并通知非终态后代。单支取消或失败时，父任务收到该支的工具错误，健康的兄弟任务继续。取消与自然完成在同一次调用上裁决一次。[级联取消](../../internal/core/scheduler.go)
+
+取消、预算到期或关停后，收尾使用首次有效触发时刻加 3 秒作为共享截止 `D`。墙钟到期以约定的截止时刻为触发时间。受影响的进程终止、结果和终态补写、提交确认及句柄和租约释放共用 `D` 或已有的更早截止。到期仍有执行者或写者时，Core 报告 `deadline_exceeded`，保留正在使用的资源及已确认的提交边界。Core 关停负责并发关闭共享 Engine。单次工具超时约束当次调用，每次提交重新计量。[Core 关停](../../internal/core/core.go)
 
 文件会话的 `io.lock` 等待遵循调用的取消与截止时间。写者在跨进程等锁期间释放 Store 的内部互斥锁，取得 `io.lock` 后在落盘前再次检查上下文、租约与 Store 状态。即使 `io.lock` 仍被占用，会话操作结束时也会释放自己的 `turn.lock`。主循环与手动压缩都在持有租约时恢复未归档的尾批结果。[会话存储](database.md)
 

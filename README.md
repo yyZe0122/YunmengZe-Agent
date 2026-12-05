@@ -11,7 +11,7 @@ A text-based coding agent for your terminal, written in Go. Explore a codebase, 
 - **Workspace search** — `glob` and `grep` respect `.gitignore` by default and report skipped entries and truncation.
 - **Your choice of model** — connect OpenAI-compatible Chat Completions, Responses, Anthropic Messages or Gemini services, including compatible local endpoints.
 - **Local and ephemeral sessions** — Files hold conversation history and compacted context by default. Use `--ephemeral` to keep conversations in memory until exit.
-- **Optional capabilities** — load file-based skills and MCP servers, run up to two independent child tasks and search the web. Each capability can be disabled in configuration.
+- **Optional capabilities** — load file-based skills and MCP servers, delegate child tasks and search the web. Each capability can be disabled in configuration.
 - **One executable** — `starscode` runs on Windows, Linux and macOS; no separate service is needed.
 
 Conversation storage is local. Model calls and enabled web and MCP tools use the services you configure.
@@ -106,7 +106,9 @@ Each submission shares a budget of 32 model requests and 30 minutes of active ti
 
 The first root turn with recorded limits fixes `chat.task.max_depth` (default `5`, `0` for root only) and `chat.task.max_tree_nodes` (default `128` distinct nodes across turns, including the root) for the Core tree. Core checks these limits, ancestor permissions, remaining steps and active time, and inherited deadlines in one atomic admission. [Core task tree admission](docs/wiki/architecture.md#core-任务树准入)
 
-Cancelling the root turn, exhausting its active-time budget or shutting down the Engine starts one shared three-second grace period for process cleanup, session saves and lease release. Session I/O lock waits respect that deadline. Healthy MCP connections remain cached for child task continuation and close concurrently on shutdown. [Execution and cancellation](docs/wiki/architecture.md#错误与取消)
+`chat.task.max_concurrency` sets the number of execution slots shared by all workspaces and trees in a Core instance (default `2`, range `1`–`16`). A parent waiting for a child batch yields its slot and rejoins the FIFO queue when the batch settles. The in-process CLI and TUI run up to two independent leaf tasks concurrently. [Core task scheduling](docs/wiki/architecture.md#core-执行槽调度)
+
+Core cancellation cascades from a root or selected subtree to its active descendants. The affected calls share a three-second cleanup window from the first effective trigger for process termination, final writes and lease release. Session I/O lock waits respect that deadline. Healthy MCP connections can be reused when resuming a child task and close concurrently on shutdown. [Execution and cancellation](docs/wiki/architecture.md#错误与取消)
 
 The following switches default to `true`, including when omitted. Set a switch to `false` to disable that capability. Existing sessions remain stored.
 
@@ -152,7 +154,7 @@ Double-click `docs/wiki/index.html` to read the wiki offline, or run `start-wiki
 
 The internal `session.History` reads v1 sessions and lets the caller resume a legacy root by creating one v2 branch at a verified log boundary. `session.TreeLog` stores v2 events on disk or in memory with sequence-checked appends and paged snapshots. The CLI and TUI still use the v1 Store. [Session storage](docs/wiki/database.md#v1-历史与续写分支)
 
-Local IPC 1.2 uses bounded JSON frames, version negotiation, idempotent commands and tree subscriptions that resume through replay or a snapshot. Connections that negotiate `turn_rules` can page through committed rule summaries and delivery states. [Local IPC protocol](docs/wiki/architecture.md#本机-ipc-线协议)
+Local IPC 1.3 uses bounded JSON frames, version negotiation, idempotent commands and resumable tree subscriptions. A connection that negotiates `turn_deadline` can set a server-side wall-clock deadline with the optional `start_turn.timeout_ms` (1–86,400,000 ms). `turn_rules` allows paged queries of committed rule summaries and delivery states. [Local IPC protocol](docs/wiki/architecture.md#本机-ipc-线协议)
 
 `internal/core` hosts Native turns over local IPC. Core resolves the turn selection and checks the effective tool permissions against the Driver's capabilities before opening or resuming a backend session. It opens one Engine per workspace directory on demand and holds one run lease per tree. Committed tree events advance the subscription cursor, while Native conversation history lives under `platform/v2/native-sessions/`. Core withdraws its endpoint after 60 seconds without activity and uses one three-second deadline for shutdown. [Core lifecycle](docs/wiki/architecture.md#core-生命周期)
 

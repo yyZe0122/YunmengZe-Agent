@@ -11,7 +11,7 @@
 - **工作区搜索**支持 `glob` 和 `grep`，默认遵循 `.gitignore`，并报告跳过项与截断原因。
 - **自由选择模型**：支持 OpenAI 兼容 Chat Completions、Responses、Anthropic Messages 和 Gemini，也可连接兼容协议的本地服务。
 - **本地与临时会话**：默认将对话和压缩后的上下文保存在本地文件。使用 `--ephemeral` 时，会话只保留在本进程内存中，退出即释放。
-- **可选功能**包括文件技能、MCP 服务、子任务和网页搜索，均可通过配置单独关闭。最多并行执行两个独立子任务。
+- **可选功能**包括文件技能、MCP 服务、子任务和网页搜索，均可通过配置单独关闭。
 - **单个可执行文件**：`starscode` 支持 Windows、Linux 和 macOS，无需单独启动后台服务。
 
 会话数据保存在本地。模型调用以及启用的网页和 MCP 工具会访问所配置的服务。
@@ -98,7 +98,7 @@ starscode run --json "总结当前工作区的修改"
 
 通过 `STARSCODE_HOME` 可以更换配置目录。对话保存在其中的 `sessions/`，可用 `starscode sessions check` 检查文件完整性。`agent.local.json` 优先于 `agent.json`，两者不合并。其他 provider 和模型可参照[配置示例](configs/agent.json.example)填写。
 
-`AGENTS.md` 运行规则分八级。先读全局 `<config>`，再读项目 `<workspace>/.starscode`，每个作用域依次应用默认文件、Provider 实例、完整模型引用和任务角色的规则。高优先级的同名块覆盖先前定义。每次根轮或 Native 叶子调用对最终规则文本计算 SHA-256。[运行规则](docs/wiki/skills.md#运行规则)
+`AGENTS.md` 运行规则分八级。先读全局 `<config>`，再读项目 `<workspace>/.starscode`，每个作用域依次应用默认文件、Provider 实例、完整模型引用和任务角色的规则。高优先级的同名块覆盖先前定义。每次根轮或 Native 子任务调用对最终规则文本计算 SHA-256。[运行规则](docs/wiki/skills.md#运行规则)
 
 模型提示词中的技能目录只列有限数量的 ID 和描述，正文按需加载。关闭文件技能后，运行规则和 `chat.commands` 模板仍可用。见[规则、技能与模板](docs/wiki/skills.md)。
 
@@ -106,7 +106,9 @@ starscode run --json "总结当前工作区的修改"
 
 Core 在首个新格式根轮为整棵树冻结 `chat.task.max_depth`（默认 `5`，`0` 只允许根节点）及 `chat.task.max_tree_nodes`（默认 `128`，跨轮去重且包含根节点）。子节点在同一次原子准入中受这两个上限、祖先权限、剩余步数和有效耗时，以及继承的绝对截止约束。[Core 任务树准入](docs/wiki/architecture.md#core-任务树准入)
 
-根轮取消、根有效耗时到期或 Engine 关闭时，父任务和子任务共用一次 3 秒宽限，用于进程终止、会话补写和租约释放。会话 `io.lock` 按该截止时间等待。健康的 MCP 连接可在子任务续接时复用，Engine 关闭时并发释放。[执行与取消](docs/wiki/architecture.md#错误与取消)
+`chat.task.max_concurrency` 设置同一 Core 内所有工作区和任务树共用的执行槽数量，默认 `2`，范围 `1`–`16`。父任务等待子批次时归还执行槽，批次结算后进入 FIFO 队尾。直连 CLI 和 TUI 最多并行执行两个独立叶子任务。[Core 执行槽调度](docs/wiki/architecture.md#core-执行槽调度)
+
+Core 取消可从根任务或指定子树级联到活动后代。受影响的调用从首次有效触发起共用 3 秒收尾宽限，用于终止进程、补写记录和释放租约。会话 `io.lock` 按该截止时间等待。健康的 MCP 连接可在子任务续接时复用，Engine 关闭时并发释放。[执行与取消](docs/wiki/architecture.md#错误与取消)
 
 以下开关默认均为 `true`，省略时也保持启用。设为 `false` 可关闭对应能力，已有会话继续保留。
 
@@ -152,7 +154,7 @@ TUI 要求输入和输出都连接到终端。脚本调用使用 `starscode run`
 
 内部 `session.History` 只读访问 v1 会话，首次续写旧根会话时在校验过的日志末端建立唯一的 v2 分支。`session.TreeLog` 支持在磁盘或内存中按预期序号追加 v2 事件，并提供快照分页。CLI 和 TUI 仍使用 v1 Store。[会话存储](docs/wiki/database.md#v1-历史与续写分支)
 
-本机 IPC 1.2 支持有界 JSON 帧、版本协商、幂等命令，以及通过事件补发或快照恢复树订阅。协商 `turn_rules` 的连接可分页查询已提交的规则摘要和投递状态。[本机 IPC 线协议](docs/wiki/architecture.md#本机-ipc-线协议)
+本机 IPC 1.3 支持有界 JSON 帧、版本协商、幂等命令以及可恢复的树订阅。协商 `turn_deadline` 后可用可选的 `start_turn.timeout_ms`（1–86400000 毫秒）设置服务端墙钟截止。`turn_rules` 支持分页查询已提交的规则摘要和投递状态。[本机 IPC 线协议](docs/wiki/architecture.md#本机-ipc-线协议)
 
 `internal/core` 通过本机 IPC 执行 Native 轮次。打开或续接后端会话前，Core 确定轮次选择，并校验 Driver 能否落实本轮的有效工具权限。Core 按实际工作区目录装配 Engine，每棵树同时保有一份运行租约。已提交的树事件推进订阅游标，Native 对话保存在 `platform/v2/native-sessions/`。Core 连续空闲 60 秒后撤下端点，关停过程共用一次 3 秒截止时间。[Core 生命周期](docs/wiki/architecture.md#core-生命周期)
 
