@@ -214,7 +214,7 @@ func TestCoreRulesReceiptCommitAndCancellation(t *testing.T) {
 				waitRuleSignal(t, confirmed)
 				_, err := c.TurnRules(localipc.TurnRulesParams{TreeID: start.TreeID, RunID: start.RunID})
 				requireCode(t, err, errStorage)
-				if rows := readTree(t, log, start.TreeID); len(rows) != 1 || requests.Load() != 0 {
+				if rows := readTree(t, log, start.TreeID); len(rows) != 2 || requests.Load() != 0 {
 					t.Fatalf("unconfirmed run committed %d rows and made %d requests", len(rows), requests.Load())
 				}
 			case "provider error after receipt":

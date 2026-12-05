@@ -32,6 +32,13 @@ type taskRequest struct {
 	Independent bool    `json:"independent"`
 }
 
+type hostedTaskPlan struct {
+	parent context.Context
+	work   driver.TaskWork
+}
+
+type hostedTaskKey struct{}
+
 func (e *Engine) registerTask(r *tools.Registry, s session.Session, options RunOptions, budget *runBudget) {
 	if !e.Config.TaskEnabled() {
 		return
@@ -43,7 +50,12 @@ func (e *Engine) registerTask(r *tools.Registry, s session.Session, options RunO
 	roles = append(roles, e.taskRoles...)
 	roleEnum, _ := json.Marshal(roles)
 	schema := `{"prompt":{"type":"string"},"kind":{"type":"string","enum":` + string(roleEnum) + `},"model":{"type":"string","description":"Full provider/model reference for a new child"},"task_id":{"type":"string"},"independent":{"type":"boolean"}}`
-	r.Register(tools.Tool{Name: "task", ReadOnly: true, RootOnly: true, Effects: driver.Task, Description: "Use a leaf child for substantial separable work. Explore is always read-only. Set independent=true only when there are no dependencies or overlapping write paths with siblings. At most two independent tasks run together. The parent integrates and verifies results. Supply the returned task_id to continue an existing child. Children inherit plan restrictions.", Schema: tools.Schema(schema, "prompt"), Handler: func(ctx context.Context, env tools.Env, raw json.RawMessage) (any, error) {
+	hosted := options.Tasks.Dispatch != nil
+	description := "Use a leaf child for substantial separable work. Explore is always read-only. Set independent=true only when there are no dependencies or overlapping write paths with siblings. At most two independent tasks run together. The parent integrates and verifies results. Supply the returned task_id to continue an existing child. Children inherit plan restrictions."
+	if hosted {
+		description = "Delegate substantial separable work. Explore is always read-only. Set independent=true only when there are no dependencies or overlapping write paths with siblings. The parent integrates and verifies results. Supply the returned task_id to continue an existing child. Children inherit plan restrictions."
+	}
+	r.Register(tools.Tool{Name: "task", ReadOnly: true, RootOnly: !hosted, Effects: driver.Task, Description: description, Schema: tools.Schema(schema, "prompt"), Handler: func(ctx context.Context, env tools.Env, raw json.RawMessage) (any, error) {
 		var a taskRequest
 		if err := tools.Decode(raw, &a); err != nil {
 			return nil, err
@@ -59,25 +71,23 @@ func (e *Engine) registerTask(r *tools.Registry, s session.Session, options RunO
 		if err != nil {
 			return nil, err
 		}
-		var node driver.AdmittedNode
-		if options.Tasks.Admit != nil {
-			node, err = options.Tasks.Admit(ctx, driver.NodeSpec{TaskID: a.ID, Selection: selection})
-			if err != nil {
-				return nil, err
+		if hosted {
+			plan, ok := ctx.Value(hostedTaskKey{}).(*hostedTaskPlan)
+			if !ok {
+				return nil, errors.New("hosted task requires a batch")
 			}
-			selection = node.Selection
-			var cancel context.CancelFunc
-			ctx, cancel = budget.taskContext(ctx, node.ParentRef, node.Budget)
-			defer cancel()
+			deadline, _ := ctx.Deadline()
+			plan.work = driver.TaskWork{
+				Spec: driver.NodeSpec{TaskID: a.ID, Selection: selection}, Deadline: deadline,
+				Run: func(ctx context.Context, node driver.AdmittedNode, turn driver.TurnOptions) (string, error) {
+					return e.runHostedTask(ctx, plan.parent, s, node, a, rules, options, turn, budget)
+				},
+			}
+			return tools.Result{}, nil
 		}
 		if a.ID == "" {
 			item := session.Session{ParentID: s.ID, Kind: selection.Role, Workspace: s.Workspace, Mode: session.Mode(selection.Mode), Model: selection.Model}
-			var child session.Session
-			if options.Tasks.Admit != nil {
-				child, err = e.store.CreateChild(ctx, node.TaskID, item)
-			} else {
-				child, err = e.store.Create(ctx, item)
-			}
+			child, err := e.store.Create(ctx, item)
 			if err != nil {
 				return nil, err
 			}
@@ -90,9 +100,6 @@ func (e *Engine) registerTask(r *tools.Registry, s session.Session, options RunO
 			Emit:      func(event Event) { event.TaskID = id; options.emit(event) },
 			taskStart: func() (driver.RuleReceipt, error) {
 				event := Event{Type: "task_start", TaskID: id, Text: selection.Role}
-				if options.Tasks.Start != nil {
-					return options.Tasks.Start(node, rules.Summary())
-				}
 				options.emit(event)
 				return nil, nil
 			},
@@ -113,23 +120,59 @@ func (e *Engine) registerTask(r *tools.Registry, s session.Session, options RunO
 			text, runErr = e.run(ctx, id, a.Prompt, childOptions, budget)
 		}
 		runErr = runContextError(ctx, runErr)
-		status := "completed"
-		if runErr != nil {
-			status = runErr.Error()
-		}
-		result := map[string]string{"result": text}
-		if runErr != nil {
-			result["error"] = status
-		}
-		digestInput, _ := json.Marshal(result)
-		result["task_id"] = id
-		result["result"] = tools.BoundText(text, 10000)
-		if runErr != nil {
-			result["error"] = tools.BoundText(status, 1000)
-		}
-		encoded, _ := json.Marshal(result)
-		return tools.Result{Text: string(encoded), Failed: runErr != nil, Digest: sha256.Sum256(digestInput)}, nil
+		return taskResult(id, text, runErr), nil
 	}})
+}
+
+func taskResult(id, text string, err error) tools.Result {
+	result := map[string]string{"result": text}
+	if err != nil {
+		result["error"] = err.Error()
+	}
+	digestInput, _ := json.Marshal(result)
+	result["task_id"] = id
+	result["result"] = tools.BoundText(text, 10000)
+	if err != nil {
+		result["error"] = tools.BoundText(err.Error(), 1000)
+	}
+	encoded, _ := json.Marshal(result)
+	return tools.Result{Text: string(encoded), Failed: err != nil, Digest: sha256.Sum256(digestInput)}
+}
+
+func (e *Engine) runHostedTask(ctx, parentCtx context.Context, parent session.Session, node driver.AdmittedNode, req taskRequest, rules driver.RuleBundle, parentOptions RunOptions, turn driver.TurnOptions, budget *runBudget) (text string, err error) {
+	ctx, cancel := budget.taskContext(ctx, parentCtx, node.ParentRef, node.Budget)
+	defer cancel()
+	ctx, finish, err := e.beginRun(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer finish()
+	defer observeTaskCancellation(ctx, turn.Tasks)()
+	defer func() { err = runContextError(ctx, err) }()
+	if err := runExpiry(ctx); err != nil {
+		return "", err
+	}
+	selected := node.Selection
+	if req.ID == "" {
+		if _, err := e.store.CreateChild(ctx, node.TaskID, session.Session{
+			ParentID: node.ParentTaskID, Kind: selected.Role, Workspace: parent.Workspace, Mode: session.Mode(selected.Mode), Model: selected.Model,
+		}); err != nil {
+			return "", err
+		}
+	}
+	options := RunOptions{
+		Selection: &selected, Rules: &rules, Emit: turn.Emit, Tasks: turn.Tasks, taskParent: parent,
+		taskStart: func() (driver.RuleReceipt, error) { return turn.TaskStarted(rules.Summary()) },
+	}
+	if parentOptions.Ask != nil {
+		options.Ask = func(ctx context.Context, q Question) (string, error) {
+			if q.TaskID == "" {
+				q.TaskID = node.TaskID
+			}
+			return parentOptions.Ask(ctx, q)
+		}
+	}
+	return e.run(ctx, node.TaskID, req.Prompt, options, budget)
 }
 
 func (e *Engine) selectTask(ctx context.Context, parent session.Session, env tools.Env, hooks driver.TaskHooks, req taskRequest) (driver.Selection, error) {
@@ -163,14 +206,14 @@ func (e *Engine) selectTask(ctx context.Context, parent session.Session, env too
 		}
 	} else {
 		child, err := e.store.Get(ctx, req.ID)
-		if hooks.Admit != nil && errors.Is(err, fs.ErrNotExist) {
+		if hooks.Dispatch != nil && errors.Is(err, fs.ErrNotExist) {
 			return driver.Selection{}, driver.TaskParentMismatch
 		}
 		if err != nil {
 			return driver.Selection{}, err
 		}
 		if child.ParentID != parent.ID {
-			if hooks.Admit != nil {
+			if hooks.Dispatch != nil {
 				return driver.Selection{}, driver.TaskParentMismatch
 			}
 			return driver.Selection{}, errors.New("task_id does not belong to this parent session")

@@ -54,6 +54,10 @@ func TestWorkspaceSingleFlightAliasAndIndependentFactory(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeCoreConfig(t, config, "http://127.0.0.1")
+	infoA, err := os.Stat(dirA)
+	if err != nil {
+		t.Fatal(err)
+	}
 	synctest.Test(t, func(t *testing.T) {
 		type open struct {
 			name     string
@@ -66,6 +70,9 @@ func TestWorkspaceSingleFlightAliasAndIndependentFactory(t *testing.T) {
 		factoryErr := errors.New("factory failed")
 		factory := func(ctx context.Context, config, dir string, options agent.OpenOptions) (workspaceEngine, error) {
 			name := filepath.Base(dir)
+			if info, err := os.Stat(dir); err == nil && os.SameFile(infoA, info) {
+				name = "a"
+			}
 			opens <- open{name, options.Snapshot, options.SessionDir}
 			if name == "a" {
 				<-release
@@ -186,7 +193,7 @@ func TestWorkspaceReopensRenamedDirectory(t *testing.T) {
 			requireStatus(t, c, localipc.RunParams{TreeID: got.TreeID, RunID: got.RunID}, completed)
 			rows := readTree(t, log, got.TreeID)
 			var record startRecord
-			if len(rows) != 2 || rows[0].Type != runStarted || json.Unmarshal(rows[0].Payload, &record) != nil ||
+			if len(rows) != 3 || rows[0].Type != runStarted || json.Unmarshal(rows[0].Payload, &record) != nil ||
 				record.Workspace != resolved || record.RunID != got.RunID {
 				t.Fatalf("rows for %q = %+v, record = %+v", resolved, rows, record)
 			}
@@ -261,7 +268,7 @@ func TestContinuationRejectsRecreatedWorkspace(t *testing.T) {
 		requireStatus(t, first, localipc.RunParams{TreeID: start.TreeID, RunID: start.RunID}, completed)
 		rows := readTree(t, log, start.TreeID)
 		var record startRecord
-		if len(rows) != 2 || json.Unmarshal(rows[0].Payload, &record) != nil || record.Workspace != path || record.WorkspaceID != workspaceID {
+		if len(rows) != 3 || json.Unmarshal(rows[0].Payload, &record) != nil || record.Workspace != path || record.WorkspaceID != workspaceID {
 			t.Fatalf("persisted workspace binding = %+v, rows = %+v", record, rows)
 		}
 		if err := os.Rename(a, b); err != nil {

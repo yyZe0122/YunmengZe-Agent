@@ -1,6 +1,9 @@
 package driver
 
-import "time"
+import (
+	"context"
+	"time"
+)
 
 // ParentRef identifies one admission in an active run. The host supplies it.
 type ParentRef struct {
@@ -48,6 +51,44 @@ type AdmittedNode struct {
 	Selection    Selection
 	Budget       TaskBudget
 }
+
+// TaskWork has passed tool validation. Run is called after the host grants a slot.
+type TaskWork struct {
+	Spec     NodeSpec
+	Deadline time.Time
+	Run      func(context.Context, AdmittedNode, TurnOptions) (string, error)
+	// Settled can record a result while the parent is waiting. Dispatch
+	// calls it serially as results become available, outside scheduler and tree locks.
+	Settled func(TaskResult)
+}
+
+type TaskResult struct {
+	Node     AdmittedNode
+	Text     string
+	Err      error
+	Executed bool
+}
+
+type TaskTerminal string
+
+const (
+	TaskCompleted TaskTerminal = "completed"
+	TaskFailed    TaskTerminal = "failed"
+	TaskCancelled TaskTerminal = "cancelled"
+)
+
+func (s TaskTerminal) Valid() bool {
+	return s == TaskCompleted || s == TaskFailed || s == TaskCancelled
+}
+
+// Cancellation carries the triggering time through asynchronous context wakeups.
+type Cancellation struct {
+	At    time.Time
+	Cause error
+}
+
+func (c Cancellation) Error() string { return c.Cause.Error() }
+func (c Cancellation) Unwrap() error { return c.Cause }
 
 const (
 	TaskParentMismatch SelectionError = "task_parent_mismatch"

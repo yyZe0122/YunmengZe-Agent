@@ -13,6 +13,7 @@ type Event struct {
 	Text    string             `json:"text,omitempty"`
 	Tool    string             `json:"tool,omitempty"`
 	Usage   *providerapi.Usage `json:"usage,omitempty"`
+	State   TaskTerminal       `json:"state,omitempty"`
 }
 
 type TurnRequest struct {
@@ -24,6 +25,7 @@ type TurnOptions struct {
 	Emit         func(Event)
 	Tasks        TaskHooks
 	RulesApplied RuleReceipt
+	TaskStarted  func(RuleSummary) (RuleReceipt, error)
 }
 
 type TurnRunner interface {
@@ -51,11 +53,12 @@ type Handle interface {
 	Close(ctx context.Context) error
 }
 
-// TaskHooks bind task operations and the trusted meter to this root turn.
+// TaskHooks are bound to one invocation, including each resumed child.
 type TaskHooks struct {
 	Parent    ParentRef
 	BindMeter func(BudgetMeter)
 	Lookup    func(taskID string) (Selection, bool)
 	Admit     func(context.Context, NodeSpec) (AdmittedNode, error)
-	Start     func(AdmittedNode, RuleSummary) (RuleReceipt, error)
+	Dispatch  func(context.Context, []TaskWork) []TaskResult
+	Cancel    func(Cancellation)
 }

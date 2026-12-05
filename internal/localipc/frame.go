@@ -201,6 +201,9 @@ func checkRequestParams(method string, params any) error {
 		})
 	case methodStartTurn:
 		return checkTypedRequestParams(params, func(p StartTurnParams) error {
+			if err := p.ValidateTimeout(); err != nil {
+				return err
+			}
 			for _, value := range []*string{p.SessionID, p.Driver, p.Provider, p.Model, p.Mode, p.Role} {
 				if value != nil && !utf8.ValidString(*value) {
 					return errFrameUTF8

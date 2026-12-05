@@ -32,11 +32,15 @@ func TestTaskTreeReplayRejectsDamagedNewRecords(t *testing.T) {
 		leftReq, rightReq := taskSpec("host", driver.Agent), taskSpec("host", driver.Agent)
 		leftReq.Permission = new(driver.Task | driver.FileWrite)
 		leftReq.Budget.Steps = new(2)
-		left, right := admit(run.tasks.Parent, leftReq), admit(run.tasks.Parent, rightReq)
+		right := admit(run.tasks.Parent, rightReq)
+		leftBranch, stop := startHostedCall(t, run.ctx, run.tasks, leftReq)
+		defer stop()
+		left := leftBranch.node
 		childReq := rightReq
 		childReq.Budget.Steps = new(1)
 		childReq.Budget.Deadline = new(time.Now().Add(time.Hour))
 		child := admit(left.ParentRef, childReq)
+		stop()
 		nativeHost := admit(run.tasks.Parent, taskSpec(driver.NativeID, driver.Agent))
 		weakHost := admit(run.tasks.Parent, taskSpec("weak", driver.Agent))
 		finish()
@@ -44,14 +48,24 @@ func TestTaskTreeReplayRejectsDamagedNewRecords(t *testing.T) {
 		_, next, finishNext := startTaskTreeRun(t, c, calls, localipc.StartTurnParams{Workspace: dir, SessionID: &started.TreeID})
 		defer finishNext()
 		leftReq.TaskID, rightReq.TaskID = left.TaskID, right.TaskID
-		left, right = admit(next.tasks.Parent, leftReq), admit(next.tasks.Parent, rightReq)
+		right = admit(next.tasks.Parent, rightReq)
+		leftBranch, stopNext := startHostedCall(t, next.ctx, next.tasks, leftReq)
+		defer stopNext()
+		left = leftBranch.node
 		nested := taskSpec("host", driver.Agent)
 		nested.TaskID = child.TaskID
 		resumed := admit(left.ParentRef, nested)
+		stopNext()
 		finishNext()
 		synctest.Wait()
 		want := taskTreeView(t, c, started.TreeID)
 		rows := readTree(t, log, started.TreeID)
+		var nextStart int64
+		for _, row := range rows {
+			if row.Type == runStarted {
+				nextStart = row.Seq
+			}
+		}
 		cold, _, _ := startTaskTreeCore(t, config, log, store)
 		if got := taskTreeView(t, cold, started.TreeID); !reflect.DeepEqual(got, want) || len(cold.workspaces) != 0 || cold.snapshot != nil {
 			t.Fatalf("cold tree differs from its hot projection: %+v / %+v", got, want)
@@ -83,7 +97,7 @@ func TestTaskTreeReplayRejectsDamagedNewRecords(t *testing.T) {
 				delete(m, "first_deadline")
 				m["remaining"].(map[string]any)["deadline"] = time.Now().UTC().Add(2 * time.Hour).Format(time.RFC3339Nano)
 			}},
-			{"native host with task permission", nativeHost.Seq, addTaskPermission},
+			{"old native source in scheduled run", nativeHost.Seq, func(m map[string]any) { m["source"] = nativeTask }},
 			{"weak host with task permission", weakHost.Seq, addTaskPermission},
 			{"unknown host with task permission", weakHost.Seq, func(m map[string]any) {
 				m["selection"].(map[string]any)["driver"] = "unknown"
@@ -98,7 +112,8 @@ func TestTaskTreeReplayRejectsDamagedNewRecords(t *testing.T) {
 			{"missing root budget", 1, func(m map[string]any) { delete(m, "budget") }},
 			{"missing tree limit", 1, func(m map[string]any) { delete(m["tree_limits"].(map[string]any), "max_depth") }},
 			{"null optional steps", child.Seq, func(m map[string]any) { m["remaining"].(map[string]any)["steps"] = nil }},
-			{"format downgrade", resumed.Seq - 3, func(m map[string]any) { delete(m, "tree_limits"); delete(m, "budget") }},
+			{"format downgrade", nextStart, func(m map[string]any) { delete(m, "tree_limits"); delete(m, "budget") }},
+			{"scheduler downgrade", nextStart, func(m map[string]any) { delete(m, "scheduler_version") }},
 		} {
 			func() {
 				t.Log(tc.name)

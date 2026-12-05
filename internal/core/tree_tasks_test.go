@@ -13,7 +13,6 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/agent"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
-	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 )
 
@@ -166,16 +165,17 @@ func TestTaskTreeDepthAndPermissionCeilings(t *testing.T) {
 		started, run, finish := startTaskTreeRun(t, c, calls, localipc.StartTurnParams{Workspace: dir, Mode: new("plan")})
 		defer finish()
 		parent := run.tasks.Parent
+		ctx, hooks := run.ctx, run.tasks
 		lineage := []string{parent.TaskID}
+		var branches []func()
 		for depth := 1; depth <= 3; depth++ {
 			req := taskSpec("host", driver.Agent)
 			if depth == 2 {
 				req.Selection.Role = driver.RoleExplore
 			}
-			node, err := c.AdmitChild(parent, req)
-			if err != nil {
-				t.Fatal(err)
-			}
+			branch, stop := startHostedCall(t, ctx, hooks, req)
+			branches = append(branches, stop)
+			node := branch.node
 			lineage = append(lineage, node.TaskID)
 			if node.ParentTaskID != parent.TaskID || node.Depth != depth || !slices.Equal(node.Lineage, lineage) ||
 				node.Selection.Mode != driver.Plan || node.Selection.Permission&driver.MutatingEffects != 0 ||
@@ -183,22 +183,29 @@ func TestTaskTreeDepthAndPermissionCeilings(t *testing.T) {
 				t.Fatalf("host admission at depth %d = %+v", depth, node)
 			}
 			parent = node.ParentRef
+			ctx, hooks = branch.ctx, branch.opts.Tasks
 		}
 		_, err := c.AdmitChild(parent, taskSpec("host", driver.Agent))
 		taskFailure(t, err, driver.TreeDepthLimit)
-		_, err = c.AdmitChild(run.tasks.Parent, taskSpec("weak", driver.Plan))
-		taskFailure(t, err, driver.StrictPlanUnsupported)
-		leaf, err := run.tasks.Admit(run.ctx, taskSpec(driver.NativeID, driver.Plan))
-		if err != nil || leaf.Selection.Permission != 0 || leaf.Depth != 1 || leaf.Selection.Mode != driver.Plan {
-			t.Fatalf("Native leaf = %+v, %v", leaf, err)
-		}
-		_, err = c.AdmitChild(leaf.ParentRef, taskSpec("host", driver.Plan))
-		taskFailure(t, err, driver.PermissionEscalation)
 		view := taskTreeView(t, c, started.TreeID)
 		for i := 1; i <= 3; i++ {
-			if view.TreeState[i] != (localipc.TreeNode{TaskID: lineage[i], ParentTaskID: lineage[i-1], State: admitted}) {
+			state := waiting
+			if i == 3 {
+				state = running
+			}
+			if view.TreeState[i] != (localipc.TreeNode{TaskID: lineage[i], ParentTaskID: lineage[i-1], State: state}) {
 				t.Fatalf("wrong parent edge at depth %d: %+v", i, view.TreeState[i])
 			}
+		}
+		for _, stop := range slices.Backward(branches) {
+			stop()
+		}
+		_, err = c.AdmitChild(run.tasks.Parent, taskSpec("weak", driver.Plan))
+		taskFailure(t, err, driver.StrictPlanUnsupported)
+		native, stop := startHostedCall(t, run.ctx, run.tasks, taskSpec(driver.NativeID, driver.Plan))
+		defer stop()
+		if native.node.Selection.Permission != driver.Task || native.node.Depth != 1 || native.node.Selection.Mode != driver.Plan {
+			t.Fatalf("read-only Native branch = %+v", native.node)
 		}
 	})
 }
@@ -233,7 +240,7 @@ func TestTaskTreeLastSlotAndFrozenLimitsAcrossCoreGenerations(t *testing.T) {
 				winner = node
 			}
 		}
-		if success != 1 || denied != 1 || len(readTree(t, log, started.TreeID)) != 2 {
+		if success != 1 || denied != 1 || len(readTree(t, log, started.TreeID)) != 3 {
 			t.Fatalf("last slot: %d successes, %d denials", success, denied)
 		}
 		finish()
@@ -247,15 +254,17 @@ func TestTaskTreeLastSlotAndFrozenLimitsAcrossCoreGenerations(t *testing.T) {
 		defer finishNext()
 		req := taskSpec("host", driver.Agent)
 		req.TaskID = winner.TaskID
-		again, err := next.AdmitChild(run.tasks.Parent, req)
-		if err != nil || again.ParentTaskID != winner.ParentTaskID || again.TaskID != winner.TaskID ||
+		branch, stop := startHostedCall(t, run.ctx, run.tasks, req)
+		defer stop()
+		again := branch.node
+		if again.ParentTaskID != winner.ParentTaskID || again.TaskID != winner.TaskID ||
 			again.Selection.Permission != winner.Selection.Permission || again.Budget.Duration > winner.Budget.Duration {
-			t.Fatalf("full-tree resume = %+v, %v; first = %+v", again, err, winner)
+			t.Fatalf("full-tree resume = %+v; first = %+v", again, winner)
 		}
-		_, err = next.AdmitChild(again.ParentRef, taskSpec("host", driver.Agent))
+		_, err := next.AdmitChild(again.ParentRef, taskSpec("host", driver.Agent))
 		taskFailure(t, err, driver.TreeNodeLimit)
 		oldRows := readTree(t, log, continued.TreeID)
-		root, err := decodeTreeRecord(oldRows[3])
+		root, err := decodeTreeRecord(oldRows[5])
 		if err != nil || *root.(startRecord).Limits != (treeLimits{2, 2}) {
 			t.Fatalf("old tree rebound its limits: %+v, %v", root, err)
 		}
@@ -279,16 +288,17 @@ func TestTaskTreeRejectsForeignStaleAndForgedParentage(t *testing.T) {
 		two, second, finishSecond := startTaskTreeRun(t, c, calls, localipc.StartTurnParams{Workspace: dir})
 		defer finishSecond()
 		req := taskSpec("host", driver.Agent)
-		parent, err := c.AdmitChild(first.tasks.Parent, req)
-		if err != nil {
-			t.Fatal(err)
-		}
+		branch, stopBranch := startHostedCall(t, first.ctx, first.tasks, req)
+		defer stopBranch()
+		parent := branch.node
 		child, err := c.AdmitChild(parent.ParentRef, req)
 		if err != nil {
 			t.Fatal(err)
 		}
 		resume := req
 		resume.TaskID = child.TaskID
+		beforeOne := taskTreeView(t, c, one.TreeID).Seq
+		beforeTwo := taskTreeView(t, c, two.TreeID).Seq
 		for _, wrong := range []ParentRef{
 			second.tasks.Parent, first.tasks.Parent,
 			{TreeID: one.TreeID, RunID: one.RunID, TaskID: session.NewID(), Seq: parent.Seq},
@@ -298,24 +308,15 @@ func TestTaskTreeRejectsForeignStaleAndForgedParentage(t *testing.T) {
 			_, err := c.AdmitChild(wrong, resume)
 			taskFailure(t, err, driver.TaskParentMismatch)
 		}
-		first.emit(driver.Event{Type: "delta", TaskID: session.NewID(), Text: "forged"})
-		first.emit(driver.Event{Type: "task_end", TaskID: session.NewID(), Text: completed})
-		if len(readTree(t, log, one.TreeID)) != 3 || len(readTree(t, log, two.TreeID)) != 1 || first.ctx.Err() != nil {
+		branch.opts.Emit(driver.Event{Type: "delta", TaskID: child.TaskID, Text: "forged"})
+		branch.opts.Emit(driver.Event{Type: "task_end", TaskID: parent.TaskID, State: driver.TaskCompleted, Text: completed})
+		if taskTreeView(t, c, one.TreeID).Seq != beforeOne || taskTreeView(t, c, two.TreeID).Seq != beforeTwo || first.ctx.Err() != nil {
 			t.Fatal("rejected requests or forged outputs changed a head or cancelled siblings")
 		}
-		leaf, err := first.tasks.Admit(first.ctx, taskSpec(driver.NativeID, driver.Agent))
-		if err != nil {
-			t.Fatal(err)
-		}
-		bundle, err := providerconfig.ResolveRules(config, dir, leaf.Selection)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := first.tasks.Start(leaf, bundle.Summary()); err != nil {
-			t.Fatal(err)
-		}
-		first.emit(driver.Event{Type: "task_end", TaskID: leaf.TaskID, Text: completed})
-		_, err = c.AdmitChild(leaf.ParentRef, req)
+		stopBranch()
+		leaf, stopLeaf := startHostedCall(t, first.ctx, first.tasks, taskSpec(driver.NativeID, driver.Agent))
+		stopLeaf()
+		_, err = c.AdmitChild(leaf.node.ParentRef, req)
 		taskFailure(t, err, driver.TaskParentMismatch)
 		if _, err := c.AdmitChild(second.tasks.Parent, req); err != nil {
 			t.Fatalf("valid sibling tree stopped: %v", err)
@@ -355,13 +356,15 @@ func TestTaskTreeUsesLiveBudgetAndKeepsOnlyFirstExplicitDeadline(t *testing.T) {
 		at := time.Now()
 		req := taskSpec("host", driver.Plan)
 		req.Budget = driver.BudgetRequest{Steps: new(1), Duration: new(time.Second), Deadline: new(at.Add(4 * time.Second))}
-		parent, err := c.AdmitChild(run.tasks.Parent, req)
-		if err != nil || parent.Budget.Steps != 1 || parent.Budget.Duration != time.Second {
-			t.Fatalf("narrowed parent = %+v, %v", parent, err)
+		branch, stop := startHostedCall(t, run.ctx, run.tasks, req)
+		defer stop()
+		parent := branch.node
+		if parent.Budget.Steps != 1 || parent.Budget.Duration != time.Second {
+			t.Fatalf("narrowed parent = %+v", parent)
 		}
 		excess := taskSpec("host", driver.Agent)
 		excess.Permission = new(driver.FileWrite)
-		_, err = c.AdmitChild(parent.ParentRef, excess)
+		_, err := c.AdmitChild(parent.ParentRef, excess)
 		taskFailure(t, err, driver.PermissionEscalation)
 		excess.Permission = nil
 		excess.Budget.Deadline = new(at.Add(5 * time.Second))
@@ -376,6 +379,7 @@ func TestTaskTreeUsesLiveBudgetAndKeepsOnlyFirstExplicitDeadline(t *testing.T) {
 			!child.Budget.Deadline.Equal(*req.Budget.Deadline) {
 			t.Fatalf("actual ancestor remainder = %+v, %v", child, err)
 		}
+		stop()
 		meter.Steps = 0
 		_, err = c.AdmitChild(run.tasks.Parent, taskSpec("host", driver.Agent))
 		taskFailure(t, err, driver.TaskBudgetExceeded)
@@ -467,15 +471,18 @@ func TestTaskTreeSamplesIntermediateParentRemainingSteps(t *testing.T) {
 		})
 		req := taskSpec("host", driver.Agent)
 		req.Budget.Steps = new(1)
-		parent, err := c.AdmitChild(run.tasks.Parent, req)
-		if err != nil || parent.Budget.Steps != 1 || parent.Selection.Permission&driver.Task == 0 {
-			t.Fatalf("intermediate parent = %+v, %v", parent, err)
+		branch, stop := startHostedCall(t, run.ctx, run.tasks, req)
+		defer stop()
+		parent := branch.node
+		if parent.Budget.Steps != 1 || parent.Selection.Permission&driver.Task == 0 {
+			t.Fatalf("intermediate parent = %+v", parent)
 		}
 		samples[run.tasks.Parent] = driver.TaskBudget{Steps: 2, LimitedSteps: true, Duration: time.Minute}
 		samples[parent.ParentRef] = driver.TaskBudget{Steps: 0, LimitedSteps: true, Duration: time.Minute}
-		_, err = c.AdmitChild(parent.ParentRef, taskSpec("host", driver.Agent))
+		head := taskTreeView(t, c, started.TreeID).Seq
+		_, err := c.AdmitChild(parent.ParentRef, taskSpec("host", driver.Agent))
 		taskFailure(t, err, driver.TaskBudgetExceeded)
-		if rows := readTree(t, log, started.TreeID); len(rows) != 2 || rows[1].Type != taskAdmitted {
+		if rows := readTree(t, log, started.TreeID); int64(len(rows)) != head {
 			t.Fatalf("exhausted parent's request changed the log: %+v", rows)
 		}
 	})
@@ -492,26 +499,32 @@ func TestTaskTreeMaxSizeSnapshotOnOldConnection(t *testing.T) {
 		base := run.tasks.Parent
 		expected := map[string]string{base.TaskID: ""}
 		parent := base
+		ctx, hooks := run.ctx, run.tasks
+		var branches []func()
 		for range 8 {
-			node, err := c.AdmitChild(parent, taskSpec("host", driver.Agent))
-			if err != nil {
-				t.Fatal(err)
-			}
+			branch, stop := startHostedCall(t, ctx, hooks, taskSpec("host", driver.Agent))
+			branches = append(branches, stop)
+			node := branch.node
 			expected[node.TaskID], parent = parent.TaskID, node.ParentRef
+			ctx, hooks = branch.ctx, branch.opts.Tasks
+		}
+		for _, stop := range slices.Backward(branches) {
+			stop()
 		}
 		text := strings.Repeat("😀<&\x01\u2028", 900)
 		run.emit(driver.Event{Type: "delta", Text: text})
-		for range 247 {
-			node, err := run.tasks.Admit(run.ctx, taskSpec(driver.NativeID, driver.Agent))
-			if err != nil {
-				t.Fatal(err)
+		work := driver.TaskWork{Spec: taskSpec(driver.NativeID, driver.Agent), Run: func(_ context.Context, _ AdmittedNode, opts driver.TurnOptions) (string, error) {
+			if _, err := opts.TaskStarted(emptyTaskRules()); err != nil {
+				return "", err
 			}
-			expected[node.TaskID] = base.TaskID
-			if _, err := run.tasks.Start(node, emptyTaskRules()); err != nil {
-				t.Fatal(err)
+			opts.Emit(driver.Event{Type: "delta", Text: text})
+			return "", nil
+		}}
+		for _, result := range run.tasks.Dispatch(run.ctx, slices.Repeat([]driver.TaskWork{work}, 247)) {
+			if result.Err != nil {
+				t.Fatal(result.Err)
 			}
-			run.emit(driver.Event{Type: "delta", TaskID: node.TaskID, Text: text})
-			run.emit(driver.Event{Type: "task_end", TaskID: node.TaskID, Text: completed})
+			expected[result.Node.TaskID] = base.TaskID
 		}
 		peer := versionedPeer(t, l, 0, "tree")
 		boundary := subscribeWire(t, peer, "full", started.TreeID, 0)

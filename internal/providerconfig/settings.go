@@ -9,13 +9,15 @@ import (
 )
 
 const (
-	defaultMaxIterations = 32
-	DefaultMaxDuration   = 30 * time.Minute
-	DefaultRepeatLimit   = 3
-	DefaultTaskDepth     = 5
-	DefaultTaskTreeNodes = 128
-	MaxTaskDepth         = 8
-	MaxTaskTreeNodes     = 256
+	defaultMaxIterations   = 32
+	DefaultMaxDuration     = 30 * time.Minute
+	DefaultRepeatLimit     = 3
+	DefaultTaskDepth       = 5
+	DefaultTaskTreeNodes   = 128
+	DefaultTaskConcurrency = 2
+	MaxTaskDepth           = 8
+	MaxTaskTreeNodes       = 256
+	MaxTaskConcurrency     = 16
 )
 
 // ChatConfig holds the local agent's run limits and feature settings.
@@ -118,16 +120,18 @@ type ChatFeatureConfig struct {
 }
 
 type ChatTaskConfig struct {
-	Enabled      *bool `json:"enabled,omitempty"`
-	MaxDepth     int   `json:"max_depth"`
-	MaxTreeNodes int   `json:"max_tree_nodes"`
+	Enabled        *bool `json:"enabled,omitempty"`
+	MaxDepth       int   `json:"max_depth"`
+	MaxTreeNodes   int   `json:"max_tree_nodes"`
+	MaxConcurrency int   `json:"max_concurrency"`
 }
 
 func (c *ChatTaskConfig) UnmarshalJSON(data []byte) error {
 	var wire struct {
-		Enabled      *bool           `json:"enabled"`
-		MaxDepth     json.RawMessage `json:"max_depth"`
-		MaxTreeNodes json.RawMessage `json:"max_tree_nodes"`
+		Enabled        *bool           `json:"enabled"`
+		MaxDepth       json.RawMessage `json:"max_depth"`
+		MaxTreeNodes   json.RawMessage `json:"max_tree_nodes"`
+		MaxConcurrency json.RawMessage `json:"max_concurrency"`
 	}
 	d := json.NewDecoder(bytes.NewReader(data))
 	d.DisallowUnknownFields()
@@ -137,7 +141,7 @@ func (c *ChatTaskConfig) UnmarshalJSON(data []byte) error {
 	if err := requireEOF(d); err != nil {
 		return err
 	}
-	next := ChatTaskConfig{Enabled: wire.Enabled, MaxDepth: DefaultTaskDepth, MaxTreeNodes: DefaultTaskTreeNodes}
+	next := ChatTaskConfig{Enabled: wire.Enabled, MaxDepth: DefaultTaskDepth, MaxTreeNodes: DefaultTaskTreeNodes, MaxConcurrency: DefaultTaskConcurrency}
 	if wire.MaxDepth != nil {
 		if err := decodeChatInt(wire.MaxDepth, "task.max_depth", &next.MaxDepth, 0, MaxTaskDepth); err != nil {
 			return err
@@ -145,6 +149,11 @@ func (c *ChatTaskConfig) UnmarshalJSON(data []byte) error {
 	}
 	if wire.MaxTreeNodes != nil {
 		if err := decodeChatInt(wire.MaxTreeNodes, "task.max_tree_nodes", &next.MaxTreeNodes, 1, MaxTaskTreeNodes); err != nil {
+			return err
+		}
+	}
+	if wire.MaxConcurrency != nil {
+		if err := decodeChatInt(wire.MaxConcurrency, "task.max_concurrency", &next.MaxConcurrency, 1, MaxTaskConcurrency); err != nil {
 			return err
 		}
 	}
@@ -185,6 +194,12 @@ func (c ChatConfig) TaskLimits() (depth, nodes int) {
 		return DefaultTaskDepth, DefaultTaskTreeNodes
 	}
 	return c.Task.MaxDepth, c.Task.MaxTreeNodes
+}
+func (c ChatConfig) TaskConcurrency() int {
+	if c.Task == nil {
+		return DefaultTaskConcurrency
+	}
+	return c.Task.MaxConcurrency
 }
 func (c ChatConfig) WebEnabled() bool {
 	return c.Web == nil || c.Web.Enabled == nil || *c.Web.Enabled

@@ -51,7 +51,7 @@ func awaitTurn(t *testing.T, l *testListener, result localipc.StartTurnResult, w
 	defer peer.Close()
 	if got := subscribeWire(t, peer, "progress", result.TreeID, 0); got.Mode == "snapshot" {
 		snapshot := readWire(t, peer).(localipc.Snapshot)
-		if state := snapshot.View.TreeState[0].State; state != running {
+		if state := snapshot.View.TreeState[0].State; !liveTaskState(state) {
 			if state != want {
 				t.Fatalf("snapshot state = %q, want %q", state, want)
 			}

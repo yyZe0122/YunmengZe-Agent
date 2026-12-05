@@ -101,7 +101,7 @@ func TestNativeConcurrentTreesAndResumedReadOnlyTask(t *testing.T) {
 	writeSelectionConfig(t, config, fmt.Sprintf(`{"model":"parent/root","models":{"subagent":"worker/fallback"},"roles":["reviewer"],"provider":{
 		"parent":{"options":{"baseURL":%q},"models":{"root":{}}},
 		"worker":{"options":{"baseURL":%q},"models":{"fallback":{},"vendor/explicit":{"id":"wire-explicit"}}}},
-		"chat":{"compaction":{"enabled":false},"web":{"enabled":false}},
+		"chat":{"compaction":{"enabled":false},"web":{"enabled":false},"task":{"max_depth":1}},
 		"mcp":{"servers":{"probe":{"type":"http","url":%q}}}}`, provider.URL, provider.URL, mcp.URL))
 	l, log := newTestListener(), session.NewMemoryTreeLog()
 	c := startTestCore(t, config, l, log, openNative)

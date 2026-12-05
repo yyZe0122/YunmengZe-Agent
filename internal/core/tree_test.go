@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -14,7 +15,6 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/agent"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
-	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 )
 
@@ -163,11 +163,11 @@ func TestCorePublishesOnlyConfirmedAppend(t *testing.T) {
 					requireCode(t, err, errStorage)
 				}
 				requireStatus(t, c, localipc.RunParams{TreeID: first.TreeID, RunID: first.RunID}, completed)
-				wantHead := int64(2)
+				wantHead := int64(3)
 				if fault == "matching" {
-					wantHead = 4
+					wantHead = 6
 				} else if fault == "terminal_failed" {
-					wantHead = 3
+					wantHead = 5
 				}
 				boundary := subscribeWire(t, peer, "sub", target, 0)
 				if boundary.Mode != "replay" || boundary.HeadSeq != wantHead {
@@ -252,7 +252,7 @@ func TestReplayRequiresConfirmedDirectorySync(t *testing.T) {
 		warm := startTestCore(t, config, warmListener, hook, unexpectedFactory)
 		requireStatus(t, warm, localipc.RunParams{TreeID: first.TreeID, RunID: first.RunID}, completed)
 		live := connectTest(t, warmListener)
-		if got := subscribeWire(t, live, "initial", first.TreeID, 2); got.HeadSeq != 2 {
+		if got := subscribeWire(t, live, "initial", first.TreeID, 3); got.HeadSeq != 3 {
 			t.Fatalf("seeded head = %+v", got)
 		}
 
@@ -271,7 +271,7 @@ func TestReplayRequiresConfirmedDirectorySync(t *testing.T) {
 			t.Fatal(err)
 		}
 		rows := readTree(t, disk, second.TreeID)
-		if len(rows) != 4 || rows[3].Type != runFinished {
+		if len(rows) != 6 || rows[5].Type != runFinished {
 			t.Fatalf("fault did not leave a visible terminal row: %+v", rows)
 		}
 
@@ -294,7 +294,7 @@ func TestReplayRequiresConfirmedDirectorySync(t *testing.T) {
 			t.Fatalf("cold head published before confirmation: %+v", got)
 		}
 		probe := connectTest(t, warmListener)
-		if got := subscribeWire(t, probe, "blocked", run.TreeID, 2); got.HeadSeq != 2 {
+		if got := subscribeWire(t, probe, "blocked", run.TreeID, 3); got.HeadSeq != 3 {
 			t.Fatalf("incremental replay published before confirmation: %+v", got)
 		}
 		_ = probe.Close()
@@ -302,10 +302,10 @@ func TestReplayRequiresConfirmedDirectorySync(t *testing.T) {
 		failSync.Store(false)
 		requireStatus(t, cold, run, completed)
 		requireStatus(t, warm, run, completed)
-		if got := subscribeWire(t, coldPeer, "confirmed", run.TreeID, 4); got.HeadSeq != 4 {
+		if got := subscribeWire(t, coldPeer, "confirmed", run.TreeID, 6); got.HeadSeq != 6 {
 			t.Fatalf("cold head after confirmation = %+v", got)
 		}
-		for _, row := range rows[2:] {
+		for _, row := range rows[3:] {
 			got, ok := readWire(t, live).(localipc.Event)
 			if !ok || got.Event.Seq != row.Seq || got.Event.Type != row.Type || got.Event.At != row.At ||
 				!bytes.Equal(got.Event.Payload, row.Payload) {
@@ -358,58 +358,47 @@ func TestTreeViewReplayAndSlowSubscriber(t *testing.T) {
 		p := localipc.RunParams{TreeID: start.TreeID, RunID: start.RunID}
 		slow, healthy := versionedPeer(t, l, 0, "tree"), versionedPeer(t, l, 1, "tree")
 		for _, peer := range []*localipc.Client{slow, healthy} {
-			if got := subscribeWire(t, peer, "stream", start.TreeID, 1); got != (localipc.SubscribeResult{Mode: "replay", HeadSeq: 1}) {
+			if got := subscribeWire(t, peer, "stream", start.TreeID, 2); got != (localipc.SubscribeResult{Mode: "replay", HeadSeq: 2}) {
 				t.Fatalf("initial subscription = %+v", got)
 			}
 		}
-		output := []driver.Event{
-			{Type: "delta", Text: "root-"},
-			{Type: "task_start", Text: driver.RoleGeneral},
-			{Type: "delta", Text: "child text"},
-			{Type: "delta", Text: strings.Repeat("界", 4000)},
-			{Type: "task_end", Text: "completed"},
-			{Type: "assistant_end"},
-		}
-		for range 65 {
-			output = append(output, driver.Event{Type: "info", Text: "next"})
-		}
-		var childID string
-		nextSeq := int64(2)
-		for idx, original := range output {
-			if original.Type == "task_start" {
-				selection := driver.Selection{
-					Driver: driver.NativeID, Provider: "test", Model: "test/model", Role: driver.RoleGeneral,
-					RequestedMode: driver.Agent, Mode: driver.Agent,
-				}
-				node, err := run.tasks.Admit(run.ctx, NodeSpec{Selection: selection})
-				if err != nil {
-					t.Fatal(err)
-				}
-				childID, original.TaskID = node.TaskID, node.TaskID
-				if frame, ok := readWire(t, healthy).(localipc.Event); !ok || frame.Event.Type != taskAdmitted || frame.Event.Seq != nextSeq {
-					t.Fatalf("task admission = %+v", frame)
-				}
-				nextSeq++
-				bundle, err := providerconfig.ResolveRules(config, dir, selection)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, err := run.tasks.Start(node, bundle.Summary()); err != nil {
-					t.Fatal(err)
-				}
-			} else {
-				if original.Type == "task_end" || original.Text == "child text" {
-					original.TaskID = childID
-				}
-				run.emit(original)
-			}
+		nextSeq := int64(3)
+		checkNext := func(kind string, want *driver.Event) int64 {
+			t.Helper()
 			f, ok := readWire(t, healthy).(localipc.Event)
-			var row outputRecord
-			if !ok || f.Event.Seq != nextSeq || f.Event.Type != driverOutput ||
-				json.Unmarshal(f.Event.Payload, &row) != nil || row.RunID != start.RunID || row.Event != original {
-				t.Fatalf("driver event %d = %+v", idx, f)
+			if !ok || f.Event.Seq != nextSeq || f.Event.Type != kind {
+				t.Fatalf("expected %s at %d, got %+v", kind, nextSeq, f)
+			}
+			if want != nil {
+				var row outputRecord
+				if json.Unmarshal(f.Event.Payload, &row) != nil || row.RunID != start.RunID || row.Event != *want {
+					t.Fatalf("driver event %d = %+v, want %+v", nextSeq, row, want)
+				}
 			}
 			nextSeq++
+			return nextSeq - 1
+		}
+		rootText := driver.Event{Type: "delta", Text: "root-"}
+		run.emit(rootText)
+		checkNext(driverOutput, &rootText)
+		branch, finish := startHostedCall(t, run.ctx, run.tasks, taskSpec(driver.NativeID, driver.Agent))
+		childID := branch.node.TaskID
+		checkNext(taskAdmitted, nil)
+		checkNext(taskState, nil)
+		childStart := checkNext(driverOutput, &driver.Event{Type: "task_start", TaskID: childID, Text: driver.RoleGeneral})
+		branch.opts.Emit(driver.Event{Type: "delta", Text: "child text"})
+		checkNext(driverOutput, &driver.Event{Type: "delta", TaskID: childID, Text: "child text"})
+		finish()
+		checkNext(driverOutput, &driver.Event{Type: "task_end", TaskID: childID, Text: completed, State: driver.TaskCompleted})
+		checkNext(taskState, nil)
+		for _, e := range []driver.Event{{Type: "delta", Text: strings.Repeat("界", 4000)}, {Type: "assistant_end"}} {
+			run.emit(e)
+			checkNext(driverOutput, &e)
+		}
+		for range 65 {
+			e := driver.Event{Type: "info", Text: "next"}
+			run.emit(e)
+			checkNext(driverOutput, &e)
 		}
 		synctest.Wait()
 		c.mu.Lock()
@@ -436,7 +425,7 @@ func TestTreeViewReplayAndSlowSubscriber(t *testing.T) {
 		}
 		rootRules, childRules := queryRules(t, c, start, 0), queryRules(t, c, start, 1)
 		if len(rootRules) != 1 || rootRules[0].StartSeq != 1 || rootRules[0].State != driver.RulesEmpty ||
-			len(childRules) != 1 || childRules[0].StartSeq != 4 || childRules[0].TaskID != childID || childRules[0].State != driver.RulesEmpty {
+			len(childRules) != 1 || childRules[0].StartSeq != childStart || childRules[0].TaskID != childID || childRules[0].State != driver.RulesEmpty {
 			t.Fatalf("rules after subscription eviction: root=%+v leaf=%+v", rootRules, childRules)
 		}
 		if got := snapshot.View.PartialText[1]; got != (localipc.PartialText{TaskID: childID, Text: "child text"}) {
@@ -491,7 +480,7 @@ func TestRejectedDriverEventStillLeavesRoomForTerminalCommit(t *testing.T) {
 				run.finish <- nil
 				synctest.Wait()
 				requireStatus(t, c, localipc.RunParams{TreeID: start.TreeID, RunID: start.RunID}, failed)
-				if rows := readTree(t, log, start.TreeID); len(rows) != 2 || rows[0].Type != runStarted || rows[1].Type != runFinished {
+				if rows := readTree(t, log, start.TreeID); !slices.Equal(eventKinds(rows), []string{runStarted, taskState, taskCancel, runFinished}) {
 					t.Fatalf("event rejection advanced the committed boundary: %d rows", len(rows))
 				}
 			})

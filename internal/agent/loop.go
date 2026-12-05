@@ -33,12 +33,20 @@ func (e *Engine) Run(ctx context.Context, id, input string, options RunOptions) 
 	defer finish()
 	ctx, budget := newRunBudget(ctx, e.Config)
 	defer func() { err = budget.finish(ctx, err) }()
+	defer observeTaskCancellation(ctx, options.Tasks)()
 	if options.Tasks.BindMeter != nil {
 		options.Tasks.BindMeter(func(call driver.ParentRef) (driver.BudgetSample, bool) {
 			return budget.sample(options.Tasks.Parent, call)
 		})
 	}
-	return e.run(ctx, id, input, options, budget)
+	text, err := e.run(ctx, id, input, options, budget)
+	if options.Tasks.Cancel != nil {
+		budget.expire()
+		if cause := context.Cause(ctx); cause != nil {
+			options.Tasks.Cancel(driver.Cancellation{At: cancellationTime(ctx), Cause: cause})
+		}
+	}
+	return text, err
 }
 
 func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, budget *runBudget) (_ string, err error) {
@@ -51,13 +59,28 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 		if releaseErr := release(); releaseErr != nil {
 			err = errors.Join(err, releaseErr)
 		}
-		if startedTask {
+		if startedTask && options.taskEnd != nil {
 			options.taskEnd(runContextError(ctx, err))
 		}
 	}()
 	s, err := e.store.Get(ctx, id)
 	if err != nil {
 		return "", err
+	}
+	if parent := options.taskParent; parent.ID != "" {
+		if s.ParentID != parent.ID || s.Workspace != parent.Workspace {
+			return "", driver.TaskParentMismatch
+		}
+		selected := options.Selection
+		if s.Kind != selected.Role || (s.Mode == session.Plan && selected.Mode != driver.Plan) {
+			return "", driver.BindingMismatch
+		}
+		if s.Model != selected.Model {
+			b, err := e.resolve(s.Model)
+			if err != nil || b.config.SelectionRef != selected.Model {
+				return "", driver.BindingMismatch
+			}
+		}
 	}
 	permission := providerconfig.EffectPermissions(e.Config, e.mcp)
 	if selected := options.Selection; selected != nil {
@@ -73,7 +96,7 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 	if s.Mode == session.Plan {
 		permission &^= driver.MutatingEffects
 	}
-	if s.ParentID != "" {
+	if s.ParentID != "" && (options.Tasks.Dispatch == nil || options.taskParent.ID == "") {
 		permission &^= driver.Task
 	}
 	b, err := e.resolve(s.Model)

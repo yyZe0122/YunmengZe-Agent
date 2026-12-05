@@ -111,6 +111,12 @@ func (s *treeState) checkRootSelection(next driver.Selection) error {
 }
 
 func (s *treeState) checkTaskOutput(row outputRecord) error {
+	if s.schedulerVersion != 0 {
+		return s.checkScheduledOutput(row)
+	}
+	if row.Event.State != "" {
+		return errors.New("unexpected terminal state in legacy task output")
+	}
 	if s.limits == (treeLimits{}) {
 		if row.AdmissionSeq != nil {
 			return errors.New("unexpected admission reference in legacy task output")

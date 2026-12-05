@@ -34,7 +34,11 @@ type Driver struct{ engine Engine }
 
 func NewDriver(engine Engine) Driver { return Driver{engine: engine} }
 
-func (Driver) Describe() driver.Capabilities { return agent.NativeCapabilities() }
+func (Driver) Describe() driver.Capabilities {
+	caps := agent.NativeCapabilities()
+	caps.HostTasks = true
+	return caps
+}
 
 func (d Driver) Open(ctx context.Context, spec driver.TurnSpec) (driver.Handle, error) {
 	ref, err := d.engine.NewSelectedSession(ctx, spec.Selection)

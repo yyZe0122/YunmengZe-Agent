@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -24,9 +25,9 @@ func TestAdmittedTaskBudgetsShareTheLastLogicalRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	grant := driver.TaskBudget{Steps: 1, LimitedSteps: true, Duration: time.Minute}
-	left, cancelLeft := budget.taskContext(ctx, driver.ParentRef{TaskID: "left"}, grant)
+	left, cancelLeft := budget.taskContext(ctx, ctx, driver.ParentRef{TaskID: "left"}, grant)
 	defer cancelLeft()
-	right, cancelRight := budget.taskContext(ctx, driver.ParentRef{TaskID: "right"}, grant)
+	right, cancelRight := budget.taskContext(ctx, ctx, driver.ParentRef{TaskID: "right"}, grant)
 	defer cancelRight()
 	if sample := budget.remaining().Remaining; !sample.LimitedSteps || sample.Steps != 1 {
 		t.Fatalf("admission reserved the shared step: %+v", sample)
@@ -53,6 +54,97 @@ func TestAdmittedTaskBudgetsShareTheLastLogicalRequest(t *testing.T) {
 	}
 }
 
+func TestHostedTaskRejectsInferenceAndCompactionAfterRootDuration(t *testing.T) {
+	for _, name := range []string{"inference", "compaction"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				calls := 0
+				binding := runBinding(runTestProvider{
+					stream: func(_ context.Context, _ providerapi.CompletionRequest, h providerapi.StreamHandler) error {
+						calls++
+						return respond(h, "inference")
+					},
+					complete: func(context.Context) (providerapi.CompletionResponse, error) {
+						calls++
+						return providerapi.CompletionResponse{Content: "summary", Outcome: providerapi.CompletionComplete}, nil
+					},
+				})
+				engine, item := newMemoryTestEngine(t, binding)
+				root, budget := newRunBudget(t.Context(), providerconfig.ChatConfig{MaxIterations: 4, MaxDuration: time.Second})
+				defer budget.finish(root, nil)
+				budget.timer.Stop() // The new claim must detect expiry before the callback runs.
+				middleRef, childRef := driver.ParentRef{TaskID: "middle"}, driver.ParentRef{TaskID: "child"}
+				limit := driver.TaskBudget{Steps: 2, LimitedSteps: true, Duration: time.Minute}
+				middle, closeMiddle := budget.taskContext(t.Context(), root, middleRef, limit)
+				defer closeMiddle()
+				child, closeChild := budget.taskContext(t.Context(), middle, childRef, limit)
+				defer closeChild()
+
+				time.Sleep(time.Second)
+				if root.Err() != nil || middle.Err() != nil || child.Err() != nil {
+					t.Fatal("cancellation reached an executor before its claim")
+				}
+				var err error
+				if name == "inference" {
+					_, err = engine.run(child, item.ID, "child request", RunOptions{}, budget)
+				} else {
+					appendTestMessage(t, engine, item.ID, providerapi.Message{Role: providerapi.RoleUser, Content: "older turn"})
+					appendTestMessage(t, engine, item.ID, providerapi.Message{Role: providerapi.RoleAssistant, Content: "older answer"})
+					records := sessionRecords(t, engine, item.ID)
+					token, release, acquireErr := engine.acquireSession(child, item.ID)
+					if acquireErr != nil {
+						t.Fatal(acquireErr)
+					}
+					defer release()
+					_, err = engine.compactWithTail(child, &item, token, records, binding, 0, "", RunOptions{}, budget)
+				}
+				if !errors.Is(err, errMaxDuration) || !errors.Is(err, context.DeadlineExceeded) || calls != 0 || child.Err() != nil {
+					t.Fatalf("expired root admitted %s: err=%v, provider calls=%d, child cancellation=%v", name, err, calls, child.Err())
+				}
+				if err := budget.pause(child); !errors.Is(err, errMaxDuration) {
+					t.Fatalf("expired root accepted pause: %v", err)
+				}
+				for _, ref := range []driver.ParentRef{middleRef, childRef} {
+					if sample, ok := budget.sample(driver.ParentRef{}, ref); !ok || sample.Remaining.Steps != limit.Steps || sample.Remaining.Duration <= 0 {
+						t.Fatalf("hosted quota %v changed: %+v", ref, sample)
+					}
+				}
+				if got := budget.remaining().Remaining.Steps; got != 4 {
+					t.Fatalf("root steps after rejected claim = %d, want 4", got)
+				}
+			})
+		})
+	}
+}
+
+func TestNativeRootDurationPublishesOriginalDeadlineToHost(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		runCtx, lifetime := newRunLifetime(t.Context())
+		defer lifetime.finish()
+		ctx, budget := newRunBudget(runCtx, providerconfig.ChatConfig{MaxDuration: time.Second})
+		defer budget.finish(ctx, nil)
+		if _, ok := ctx.Deadline(); ok {
+			t.Fatal("unexpected explicit wall-clock timeout")
+		}
+		budget.timer.Stop()
+		deadline := budget.deadline
+		cutoff := make(chan time.Time, 1)
+		defer observeTaskCancellation(ctx, driver.TaskHooks{Cancel: func(signal driver.Cancellation) {
+			cutoff <- signal.At.Add(teardownGrace)
+		}})()
+		time.Sleep(time.Second + 250*time.Millisecond)
+		budget.expire()
+		want := deadline.Add(teardownGrace)
+		if got := <-cutoff; !got.Equal(want) {
+			t.Fatalf("host observed cleanup cutoff %v, want %v", got, want)
+		}
+		cleanupDeadline, _ := lifetime.resultContext().Deadline()
+		if cause := context.Cause(ctx); !errors.Is(cause, errMaxDuration) || !errors.Is(cause, context.DeadlineExceeded) || !cleanupDeadline.Equal(want) {
+			t.Fatalf("native cancellation cause=%v, cleanup deadline=%v, want %v", cause, cleanupDeadline, want)
+		}
+	})
+}
+
 func TestAdmittedTaskBudgetPausesEffectiveTimeButNotAbsoluteDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		engine, parent := newMemoryTestEngine(t, testBinding(providerapi.CompletionResponse{}))
@@ -60,10 +152,10 @@ func TestAdmittedTaskBudgetPausesEffectiveTimeButNotAbsoluteDeadline(t *testing.
 		defer budget.finish(ctx, nil)
 		grant := driver.TaskBudget{Duration: 3 * time.Second, Deadline: time.Now().Add(2 * time.Second)}
 		root := driver.ParentRef{TaskID: parent.ID}
-		child, cancel := budget.taskContext(ctx, driver.ParentRef{TaskID: "ask"}, grant)
+		child, cancel := budget.taskContext(ctx, ctx, driver.ParentRef{TaskID: "ask"}, grant)
 		defer cancel()
 		siblingRef := driver.ParentRef{TaskID: "sibling"}
-		sibling, cancelSibling := budget.taskContext(ctx, siblingRef, driver.TaskBudget{Duration: 1500 * time.Millisecond})
+		sibling, cancelSibling := budget.taskContext(ctx, ctx, siblingRef, driver.TaskBudget{Duration: 1500 * time.Millisecond})
 		defer cancelSibling()
 		entered := make(chan struct{})
 		registry := engine.registry(parent, RunOptions{Ask: func(ctx context.Context, _ Question) (string, error) {
@@ -140,32 +232,51 @@ func TestAdmittedTaskDurationStopsLateModelCompletion(t *testing.T) {
 				shortID, siblingID := session.NewID(), session.NewID()
 				var asks atomic.Int32
 				var lateToolStarts int
-				statuses := make(map[string]string)
+				var results []driver.TaskResult
 				options := RunOptions{
 					Ask: func(context.Context, Question) (string, error) { asks.Add(1); return "unexpected", nil },
 					Emit: func(event Event) {
-						if event.Type == "task_end" {
-							statuses[event.TaskID] = event.Text
-						}
 						if event.Type == "tool_start" && event.Tool == "ask_user" {
 							lateToolStarts++
 						}
 					},
-					Tasks: driver.TaskHooks{Parent: root, Admit: func(_ context.Context, req driver.NodeSpec) (driver.AdmittedNode, error) {
-						call := driver.ParentRef{TreeID: root.TreeID, RunID: root.RunID, TaskID: shortID, Seq: 2}
-						duration := 30 * time.Millisecond
-						if req.Selection.Role == driver.RoleExplore {
-							call.TaskID, call.Seq, duration = siblingID, 3, time.Second
+					Tasks: driver.TaskHooks{Parent: root, Dispatch: func(ctx context.Context, batch []driver.TaskWork) []driver.TaskResult {
+						results = make([]driver.TaskResult, len(batch))
+						var group sync.WaitGroup
+						var emitMu sync.Mutex
+						for i, work := range batch {
+							group.Go(func() {
+								call := driver.ParentRef{TreeID: root.TreeID, RunID: root.RunID, TaskID: shortID, Seq: 2}
+								duration := 30 * time.Millisecond
+								selection := work.Spec.Selection
+								if selection.Role == driver.RoleExplore {
+									call.TaskID, call.Seq, duration = siblingID, 3, time.Second
+								}
+								selection.BackendRef = call.TaskID
+								node := driver.AdmittedNode{ParentRef: call, ParentTaskID: root.TaskID, Selection: selection, Budget: driver.TaskBudget{Duration: duration}}
+								text, err := work.Run(ctx, node, driver.TurnOptions{
+									Emit: func(event driver.Event) {
+										emitMu.Lock()
+										defer emitMu.Unlock()
+										if event.Type == "tool_start" && event.Tool == "ask_user" {
+											lateToolStarts++
+										}
+									},
+									TaskStarted: func(driver.RuleSummary) (driver.RuleReceipt, error) { return nil, nil },
+								})
+								results[i] = driver.TaskResult{Node: node, Text: text, Err: err, Executed: true}
+							})
 						}
-						req.Selection.BackendRef = call.TaskID
-						return driver.AdmittedNode{ParentRef: call, Selection: req.Selection, Budget: driver.TaskBudget{Duration: duration}}, nil
+						group.Wait()
+						return results
 					}},
 				}
 				if text, err := engine.Run(t.Context(), parent.ID, "start", options); text != "root done" || err != nil {
 					t.Fatalf("root Run = %q, %v", text, err)
 				}
-				if count := asks.Load(); lateToolStarts != 0 || count != 0 || !strings.Contains(statuses[shortID], string(driver.TaskBudgetExceeded)) || statuses[siblingID] != "completed" {
-					t.Fatalf("late tool starts=%d, executions=%d, leaf statuses=%+v", lateToolStarts, count, statuses)
+				if count := asks.Load(); lateToolStarts != 0 || count != 0 || len(results) != 2 ||
+					!errors.Is(results[0].Err, driver.TaskBudgetExceeded) || results[1].Err != nil {
+					t.Fatalf("late tool starts=%d, executions=%d, leaf results=%+v", lateToolStarts, count, results)
 				}
 				records := sessionRecords(t, engine, parent.ID)
 				if len(records) != 5 {
@@ -177,5 +288,75 @@ func TestAdmittedTaskDurationStopsLateModelCompletion(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestTaskBudgetParallelGrandchildrenChargeIntermediateAncestor(t *testing.T) {
+	var logicalCalls atomic.Int32
+	binding := runBinding(runTestProvider{
+		stream: func(_ context.Context, _ providerapi.CompletionRequest, h providerapi.StreamHandler) error {
+			logicalCalls.Add(1)
+			return respond(h, "inference")
+		},
+		complete: func(context.Context) (providerapi.CompletionResponse, error) {
+			logicalCalls.Add(1)
+			return providerapi.CompletionResponse{Content: "summary", Outcome: providerapi.CompletionComplete}, nil
+		},
+	})
+	engine, compactSession := newMemoryTestEngine(t, binding)
+	engine.Config.Compaction = &providerconfig.ChatCompactionConfig{Enabled: new(false)}
+	inferSession, err := engine.NewSession(t.Context(), session.Agent, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendTestMessage(t, engine, compactSession.ID, providerapi.Message{Role: providerapi.RoleUser, Content: "older turn"})
+	appendTestMessage(t, engine, compactSession.ID, providerapi.Message{Role: providerapi.RoleAssistant, Content: "keep the last record"})
+	records := sessionRecords(t, engine, compactSession.ID)
+	token, release, err := engine.acquireSession(t.Context(), compactSession.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	root, budget := newRunBudget(t.Context(), providerconfig.ChatConfig{MaxIterations: 8, MaxDuration: time.Minute})
+	defer budget.finish(root, nil)
+	ancestorRef := driver.ParentRef{TaskID: "middle"}
+	middle, closeMiddle := budget.taskContext(root, root, ancestorRef, driver.TaskBudget{
+		Steps: 1, LimitedSteps: true, Duration: time.Minute,
+	})
+	defer closeMiddle()
+	results := make(chan error, 2)
+	gate := make(chan struct{})
+	for name, run := range map[string]func(context.Context) error{
+		"inference": func(ctx context.Context) error {
+			_, err := engine.run(ctx, inferSession.ID, "new turn", RunOptions{}, budget)
+			return err
+		},
+		"compaction": func(ctx context.Context) error {
+			_, err := engine.compactWithTail(ctx, &compactSession, token, records, binding, 0, "", RunOptions{}, budget)
+			return err
+		},
+	} {
+		child, closeChild := budget.taskContext(root, middle, driver.ParentRef{TaskID: name}, driver.TaskBudget{
+			Steps: 1, LimitedSteps: true, Duration: time.Minute,
+		})
+		defer closeChild()
+		go func() {
+			<-gate
+			results <- run(child)
+		}()
+	}
+	close(gate)
+	var charged int
+	for range 2 {
+		if err := <-results; err == nil {
+			charged++
+		} else if !errors.Is(err, driver.TaskBudgetExceeded) {
+			t.Fatal(err)
+		}
+	}
+	ancestor, _ := budget.sample(driver.ParentRef{}, ancestorRef)
+	if charged != 1 || logicalCalls.Load() != 1 || ancestor.Remaining.Steps != 0 || budget.remaining().Remaining.Steps != 7 {
+		t.Fatalf("grandchildren charged %d requests, middle remaining %+v, root remaining %+v",
+			charged, ancestor.Remaining, budget.remaining().Remaining)
 	}
 }

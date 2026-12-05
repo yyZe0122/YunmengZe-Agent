@@ -29,6 +29,7 @@
     },
     "task": {
       "enabled": true,
+      "max_concurrency": 2,
       "max_depth": 5,
       "max_tree_nodes": 128
     },

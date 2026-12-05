@@ -135,7 +135,7 @@ func (c *Core) chooseRoot(params localipc.StartTurnParams, workspace string, pre
 		limits.MaxDepth, limits.MaxTreeNodes = snapshot.Chat.TaskLimits()
 	}
 	requested := providerconfig.EffectPermissions(snapshot.Chat, snapshot.MCP)
-	if limits.MaxDepth == 0 || (selected.Driver != driver.NativeID && !adapter.capabilities.HostTasks) {
+	if limits.MaxDepth == 0 || !adapter.capabilities.HostTasks {
 		requested &^= driver.Task
 	}
 	selected, err = selected.Admit(adapter.capabilities, driver.Admission{

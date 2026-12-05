@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -74,7 +75,7 @@ func TestTurnReceiptLeaseCancelAndLateCallbacks(t *testing.T) {
 		calls := make(chan driverCall, 4)
 		committing, releaseCommit := make(chan struct{}), make(chan struct{})
 		hook := logHook{TreeLog: log, append: func(ctx context.Context, treeID string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
-			if seq == 2 && typ == runStarted {
+			if seq == 4 && typ == runStarted {
 				close(committing)
 				<-releaseCommit
 			}
@@ -121,7 +122,7 @@ func TestTurnReceiptLeaseCancelAndLateCallbacks(t *testing.T) {
 				t.Fatalf("%s = %#v", cmd.name, got)
 			}
 		}
-		if rows := readTree(t, log, start.TreeID); len(rows) != 1 || rows[0].Type != runStarted {
+		if rows := readTree(t, log, start.TreeID); !slices.Equal(eventKinds(rows), []string{runStarted, taskState}) {
 			t.Fatalf("rival or retry wrote extra events: %+v", rows)
 		}
 		if first.ctx.Err() != nil {
@@ -167,7 +168,7 @@ func TestTurnReceiptLeaseCancelAndLateCallbacks(t *testing.T) {
 		requireStatus(t, c, nextParams, completed)
 		requireStatus(t, c, params, cancelled)
 		rows := readTree(t, log, start.TreeID)
-		want := []string{runStarted, runFinished, runStarted, driverOutput, runFinished}
+		want := []string{runStarted, taskState, taskCancel, runFinished, runStarted, taskState, driverOutput, runFinished}
 		if len(rows) != len(want) {
 			t.Fatalf("unexpected rows: %+v", rows)
 		}
@@ -233,8 +234,8 @@ func TestNaturalTerminalCommitWinsConcurrentCancel(t *testing.T) {
 				}
 				rows := readTree(t, log, got.TreeID)
 				var terminal finishRecord
-				if len(rows) != 2 || rows[0].Type != runStarted || rows[1].Type != runFinished ||
-					json.Unmarshal(rows[1].Payload, &terminal) != nil || terminal != (finishRecord{RunID: got.RunID, State: test.state}) {
+				if !slices.Equal(eventKinds(rows), []string{runStarted, taskState, runFinished}) ||
+					json.Unmarshal(rows[2].Payload, &terminal) != nil || terminal != (finishRecord{RunID: got.RunID, State: test.state}) {
 					t.Fatalf("terminal commit = %+v, rows = %+v", terminal, rows)
 				}
 				requireStatus(t, c, params, test.state)

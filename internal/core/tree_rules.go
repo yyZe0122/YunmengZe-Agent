@@ -155,7 +155,8 @@ func (s *treeState) checkRootRules(row startRecord) error {
 
 func (s *treeState) nativeTaskStart(e driver.Event) bool {
 	return e.Type == "task_start" && e.TaskID != "" && e.TaskID != s.view.TreeID &&
-		(s.selection.Driver == "" || s.selection.Driver == driver.NativeID)
+		(s.schedulerVersion != 0 && s.calls[e.TaskID].selection.Driver == driver.NativeID ||
+			s.schedulerVersion == 0 && (s.selection.Driver == "" || s.selection.Driver == driver.NativeID))
 }
 
 func (s *treeState) checkTaskRules(row outputRecord) error {
@@ -174,6 +175,9 @@ func (s *treeState) checkTaskRules(row outputRecord) error {
 func (s *treeState) checkRulesReceipt(row rulesReceiptRecord) error {
 	if s.active == "" || s.active != row.RunID {
 		return errors.New("rules receipt does not match the active run")
+	}
+	if s.schedulerVersion != 0 && (s.calls[row.TaskID].state != running || s.cancelledScope(row.TaskID)) {
+		return errors.New("rules receipt requires a running task")
 	}
 	for _, start := range slices.Backward(s.ruleStarts[row.RunID]) {
 		if start.taskID == row.TaskID {

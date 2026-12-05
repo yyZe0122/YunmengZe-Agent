@@ -245,7 +245,14 @@
             "enabled": {
               "type": "boolean",
               "default": true,
-              "description": "Enable leaf child tasks and delegation prompts. Web children also require chat.web.enabled."
+              "description": "Enable child tasks and delegation prompts. Web children also require chat.web.enabled."
+            },
+            "max_concurrency": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 16,
+              "default": 2,
+              "description": "Execution slots shared by all workspaces and task trees in one Core generation."
             },
             "max_depth": {
               "type": "integer",

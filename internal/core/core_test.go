@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -333,11 +334,11 @@ func TestIdleAdmissionAndSubscription(t *testing.T) {
 		start := resultWire[localipc.StartTurnResult](t,
 			callWire(t, client, "new", "start_turn", localipc.StartTurnParams{Workspace: dir, Input: "hello"}), "new")
 		synctest.Wait()
-		cursor, err := client.Subscribe("sub", start.TreeID, 2)
+		cursor, err := client.Subscribe("sub", start.TreeID, 3)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := resultWire[localipc.SubscribeResult](t, readWire(t, client), "sub"); got.HeadSeq != 2 || cursor.LastApplied() != 2 {
+		if got := resultWire[localipc.SubscribeResult](t, readWire(t, client), "sub"); got.HeadSeq != 3 || cursor.LastApplied() != 3 {
 			t.Fatalf("idle subscription boundary = %+v", got)
 		}
 		time.Sleep(wantIdle + time.Second)
@@ -518,13 +519,13 @@ func TestSuccessorSyncsLateStartAndTerminalAfterSeeding(t *testing.T) {
 		defer allowFinish()
 		hook := logHook{TreeLog: log, append: func(ctx context.Context, id string, seq int64, typ string, p json.RawMessage) (session.TreeEvent, error) {
 			switch {
-			case seq == 2 && typ == runStarted:
+			case seq == 3 && typ == runStarted:
 				close(starting)
 				<-releaseStart
 				// Model a publication that passed its cancellation check in
 				// storage before the endpoint was withdrawn.
 				ctx = context.WithoutCancel(ctx)
-			case seq == 3 && typ == runFinished:
+			case seq == 5 && typ == runFinished:
 				close(finishing)
 				<-releaseFinish
 			}
@@ -569,7 +570,7 @@ func TestSuccessorSyncsLateStartAndTerminalAfterSeeding(t *testing.T) {
 		})
 		requireStatus(t, next, r1, completed)
 		peer := connectTest(t, nextListener)
-		if got := subscribeWire(t, peer, "live", first.TreeID, 2); got.HeadSeq != 2 {
+		if got := subscribeWire(t, peer, "live", first.TreeID, 3); got.HeadSeq != 3 {
 			t.Fatalf("successor's initial head = %+v", got)
 		}
 
@@ -592,13 +593,13 @@ func TestSuccessorSyncsLateStartAndTerminalAfterSeeding(t *testing.T) {
 			t.Fatalf("old generation's shutdown = %v, Driver calls = %d", err, oldCalls.Load())
 		}
 		requireStatus(t, next, r2, cancelled)
-		for i, typ := range []string{runStarted, runFinished} {
+		for i, typ := range []string{runStarted, taskCancel, runFinished} {
 			got, ok := readWire(t, peer).(localipc.Event)
-			if !ok || got.SubscriptionID != "live" || got.Event.TreeID != first.TreeID || got.Event.Seq != int64(i+3) || got.Event.Type != typ {
-				t.Fatalf("successor live event %d = %+v", i+3, got)
+			if !ok || got.SubscriptionID != "live" || got.Event.TreeID != first.TreeID || got.Event.Seq != int64(i+4) || got.Event.Type != typ {
+				t.Fatalf("successor live event %d = %+v", i+4, got)
 			}
 		}
-		if got := subscribeWire(t, peer, "updated", first.TreeID, 4); got.HeadSeq != 4 {
+		if got := subscribeWire(t, peer, "updated", first.TreeID, 6); got.HeadSeq != 6 {
 			t.Fatalf("successor's updated head = %+v", got)
 		}
 
@@ -610,8 +611,8 @@ func TestSuccessorSyncsLateStartAndTerminalAfterSeeding(t *testing.T) {
 		requireStatus(t, next, localipc.RunParams{TreeID: third.TreeID, RunID: third.RunID}, completed)
 		rows := readTree(t, log, first.TreeID)
 		var accepted startRecord
-		if len(rows) != 6 || rows[4].Seq != 5 || rows[4].Type != runStarted ||
-			json.Unmarshal(rows[4].Payload, &accepted) != nil || accepted.RunID != third.RunID || accepted.InstanceID != next.InstanceID() {
+		if len(rows) != 9 || rows[6].Seq != 7 || rows[6].Type != runStarted ||
+			json.Unmarshal(rows[6].Payload, &accepted) != nil || accepted.RunID != third.RunID || accepted.InstanceID != next.InstanceID() {
 			t.Fatalf("successor continuation = %+v, disk rows = %+v", third, rows)
 		}
 	})
@@ -690,8 +691,8 @@ func TestContinuationRechecksTreeAfterEngineLookup(t *testing.T) {
 				synctest.Wait()
 				rows := readTree(t, log, root.ID)
 				var started startRecord
-				if len(rows) != 6 || rows[4].Seq != 5 || rows[4].Type != runStarted ||
-					json.Unmarshal(rows[4].Payload, &started) != nil || started.InstanceID != c.InstanceID() || rows[5].Type != runFinished {
+				if len(rows) != 7 || rows[4].Seq != 5 || rows[4].Type != runStarted ||
+					json.Unmarshal(rows[4].Payload, &started) != nil || started.InstanceID != c.InstanceID() || rows[6].Type != runFinished {
 					t.Fatalf("continuation was not appended at the refreshed head: %+v", rows)
 				}
 			})
@@ -818,10 +819,10 @@ func TestShutdownSharesAbsoluteDeadlineAcrossEnginesAndGenerations(t *testing.T)
 		time.Sleep(time.Millisecond)
 		unblockB()
 		<-writerDone
-		if got := <-finishDeadline; got != d {
-			t.Fatalf("late terminal commit deadline = %v", got)
-		}
 		synctest.Wait()
+		if len(finishDeadline) != 0 {
+			t.Fatal("attempted a new terminal append after the shutdown cutoff")
+		}
 		_, err = next.Status(bRun)
 		requireCode(t, err, errRunUnresolved)
 	})
@@ -838,6 +839,9 @@ func TestShutdownSealsDispatchWhileStartCommits(t *testing.T) {
 				finishDeadline, confirmDeadline := make(chan time.Time, 1), make(chan time.Time, 1)
 				hook := logHook{TreeLog: log}
 				hook.append = func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
+					if typ == taskCancel {
+						return log.AppendEvent(ctx, id, seq, typ, raw)
+					}
 					if typ == runFinished {
 						d, _ := ctx.Deadline()
 						finishDeadline <- d
@@ -910,8 +914,8 @@ func TestShutdownSealsDispatchWhileStartCommits(t *testing.T) {
 				}
 				rows := readTree(t, log, treeID)
 				var terminal finishRecord
-				if len(rows) != 2 || rows[0].Type != runStarted || rows[1].Type != runFinished ||
-					json.Unmarshal(rows[1].Payload, &terminal) != nil || terminal != (finishRecord{RunID: got.start.RunID, State: cancelled}) {
+				if !slices.Equal(eventKinds(rows), []string{runStarted, taskCancel, runFinished}) ||
+					json.Unmarshal(rows[2].Payload, &terminal) != nil || terminal != (finishRecord{RunID: got.start.RunID, State: cancelled}) {
 					t.Fatalf("accepted start did not finish as cancelled: %+v", rows)
 				}
 			})
@@ -947,7 +951,7 @@ func TestServingCommitsHaveNoShutdownDeadline(t *testing.T) {
 		synctest.Wait()
 		requireStatus(t, c, localipc.RunParams{TreeID: got.TreeID, RunID: got.RunID}, completed)
 		rows := readTree(t, log, got.TreeID)
-		if time.Since(at) != 12*time.Second || len(rows) != 3 || rows[0].Type != runStarted || rows[1].Type != driverOutput || rows[2].Type != runFinished {
+		if time.Since(at) != 16*time.Second || !slices.Equal(eventKinds(rows), []string{runStarted, taskState, driverOutput, runFinished}) {
 			t.Fatalf("service commits ran for %v with rows %+v", time.Since(at), rows)
 		}
 	})
@@ -999,8 +1003,8 @@ func TestCancelInterruptsDriverAppend(t *testing.T) {
 		requireStatus(t, c, run, cancelled)
 		rows := readTree(t, log, got.TreeID)
 		var terminal finishRecord
-		if len(rows) != 2 || rows[0].Type != runStarted || rows[1].Type != runFinished ||
-			json.Unmarshal(rows[1].Payload, &terminal) != nil || terminal != (finishRecord{RunID: got.RunID, State: cancelled}) {
+		if !slices.Equal(eventKinds(rows), []string{runStarted, taskState, taskCancel, runFinished}) ||
+			json.Unmarshal(rows[3].Payload, &terminal) != nil || terminal != (finishRecord{RunID: got.RunID, State: cancelled}) {
 			t.Fatalf("cancelled driver append left rows %+v", rows)
 		}
 	})
@@ -1059,7 +1063,7 @@ func TestShutdownTightensTerminalCommitInProgress(t *testing.T) {
 		if err := <-closed; !errors.Is(err, context.DeadlineExceeded) || time.Now() != d {
 			t.Fatalf("Close returned %v at %v, want timeout at %v", err, time.Now(), d)
 		}
-		if rows := readTree(t, log, got.TreeID); len(rows) != 1 || rows[0].Type != runStarted {
+		if rows := readTree(t, log, got.TreeID); !slices.Equal(eventKinds(rows), []string{runStarted, taskState}) {
 			t.Fatalf("timed-out terminal append changed the head: %+v", rows)
 		}
 	})
@@ -1156,7 +1160,7 @@ func TestShutdownReportsDriverConfirmationFailure(t *testing.T) {
 				if err, waitErr := <-closed, <-waited; !errors.Is(err, errStorage) || !errors.Is(err, syncErr) || waitErr != err || c.Close() != err {
 					t.Fatalf("shutdown after confirmation failure: Close=%v, Wait=%v", err, waitErr)
 				}
-				if rows := readTree(t, log, started.TreeID); len(rows) != 2 || rows[0].Type != runStarted || rows[1].Type != driverOutput {
+				if rows := readTree(t, log, started.TreeID); !slices.Equal(eventKinds(rows), []string{runStarted, taskState, driverOutput}) {
 					t.Fatalf("stopped tree gained a terminal event: %+v", rows)
 				}
 			})
@@ -1265,14 +1269,14 @@ func TestShutdownTimesOutBeforeLateSuccessfulTerminalWrite(t *testing.T) {
 		if err := <-closed; !errors.Is(err, context.DeadlineExceeded) || c.Wait() != err || time.Now() != deadline {
 			t.Errorf("shutdown at %v (deadline %v): Close=%v, Wait=%v", time.Now(), deadline, err, c.Wait())
 		}
-		if rows := readTree(t, log, start.TreeID); len(rows) != 1 || rows[0].Type != runStarted {
+		if rows := readTree(t, log, start.TreeID); !slices.Equal(eventKinds(rows), []string{runStarted, taskState, taskCancel}) {
 			t.Errorf("terminal write finished at the cutoff: %+v", rows)
 		}
 		time.Sleep(time.Millisecond)
 		synctest.Wait()
 		rows := readTree(t, log, start.TreeID)
 		var terminal finishRecord
-		if len(rows) != 2 || rows[1].Type != runFinished || json.Unmarshal(rows[1].Payload, &terminal) != nil ||
+		if !slices.Equal(eventKinds(rows), []string{runStarted, taskState, taskCancel, runFinished}) || json.Unmarshal(rows[3].Payload, &terminal) != nil ||
 			terminal != (finishRecord{RunID: start.RunID, State: cancelled}) {
 			t.Fatalf("writer did not commit the terminal row after the cutoff: %+v", rows)
 		}

@@ -50,7 +50,7 @@ func TestLegacyRootSelectionIsRecoveredOnlyOnTurn(t *testing.T) {
 	}
 	awaitTurn(t, l, got, completed)
 	rows := readTree(t, log, root.ID)
-	if len(rows) != 4 || !bytes.Equal(rows[0].Payload, before[0].Payload) || !bytes.Equal(rows[1].Payload, before[1].Payload) {
+	if len(rows) != 5 || !bytes.Equal(rows[0].Payload, before[0].Payload) || !bytes.Equal(rows[1].Payload, before[1].Payload) {
 		t.Fatalf("legacy rows changed: before=%+v after=%+v", before, rows)
 	}
 	var started startRecord

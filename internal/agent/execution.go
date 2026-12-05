@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 	"time"
 
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 	"github.com/yyZe0122/starscode/v2/internal/tools"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
@@ -76,7 +78,7 @@ func (e *Engine) stream(ctx context.Context, b binding, request providerapi.Comp
 func (e *Engine) executeTools(ctx context.Context, id, token string, registry *tools.Registry, env tools.Env, calls []providerapi.ToolCall, options RunOptions) ([]tools.Result, error) {
 	results := make([]tools.Result, len(calls))
 	dispatched := make([]bool, len(calls))
-	run := func(index int) {
+	run := func(index int, plan *hostedTaskPlan) {
 		call := calls[index]
 		if runExpired(ctx) {
 			return
@@ -88,10 +90,16 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 		dispatched[index] = true
 		callEnv := env
 		callEnv.Progress = func(text string) { options.emit(Event{Type: "tool_progress", Tool: call.Name, Text: text}) }
-		result, err := registry.Execute(ctx, callEnv, call.Name, json.RawMessage(call.Arguments))
+		toolCtx := ctx
+		if plan != nil {
+			toolCtx = context.WithValue(ctx, hostedTaskKey{}, plan)
+		}
+		result, err := registry.Execute(toolCtx, callEnv, call.Name, json.RawMessage(call.Arguments))
 		if err != nil {
-			raw, _ := json.Marshal(map[string]string{"error": err.Error()})
-			result = tools.Result{Text: string(raw), Failed: true, Digest: sha256.Sum256(raw)}
+			result = failedToolResult(err)
+		}
+		if plan != nil && plan.work.Run != nil {
+			return
 		}
 		results[index] = result
 		options.emit(Event{Type: "tool_end", Tool: call.Name, Text: result.Text})
@@ -123,11 +131,105 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 	for i := 0; i < len(calls); {
 		end := i + 1
 		if saveErr == nil && !runExpired(ctx) {
-			if groupEnd := dispatchIndependentTasks(ctx, calls, i, run, saveDispatched); groupEnd > i {
-				end = groupEnd
-			} else {
-				run(i)
+			switch {
+			case options.Tasks.Dispatch != nil && calls[i].Name == "task":
+				if independentTask(calls[i]) {
+					for end < len(calls) && independentTask(calls[end]) {
+						end++
+					}
+				}
+				var work []driver.TaskWork
+				var positions []int
+				type progress struct{ ready, saved bool }
+				batch := make([]progress, end-i)
+				var mu sync.Mutex
+				saveReady := func() {
+					cancelled := runExpired(ctx)
+					for index := i; index < end && !stopSaving; index++ {
+						item := &batch[index-i]
+						if !item.ready && !cancelled {
+							break
+						}
+						if item.ready && !item.saved && dispatched[index] {
+							save(index)
+							item.saved = true
+						}
+					}
+				}
+				for index := i; index < end; index++ {
+					plan := hostedTaskPlan{parent: ctx}
+					run(index, &plan)
+					item := &batch[index-i]
+					if plan.work.Run == nil {
+						item.ready = true
+						continue
+					}
+					plan.work.Settled = func(outcome driver.TaskResult) {
+						mu.Lock()
+						defer mu.Unlock()
+						if item.ready {
+							return
+						}
+						switch {
+						case outcome.Node.TaskID == "" && outcome.Err != nil:
+							results[index] = failedToolResult(outcome.Err)
+						case outcome.Node.TaskID != "" && (outcome.Executed || !runExpired(ctx)):
+							results[index] = taskResult(outcome.Node.TaskID, outcome.Text, outcome.Err)
+						default:
+							dispatched[index] = false
+						}
+						item.ready = true
+						saveReady()
+					}
+					work = append(work, plan.work)
+					positions = append(positions, index)
+				}
+				// An out-of-order result may already be buffered when cancellation
+				// arrives, with no further callback before the cleanup cutoff.
+				finished := false
+				stopFlush := context.AfterFunc(ctx, func() {
+					mu.Lock()
+					defer mu.Unlock()
+					if !finished {
+						saveReady()
+					}
+				})
+				if len(work) > 0 {
+					for j, outcome := range options.Tasks.Dispatch(ctx, work) {
+						work[j].Settled(outcome)
+					}
+				}
+				stopFlush()
+				mu.Lock()
+				finished = true
+				saveReady()
+				for index := i; index < end && !stopSaving; index++ {
+					if !dispatched[index] {
+						save(index)
+					}
+				}
+				mu.Unlock()
+				for _, index := range positions {
+					if dispatched[index] {
+						options.emit(Event{Type: "tool_end", Tool: calls[index].Name, Text: results[index].Text})
+					}
+				}
+				if stopSaving {
+					return nil, saveErr
+				}
+				i = end
+				continue
+			case options.Tasks.Dispatch != nil:
+				run(i, nil)
 				saveDispatched(i)
+			default:
+				groupEnd := dispatchIndependentTasks(ctx, calls, i, func(index int) { run(index, nil) }, saveDispatched)
+				if groupEnd == i {
+					run(i, nil)
+					saveDispatched(i)
+				} else {
+					end = groupEnd
+				}
 			}
 		}
 		// Fill gaps only after saving the results from dispatched calls.
@@ -142,6 +244,11 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 		i = end
 	}
 	return results, saveErr
+}
+
+func failedToolResult(err error) tools.Result {
+	raw, _ := json.Marshal(map[string]string{"error": err.Error()})
+	return tools.Result{Text: string(raw), Failed: true, Digest: sha256.Sum256(raw)}
 }
 
 // Retry only when a cancellation prevented the append from starting. The

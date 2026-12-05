@@ -64,11 +64,14 @@ type taskNode struct {
 }
 
 type taskCall struct {
-	seq       int64
-	parentSeq int64
-	state     string
-	selection driver.Selection
-	budget    budgetRecord
+	seq          int64
+	parentSeq    int64
+	state        string
+	selection    driver.Selection
+	budget       budgetRecord
+	started      bool
+	children     []int64
+	cancelReason cancelReason
 }
 
 func (s *treeState) checkTreeFit(limits treeLimits) error {
@@ -115,7 +118,11 @@ func (s *treeState) parentPath(p ParentRef) ([]string, error) {
 	for id, seq := p.TaskID, p.Seq; ; {
 		node, exists := s.nodes[id]
 		call := s.calls[id]
-		if !exists || call.seq != seq || (call.state != running && call.state != admitted) {
+		valid := call.state == running || call.state == admitted
+		if s.schedulerVersion != 0 {
+			valid = call.cancelReason == "" && (call.state == running || (id != p.TaskID && call.state == waiting))
+		}
+		if !exists || call.seq != seq || !valid {
 			return nil, driver.TaskParentMismatch
 		}
 		path = append(path, id)
@@ -135,7 +142,8 @@ func (s *treeState) childBinding(id, parent string, source taskSource) (taskNode
 	node, exists := s.nodes[id]
 	if exists {
 		current := s.calls[id]
-		if node.parent != parent || node.source != source || current.state == admitted || current.state == running {
+		matchesSource := node.source == source || (s.schedulerVersion != 0 && node.source == nativeTask && source == hostTask)
+		if node.parent != parent || !matchesSource || liveTaskState(current.state) {
 			return taskNode{}, false, driver.TaskParentMismatch
 		}
 	}
@@ -163,13 +171,17 @@ func (s *treeState) checkAdmission(row taskAdmissionRecord, drivers map[string]r
 	parent := s.calls[row.ParentID].selection
 	switch row.Source {
 	case nativeTask:
-		if row.ParentID != s.view.TreeID || parent.Driver != driver.NativeID || next.Driver != driver.NativeID ||
+		if s.schedulerVersion != 0 || row.ParentID != s.view.TreeID || parent.Driver != driver.NativeID || next.Driver != driver.NativeID ||
 			next.RequestedMode != parent.Mode || next.Permission&driver.Task != 0 {
 			return errors.New("invalid committed native leaf")
 		}
 	case hostTask:
+		if first.source == nativeTask && (next.Driver != driver.NativeID || next.RequestedMode != parent.Mode || next.Permission&driver.Task != 0) {
+			return errors.New("resumed native leaf exceeded its legacy binding")
+		}
 		if next.Permission&driver.Task != 0 {
-			if adapter, known := drivers[next.Driver]; !known || !adapter.capabilities.HostTasks {
+			adapter, known := drivers[next.Driver]
+			if !known || !adapter.capabilities.HostTasks || (s.schedulerVersion == 0 && next.Driver == driver.NativeID) {
 				return errors.New("committed host task driver cannot delegate")
 			}
 		}
@@ -215,10 +227,10 @@ func sameTaskBinding(a, b driver.Selection) bool {
 
 // AdmitChild commits one host admission against the active parent's lease.
 func (c *Core) AdmitChild(parent ParentRef, req NodeSpec) (AdmittedNode, error) {
-	return c.admitChild(nil, parent, req, hostTask)
+	return c.admitChild(context.Background(), parent, req)
 }
 
-func (c *Core) admitChild(callCtx context.Context, parent ParentRef, req NodeSpec, source taskSource) (AdmittedNode, error) {
+func (c *Core) admitChild(callCtx context.Context, parent ParentRef, req NodeSpec) (AdmittedNode, error) {
 	var none AdmittedNode
 	if !idPattern.MatchString(parent.TreeID) {
 		return none, selectionFailure(driver.TaskParentMismatch)
@@ -231,10 +243,20 @@ func (c *Core) admitChild(callCtx context.Context, parent ParentRef, req NodeSpe
 	if r == nil || r.id != parent.RunID {
 		return none, selectionFailure(driver.TaskParentMismatch)
 	}
+	deadline, _ := callCtx.Deadline()
+	return c.admitLocked(t, r, parent, req, callCtx, deadline)
+}
+
+func (c *Core) admitLocked(t *turnTree, r *turn, parent ParentRef, req NodeSpec, callCtx context.Context, deadline time.Time) (AdmittedNode, error) {
+	var none AdmittedNode
 	if t.problem != nil {
 		return none, t.problem
 	}
-	if r.phase.Load() != turnRunning || r.ctx.Err() != nil {
+	c.mu.Lock()
+	owner := r.calls[parent.TaskID]
+	active := owner != nil && owner.ref == parent && owner.held && c.allowedLocked(owner)
+	c.mu.Unlock()
+	if !active {
 		return none, selectionFailure(driver.TaskParentMismatch)
 	}
 	s := t.state
@@ -249,7 +271,7 @@ func (c *Core) admitChild(callCtx context.Context, parent ParentRef, req NodeSpe
 		op = "create"
 	} else {
 		var exists bool
-		first, exists, err = s.childBinding(id, parent.TaskID, source)
+		first, exists, err = s.childBinding(id, parent.TaskID, hostTask)
 		if err != nil || !exists {
 			return none, selectionFailure(driver.TaskParentMismatch)
 		}
@@ -272,15 +294,12 @@ func (c *Core) admitChild(callCtx context.Context, parent ParentRef, req NodeSpe
 			}
 		}
 	}
-	selected, err := c.chooseChild(req, p.selection, first, id, depth == s.limits.MaxDepth, source)
+	selected, err := c.chooseChild(req, p.selection, first, id, depth == s.limits.MaxDepth)
 	if err != nil {
 		return none, selectionFailure(err)
 	}
-	if callCtx == nil {
-		callCtx = r.ctx
-	}
 	at, duration, remaining := r.sampleBudget(s, path)
-	if deadline, ok := callCtx.Deadline(); ok {
+	if !deadline.IsZero() {
 		callLimit := remaining
 		callLimit.Deadline = deadline.UTC()
 		remaining = remaining.intersect(callLimit)
@@ -293,7 +312,7 @@ func (c *Core) admitChild(callCtx context.Context, parent ParentRef, req NodeSpe
 	if err != nil {
 		return none, selectionFailure(err)
 	}
-	if r.phase.Load() != turnRunning || r.ctx.Err() != nil {
+	if !c.canExecute(owner) {
 		return none, selectionFailure(driver.TaskParentMismatch)
 	}
 	if !budget.Deadline.IsZero() && !budget.Deadline.After(time.Now()) {
@@ -306,15 +325,15 @@ func (c *Core) admitChild(callCtx context.Context, parent ParentRef, req NodeSpe
 		return none, err
 	}
 	row := taskAdmissionRecord{
-		RunID: r.id, TaskID: id, ParentID: parent.TaskID, ParentSeq: parent.Seq, Depth: depth, Op: op, Source: source,
+		RunID: r.id, TaskID: id, ParentID: parent.TaskID, ParentSeq: parent.Seq, Depth: depth, Op: op, Source: hostTask,
 		Selection: selectionRecord(selected), SampledAt: utcTime(at.UTC()), Remaining: remaining, Budget: budget,
 	}
 	if first.budget.Deadline.IsZero() && req.Budget.Deadline != nil {
 		row.FirstDeadline = utcTime(budget.Deadline)
 	}
-	if err := c.commit(callCtx, t, taskAdmitted, row); err != nil {
+	if err := c.commitWithConfirmation(owner.ctx, owner.cleanup, t, taskAdmitted, row); err != nil {
 		switch err {
-		case context.DeadlineExceeded:
+		case context.DeadlineExceeded, errAppendDeadline:
 			return none, selectionFailure(driver.TaskBudgetExceeded)
 		case context.Canceled:
 			return none, err
@@ -325,10 +344,14 @@ func (c *Core) admitChild(callCtx context.Context, parent ParentRef, req NodeSpe
 		return none, commandError(errStorage, err)
 	}
 	r.timeAtAdmission[id] = duration
-	return AdmittedNode{
+	node := AdmittedNode{
 		ParentRef:    ParentRef{TreeID: t.id, RunID: r.id, TaskID: id, Seq: s.view.Seq},
 		ParentTaskID: parent.TaskID, Depth: depth, Lineage: append(path, id), Selection: selected, Budget: driver.TaskBudget(budget),
-	}, nil
+	}
+	c.mu.Lock()
+	c.newCallLocked(r, node.ParentRef, owner, budget.Deadline)
+	c.mu.Unlock()
+	return node, nil
 }
 
 func (r *turn) sampleBudget(s *treeState, path []string) (time.Time, time.Duration, budgetRecord) {
@@ -362,7 +385,7 @@ func (r *turn) sampleBudget(s *treeState, path []string) (time.Time, time.Durati
 	return at, duration, actual
 }
 
-func (c *Core) chooseChild(req NodeSpec, parent driver.Selection, first taskNode, id string, atLimit bool, source taskSource) (driver.Selection, error) {
+func (c *Core) chooseChild(req NodeSpec, parent driver.Selection, first taskNode, id string, atLimit bool) (driver.Selection, error) {
 	selected := req.Selection
 	provider, _, valid := driver.SplitModelRef(selected.Model)
 	if !valid || provider != selected.Provider || !driver.ValidRole(selected.Role) || !selected.RequestedMode.Valid() {
@@ -372,7 +395,7 @@ func (c *Core) chooseChild(req NodeSpec, parent driver.Selection, first taskNode
 	if !ok {
 		return driver.Selection{}, driver.UnknownDriver
 	}
-	if source == nativeTask && selected.Driver != driver.NativeID {
+	if first.source == nativeTask && selected.Driver != driver.NativeID {
 		return driver.Selection{}, driver.InvalidSelection
 	}
 	if first.selection.Driver != "" && !sameTaskBinding(first.selection, selected) {
@@ -402,14 +425,14 @@ func (c *Core) chooseChild(req NodeSpec, parent driver.Selection, first taskNode
 	}
 	// Native can signal the stricter mode of a verified legacy private
 	// session. It can only narrow what Core grants.
-	if parent.Mode == driver.Plan || first.selection.Mode == driver.Plan || (source == nativeTask && selected.Mode == driver.Plan) {
+	if parent.Mode == driver.Plan || first.selection.Mode == driver.Plan || (selected.Driver == driver.NativeID && selected.Mode == driver.Plan) {
 		ancestor &^= driver.MutatingEffects
 	}
 	requested := providerconfig.EffectPermissions(snapshot.Chat, snapshot.MCP)
 	if req.Permission != nil {
 		requested &= *req.Permission
 	}
-	if atLimit || source == nativeTask {
+	if atLimit || first.source == nativeTask {
 		requested &^= driver.Task
 	} else if !adapter.capabilities.HostTasks {
 		if req.Permission != nil && requested&driver.Task != 0 {

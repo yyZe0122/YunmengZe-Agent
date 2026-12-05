@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/localipc/endpoint"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
@@ -49,6 +50,10 @@ type Core struct {
 	done        chan struct{}
 	closeErr    error
 	shutdownErr error
+	turns       map[*turn]struct{}
+	ready       []slotGrant
+	slots       int
+	slotLimit   int
 
 	configMu sync.Mutex
 	snapshot *providerconfig.Snapshot
@@ -124,8 +129,9 @@ func start(ctx context.Context, configDir string, options startOptions) (*Core, 
 		endpoint: ep, listener: listener, instance: session.NewID(), log: options.log,
 		factory: options.factory, drivers: drivers, idleFor: options.idleFor, done: make(chan struct{}),
 		conns: make(map[net.Conn]struct{}), trees: make(map[string]*turnTree),
+		turns: make(map[*turn]struct{}),
 	}
-	c.server, err = localipc.NewServer(c.instance, []string{"tree", localipc.TurnSelection, localipc.TurnRules}, c)
+	c.server, err = localipc.NewServer(c.instance, []string{"tree", localipc.TurnSelection, localipc.TurnRules, localipc.TurnDeadline}, c)
 	if err != nil {
 		_ = listener.Close()
 		return nil, err
@@ -249,20 +255,39 @@ func (c *Core) closeLocked(cause error) {
 		return
 	}
 	c.closing = true
-	c.deadline = time.Now().Add(closeGrace)
-	timer := time.AfterFunc(closeGrace, func() { close(c.cutoff.done) })
+	trigger := time.Now()
+	defaultDeadline := trigger.Add(closeGrace)
+	c.deadline = defaultDeadline
 	c.disarmIdleLocked()
 	conns := make([]net.Conn, 0, len(c.conns))
 	for conn := range c.conns {
 		conns = append(conns, conn)
 	}
-	engines := make([]workspaceEngine, 0, len(c.workspaces))
-	for _, w := range c.workspaces {
-		if w.engine != nil {
-			engines = append(engines, w.engine)
+	for run := range c.turns {
+		c.expireCallLocked(run.root, trigger)
+		c.cancelCallLocked(run.root, cancelClosing, driver.Cancellation{At: trigger, Cause: context.Canceled})
+		for _, call := range run.calls {
+			if prior := call.cleanup.deadline; !call.retired && !prior.IsZero() && prior.Before(c.deadline) {
+				c.deadline = prior
+			}
 		}
 	}
+	for run := range c.turns {
+		for _, call := range run.calls {
+			if !call.retired {
+				call.cleanup.tightenLocked(c.deadline)
+			}
+		}
+	}
+	engines := make([]engineShutdown, 0, len(c.workspaces))
+	for _, w := range c.workspaces {
+		if w.engine != nil {
+			engines = append(engines, engineShutdown{w.engine, c.deadline})
+		}
+	}
+	c.ready = nil
 	c.cancel()
+	timer := time.AfterFunc(time.Until(c.deadline), func() { close(c.cutoff.done) })
 	go c.shutdown(cause, c.deadline, timer, conns, engines)
 }
 
@@ -271,7 +296,12 @@ type shutdownResult struct {
 	doneAt time.Time
 }
 
-func (c *Core) shutdown(cause error, deadline time.Time, timer *time.Timer, conns []net.Conn, engines []workspaceEngine) {
+type engineShutdown struct {
+	engine   workspaceEngine
+	deadline time.Time
+}
+
+func (c *Core) shutdown(cause error, deadline time.Time, timer *time.Timer, conns []net.Conn, engines []engineShutdown) {
 	jobs := 2 + len(conns) + len(engines)
 	results := make(chan shutdownResult, jobs)
 	runJob := func(job func() error) {
@@ -289,7 +319,7 @@ func (c *Core) shutdown(cause error, deadline time.Time, timer *time.Timer, conn
 		})
 	}
 	for _, engine := range engines {
-		go runJob(func() error { return engine.CloseBy(deadline) })
+		go runJob(func() error { return engine.engine.CloseBy(engine.deadline) })
 	}
 	go runJob(func() error {
 		c.workers.Wait()

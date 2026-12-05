@@ -1,0 +1,448 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/yyZe0122/starscode/v2/internal/driver"
+)
+
+func (c *Core) startScheduled(r *turn, seq int64, at, deadline time.Time, handle driver.Handle, input, driverID string) {
+	ready := make(chan struct{})
+	c.mu.Lock()
+	r.startedAt = at
+	r.calls = make(map[string]*scheduledCall)
+	root := c.newCallLocked(r, driver.ParentRef{TreeID: r.tree.id, RunID: r.id, TaskID: r.tree.id, Seq: seq}, nil, deadline)
+	r.root, root.launched = root, true
+	c.turns[r] = struct{}{}
+	if c.closing {
+		c.cancelCallLocked(root, cancelClosing, driver.Cancellation{At: c.deadline.Add(-closeGrace), Cause: context.Canceled})
+	} else {
+		c.ready = append(c.ready, slotGrant{root, ready})
+		c.grantSlotsLocked()
+	}
+	c.mu.Unlock()
+	go c.runScheduledRoot(root, ready, handle, input, driverID)
+}
+
+func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, handle driver.Handle, input, driverID string) {
+	defer c.endActivity()
+	r, t := root.run, root.run.tree
+	var runErr error
+	if c.waitSlot(root, ready) {
+		runErr = c.markRunning(root)
+		if runErr == nil && c.canExecute(root) {
+			opts := c.turnOptions(root)
+			if driverID == driver.NativeID {
+				opts.RulesApplied = c.ruleReceipt(root, root.ref.Seq)
+			}
+			_, runErr = handle.RunTurn(root.ctx, input, opts)
+		}
+	}
+	state, _ := c.sealAndWaitForChildren(root, runErr)
+	if err := handle.Close(root.cleanup); err != nil {
+		c.recordShutdownError(err)
+		if state == completed {
+			state = failed
+		}
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	c.writeCancellations(t, r)
+	c.finishDormantChildren(root)
+	if t.problem == nil {
+		if state == completed && t.state.calls[root.ref.TaskID].state != running {
+			state = failed
+		}
+		err := c.commitWithConfirmation(root.cleanup, root.cleanup, t, runFinished, finishRecord{RunID: r.id, State: state})
+		if err == errAppendDeadline {
+			c.recordShutdownError(err)
+		} else if err != nil {
+			c.stopTree(t, err)
+		}
+	}
+	if t.problem != nil && !t.problemRecorded && c.recordShutdownError(t.problem) {
+		t.problemRecorded = true
+	}
+	c.mu.Lock()
+	c.retireCallLocked(root)
+	delete(c.turns, r)
+	t.lease.Store(nil)
+	c.grantSlotsLocked()
+	c.mu.Unlock()
+}
+
+func (c *Core) turnOptions(call *scheduledCall) driver.TurnOptions {
+	r, t, ref := call.run, call.run.tree, call.ref
+	return driver.TurnOptions{
+		Emit: func(event driver.Event) { c.emit(call, event) },
+		TaskStarted: func(summary driver.RuleSummary) (driver.RuleReceipt, error) {
+			if !c.canExecute(call) {
+				return nil, context.Canceled
+			}
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			selected := t.state.calls[ref.TaskID].selection
+			rules := rulesRecord(summary.Clone())
+			record := outputRecord{
+				RunID: r.id, Event: driver.Event{Type: "task_start", TaskID: ref.TaskID, Text: selected.Role},
+				Selection: selectionRecord(selected), Rules: &rules, AdmissionSeq: &ref.Seq,
+			}
+			if err := t.state.checkTaskOutput(record); err != nil {
+				return nil, commandError(errStorage, err)
+			}
+			if err := c.commitRunning(call, driverOutput, record); err != nil {
+				return nil, err
+			}
+			return c.ruleReceipt(call, t.state.view.Seq), nil
+		},
+		Tasks: driver.TaskHooks{
+			Parent: ref,
+			BindMeter: func(meter driver.BudgetMeter) {
+				t.mu.Lock()
+				defer t.mu.Unlock()
+				if call.parent == nil && c.canExecute(call) && r.meter == nil {
+					r.meter = meter
+				}
+			},
+			Lookup: func(taskID string) (driver.Selection, bool) {
+				t.mu.Lock()
+				defer t.mu.Unlock()
+				node := t.state.nodes[taskID]
+				return node.selection, c.canExecute(call) && node.parent == ref.TaskID && node.selection.Driver != ""
+			},
+			Admit: func(ctx context.Context, req driver.NodeSpec) (AdmittedNode, error) {
+				return c.admitChild(ctx, ref, req)
+			},
+			Dispatch: func(ctx context.Context, batch []driver.TaskWork) []driver.TaskResult {
+				return c.dispatchBatch(ctx, call, batch)
+			},
+			Cancel: func(signal driver.Cancellation) {
+				c.mu.Lock()
+				defer c.mu.Unlock()
+				c.expireCallLocked(call, time.Now())
+				if !call.retired {
+					c.cancelCallLocked(call, cancelFailure, signal)
+					c.grantSlotsLocked()
+				}
+			},
+		},
+	}
+}
+
+func (c *Core) markRunning(call *scheduledCall) error {
+	t := call.run.tree
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return c.commitRunning(call, taskState, taskStateRecord{
+		RunID: call.ref.RunID, TaskID: call.ref.TaskID, Seq: call.ref.Seq, State: running,
+	})
+}
+
+func (c *Core) emit(call *scheduledCall, event driver.Event) {
+	t, ref := call.run.tree, call.ref
+	if event.Type == "task_start" || event.Type == "task_end" || event.TaskID != "" && event.TaskID != ref.TaskID {
+		return
+	}
+	if !c.canExecute(call) {
+		return
+	}
+	record := outputRecord{RunID: ref.RunID, Event: event}
+	if call.parent != nil {
+		record.Event.TaskID = ref.TaskID
+		record.AdmissionSeq = &ref.Seq
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.state.checkTaskOutput(record) == nil {
+		_ = c.commitRunning(call, driverOutput, record)
+	}
+}
+
+func (c *Core) ruleReceipt(call *scheduledCall, startSeq int64) driver.RuleReceipt {
+	return func(sha256 string) error {
+		if !c.canExecute(call) {
+			return context.Canceled
+		}
+		t, ref := call.run.tree, call.ref
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		row := rulesReceiptRecord{RunID: ref.RunID, TaskID: ref.TaskID, StartSeq: startSeq, SHA256: sha256}
+		if err := t.state.checkRulesReceipt(row); err != nil {
+			return commandError(errStorage, err)
+		}
+		return c.commitRunning(call, rulesApplied, row)
+	}
+}
+
+// The caller holds the tree lock. A cancelled append may finish before the
+// cancellation marker, but a new append cannot start after the call is sealed.
+func (c *Core) commitRunning(call *scheduledCall, typ string, record any) error {
+	t := call.run.tree
+	if t.lease.Load() != call.run || !c.canExecute(call) {
+		return context.Canceled
+	}
+	if t.problem != nil {
+		return t.problem
+	}
+	err := c.commitWithConfirmation(call.ctx, call.cleanup, t, typ, record)
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if !errors.Is(err, errStorage) {
+		err = commandError(errStorage, err)
+	}
+	c.mu.Lock()
+	if call.reason == "" {
+		c.cancelCallLocked(call, cancelFailure, driver.Cancellation{At: time.Now(), Cause: err})
+		c.grantSlotsLocked()
+	}
+	c.mu.Unlock()
+	return err
+}
+
+type childDispatch struct {
+	index int
+	call  *scheduledCall
+	node  AdmittedNode
+	ready chan struct{}
+}
+
+type childCompletion struct {
+	index  int
+	result driver.TaskResult
+}
+
+func (c *Core) dispatchBatch(ctx context.Context, parent *scheduledCall, batch []driver.TaskWork) []driver.TaskResult {
+	t, r := parent.run.tree, parent.run
+	results := make([]driver.TaskResult, len(batch))
+	settled := make(chan childCompletion, len(batch))
+	t.mu.Lock()
+	var children []childDispatch
+	var seqs []int64
+	for i, work := range batch {
+		if ctx.Err() != nil || !c.canExecute(parent) {
+			settled <- childCompletion{index: i}
+			continue
+		}
+		if work.Run == nil {
+			settled <- childCompletion{i, driver.TaskResult{Err: driver.InvalidSelection}}
+			continue
+		}
+		node, err := c.admitLocked(t, r, parent.ref, work.Spec, ctx, work.Deadline)
+		if err != nil {
+			settled <- childCompletion{i, driver.TaskResult{Err: err}}
+			continue
+		}
+		c.mu.Lock()
+		call := r.calls[node.TaskID]
+		c.mu.Unlock()
+		call.settle = func(out driver.TaskResult) {
+			out.Node = node
+			settled <- childCompletion{i, out}
+		}
+		children = append(children, childDispatch{i, call, node, make(chan struct{})})
+		seqs = append(seqs, node.Seq)
+	}
+	var resume chan struct{}
+	if len(children) != 0 {
+		err := c.commitRunning(parent, taskState, taskStateRecord{
+			RunID: r.id, TaskID: parent.ref.TaskID, Seq: parent.ref.Seq, State: waiting, Children: seqs,
+		})
+		c.mu.Lock()
+		if !parent.sealed {
+			if err == nil {
+				resume = make(chan struct{})
+				parent.resume = resume
+				c.releaseSlotLocked(parent)
+			}
+			for _, child := range children {
+				child.call.launched = true
+				if err == nil && c.allowedLocked(child.call) {
+					c.ready = append(c.ready, slotGrant{child.call, child.ready})
+				}
+			}
+			c.grantSlotsLocked()
+		} else {
+			// The sealed parent finishes these admissions without starting them.
+			children = nil
+		}
+		c.mu.Unlock()
+		for _, child := range children {
+			go c.runScheduledChild(child, batch[child.index].Run, err)
+		}
+	}
+	t.mu.Unlock()
+
+	for range batch {
+		item := <-settled
+		results[item.index] = item.result
+		if onSettled := batch[item.index].Settled; onSettled != nil {
+			onSettled(item.result)
+		}
+	}
+	if resume != nil && c.waitSlot(parent, resume) {
+		_ = c.markRunning(parent)
+	}
+	return results
+}
+
+func (c *Core) runScheduledChild(child childDispatch, run func(context.Context, AdmittedNode, driver.TurnOptions) (string, error), batchErr error) {
+	call := child.call
+	out := driver.TaskResult{Err: batchErr}
+	if out.Err == nil && c.waitSlot(call, child.ready) {
+		if child.node.Selection.Driver != driver.NativeID {
+			out.Err = c.markRunning(call)
+		}
+		if out.Err == nil && c.canExecute(call) {
+			out.Executed = true
+			out.Text, out.Err = run(call.ctx, child.node, c.turnOptions(call))
+		}
+	}
+	t := call.run.tree
+	state, err := c.sealAndWaitForChildren(call, out.Err)
+	out.Err = err
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	c.writeCancellations(t, call.run)
+	c.finishDormantChildren(call)
+	c.finishChild(call, state, out)
+}
+
+func (c *Core) sealAndWaitForChildren(call *scheduledCall, err error) (string, error) {
+	c.mu.Lock()
+	c.expireCallLocked(call, time.Now())
+	var pending []<-chan struct{}
+	for _, child := range call.run.calls {
+		if child.parent == call && child.launched && !child.retired {
+			pending = append(pending, child.done)
+		}
+	}
+	if len(pending) != 0 && call.reason == "" {
+		if err == nil {
+			err = errors.New("parent returned before dispatched children finished")
+		}
+		var signal driver.Cancellation
+		if !errors.As(err, &signal) {
+			err = driver.Cancellation{At: time.Now(), Cause: err}
+		}
+	}
+	state := c.sealCallLocked(call, err)
+	c.grantSlotsLocked()
+	c.mu.Unlock()
+	// Status and Close enforce the cutoff. Keep the lease until every child
+	// releases it, even when a driver or an append is still returning past it.
+	for _, done := range pending {
+		<-done
+	}
+	return state, err
+}
+
+func (c *Core) finishDormantChildren(parent *scheduledCall) {
+	for _, call := range c.dormantChildren(parent.run, parent) {
+		err := errors.New("parent finished before dispatching the admitted task")
+		c.mu.Lock()
+		state := c.sealCallLocked(call, err)
+		c.mu.Unlock()
+		c.writeCancellations(parent.run.tree, parent.run)
+		c.finishChild(call, state, driver.TaskResult{Err: err})
+	}
+}
+
+func (c *Core) finishCancelledAdmissions(t *turnTree, r *turn) {
+	if t.lease.Load() != r {
+		return
+	}
+	for _, call := range c.dormantChildren(r, nil) {
+		c.mu.Lock()
+		state := c.sealCallLocked(call, nil)
+		c.mu.Unlock()
+		c.finishChild(call, state, driver.TaskResult{})
+	}
+}
+
+func (c *Core) dormantChildren(r *turn, parent *scheduledCall) []*scheduledCall {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var dormant []*scheduledCall
+	for _, call := range r.calls {
+		if !call.launched && !call.retired && (call.parent == parent && parent != nil || parent == nil && call.reason != "") {
+			dormant = append(dormant, call)
+		}
+	}
+	return dormant
+}
+
+// An expired child can no longer start a write. A live ancestor can still
+// record its cancellation and actual retirement as part of scheduling the
+// rest of the tree. Only a deadline before AppendEvent permits this handoff.
+func (c *Core) commitCleanup(call *scheduledCall, typ string, row any) (expired bool, err error) {
+	for owner := call; owner != nil; owner = owner.parent {
+		err = c.commitWithConfirmation(owner.cleanup, owner.cleanup, call.run.tree, typ, row)
+		if err != errAppendDeadline {
+			return expired, err
+		}
+		expired = true
+	}
+	return expired, err
+}
+
+// finishChild runs with the tree lock held after the executor has returned.
+func (c *Core) finishChild(call *scheduledCall, state string, out driver.TaskResult) {
+	t, ref := call.run.tree, call.ref
+	if cause := context.Cause(call.ctx); cause != nil && !errors.Is(out.Err, cause) {
+		out.Err = errors.Join(out.Err, cause)
+	}
+	if t.problem == nil {
+		var typ string
+		var record any
+		projected := t.state.calls[ref.TaskID]
+		if projected.started {
+			if state == completed && projected.state != running {
+				state = failed
+				out.Err = errors.New("parent finished before reacquiring its slot")
+			}
+			event := driver.Event{Type: "task_end", TaskID: ref.TaskID, State: driver.TaskTerminal(state), Text: state}
+			if out.Err != nil {
+				text := out.Err.Error()
+				event.Text = strings.ToValidUTF8(text[:min(len(text), 1024)], "�")
+			}
+			typ, record = driverOutput, outputRecord{
+				RunID: ref.RunID, Event: event, AdmissionSeq: &ref.Seq,
+			}
+		} else {
+			if state == completed {
+				state = failed
+				out.Err = errors.New("child returned without recording its actual start")
+			}
+			typ, record = taskState, taskStateRecord{
+				RunID: ref.RunID, TaskID: ref.TaskID, Seq: ref.Seq, State: state,
+			}
+		}
+		expired, err := c.commitCleanup(call, typ, record)
+		if expired && !errors.Is(out.Err, context.DeadlineExceeded) {
+			out.Err = errors.Join(out.Err, context.DeadlineExceeded)
+		}
+		if err != nil && err != errAppendDeadline {
+			c.stopTree(t, err)
+		}
+	}
+	if t.problem != nil {
+		out.Err = errors.Join(out.Err, t.problem)
+	}
+	parent := call.parent
+	c.mu.Lock()
+	c.retireCallLocked(call)
+	if t.problem == nil && parent.resume != nil && t.state.calls[parent.ref.TaskID].state == queued && c.allowedLocked(parent) {
+		c.ready = append(c.ready, slotGrant{parent, parent.resume})
+		parent.resume = nil
+	}
+	c.grantSlotsLocked()
+	c.mu.Unlock()
+	if call.settle != nil {
+		call.settle(out)
+	}
+}

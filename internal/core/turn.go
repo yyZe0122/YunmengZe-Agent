@@ -6,7 +6,6 @@ import (
 	"io/fs"
 	"os"
 	"strings"
-	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -16,35 +15,18 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/session"
 )
 
-const (
-	turnClaimed uint32 = iota
-	turnRunning
-	turnCancelling
-	turnSealed
-)
-
 type turn struct {
 	id              string
+	tree            *turnTree
 	workspace       string
 	workspaceID     string
-	ctx             context.Context
-	cancel          context.CancelFunc
-	phase           atomic.Uint32
-	failure         error // protected by turnTree.mu
-	startSeq        int64
+	engine          *workspace
 	startedAt       time.Time
 	meter           driver.BudgetMeter       // protected by turnTree.mu
 	timeAtAdmission map[string]time.Duration // protected by turnTree.mu
-}
-
-// A running lease can record cancellation even while an event append holds
-// the tree lock. Sealing the lease fixes the winner before terminal I/O.
-func (r *turn) requestCancel() bool {
-	if r.phase.CompareAndSwap(turnRunning, turnCancelling) {
-		r.cancel()
-		return true
-	}
-	return r.phase.Load() == turnCancelling
+	root            *scheduledCall           // protected by Core.mu
+	calls           map[string]*scheduledCall
+	cancellations   []*scheduledCall
 }
 
 func (c *Core) StartTurn(params localipc.StartTurnParams) (localipc.StartTurnResult, error) {
@@ -55,6 +37,9 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (localipc.StartTurnRes
 	defer c.endActivity()
 	if strings.TrimSpace(params.Input) == "" || !utf8.ValidString(params.Input) {
 		return noRun, localipc.CommandError("invalid_input")
+	}
+	if err := params.ValidateTimeout(); err != nil {
+		return noRun, commandError("invalid_timeout", err)
 	}
 	if err := checkRootSelection(params); err != nil {
 		return noRun, selectionFailure(err)
@@ -82,7 +67,6 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (localipc.StartTurnRes
 		}
 		if t != nil {
 			if r != nil && !accepted {
-				r.cancel()
 				t.mu.Lock()
 				t.lease.Store(nil)
 				t.mu.Unlock()
@@ -248,27 +232,34 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (localipc.StartTurnRes
 	}
 	started := startRecord{
 		RunID: r.id, InstanceID: c.instance, Workspace: r.workspace, WorkspaceID: r.workspaceID,
-		Selection: selectionRecord(selection), Rules: &rules, Limits: &limits, Budget: &budget,
+		Selection: selectionRecord(selection), Rules: &rules, Limits: &limits, Budget: &budget, SchedulerVersion: schedulerVersion,
 	}
-	if deadline, ok := r.ctx.Deadline(); ok {
-		budget.Deadline = deadline.UTC()
+	at := time.Now()
+	appendCtx := c.life
+	var confirmation context.Context = c.cutoff
+	if params.TimeoutMS != nil {
+		budget.Deadline = at.Add(time.Duration(*params.TimeoutMS) * time.Millisecond).UTC()
+		cutoff := budget.Deadline.Add(closeGrace)
+		var stopAppend, stopConfirm context.CancelFunc
+		appendCtx, stopAppend = context.WithDeadline(appendCtx, cutoff)
+		confirmation, stopConfirm = context.WithDeadline(confirmation, cutoff)
+		defer stopAppend()
+		defer stopConfirm()
 	}
-	if err := c.commit(c.life, t, runStarted, started); err != nil {
+	if err := c.commitWithConfirmation(appendCtx, confirmation, t, runStarted, started); err != nil {
 		c.endActivity()
 		if err == context.Canceled {
 			return noRun, errClosing
 		}
+		if err == context.DeadlineExceeded || err == errAppendDeadline {
+			return noRun, commandError(errTeardownDeadline, err)
+		}
 		return noRun, commandError(errStorage, err)
 	}
-	r.startSeq, r.startedAt = t.state.view.Seq, time.Now()
 	r.timeAtAdmission = make(map[string]time.Duration)
-	r.phase.Store(turnRunning)
+	r.engine = w
 	accepted = true
-	var receipt driver.RuleReceipt
-	if selection.Driver == driver.NativeID {
-		receipt = c.ruleReceipt(t, r, t.id, t.state.view.Seq)
-	}
-	go c.run(t, r, handle, params.Input, receipt, selection.Driver)
+	c.startScheduled(r, t.state.view.Seq, at, budget.Deadline, handle, params.Input, selection.Driver)
 	handle = nil
 	return localipc.StartTurnResult{TreeID: treeID, RunID: r.id}, nil
 }
@@ -326,132 +317,9 @@ func (c *Core) claim(t *turnTree, fresh bool, path string, info os.FileInfo, id 
 		}
 		path = state.workspace
 	}
-	ctx, cancel := context.WithCancel(c.life)
-	r := &turn{id: session.NewID(), workspace: path, workspaceID: id, ctx: ctx, cancel: cancel}
+	r := &turn{id: session.NewID(), tree: t, workspace: path, workspaceID: id}
 	t.lease.Store(r)
 	return r, nil
-}
-
-func (c *Core) run(t *turnTree, r *turn, handle driver.Handle, input string, receipt driver.RuleReceipt, driverID string) {
-	defer c.endActivity()
-	defer r.cancel()
-	// A published start can race shutdown before its executor gets to run.
-	c.mu.Lock()
-	dispatch := !c.closing && r.phase.Load() == turnRunning && r.ctx.Err() == nil
-	c.mu.Unlock()
-	var runErr error
-	if dispatch {
-		parent := ParentRef{TreeID: t.id, RunID: r.id, TaskID: t.id, Seq: r.startSeq}
-		source := hostTask
-		if driverID == driver.NativeID {
-			source = nativeTask
-		}
-		_, runErr = handle.RunTurn(r.ctx, input, driver.TurnOptions{
-			Emit:         func(event driver.Event) { c.emit(t, r, outputRecord{RunID: r.id, Event: event}) },
-			RulesApplied: receipt,
-			Tasks: driver.TaskHooks{
-				Parent: parent,
-				BindMeter: func(meter driver.BudgetMeter) {
-					t.mu.Lock()
-					defer t.mu.Unlock()
-					if t.lease.Load() == r && r.phase.Load() == turnRunning && r.meter == nil {
-						r.meter = meter
-					}
-				},
-				Lookup: func(taskID string) (driver.Selection, bool) {
-					t.mu.Lock()
-					defer t.mu.Unlock()
-					node := t.state.nodes[taskID]
-					return node.selection, node.parent == t.id && node.selection.Driver != ""
-				},
-				Admit: func(ctx context.Context, req NodeSpec) (AdmittedNode, error) {
-					return c.admitChild(ctx, parent, req, source)
-				},
-				Start: func(node AdmittedNode, summary driver.RuleSummary) (driver.RuleReceipt, error) {
-					t.mu.Lock()
-					defer t.mu.Unlock()
-					if node.TreeID != t.id || node.RunID != r.id {
-						return nil, selectionFailure(driver.TaskParentMismatch)
-					}
-					rules := rulesRecord(summary.Clone())
-					record := outputRecord{
-						RunID: r.id, Event: driver.Event{Type: "task_start", TaskID: node.TaskID, Text: node.Selection.Role},
-						Selection: selectionRecord(node.Selection), Rules: &rules, AdmissionSeq: &node.Seq,
-					}
-					if err := t.state.checkTaskOutput(record); err != nil {
-						return nil, commandError(errStorage, err)
-					}
-					err := c.commitRunning(t, r, driverOutput, record)
-					if err != nil {
-						return nil, err
-					}
-					return c.ruleReceipt(t, r, node.TaskID, t.state.view.Seq), nil
-				},
-			},
-		})
-	}
-	phase := r.phase.Swap(turnSealed)
-	if err := handle.Close(c.cutoff); err != nil {
-		c.recordShutdownError(err)
-		runErr = errors.Join(runErr, err)
-	}
-
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	defer t.lease.Store(nil)
-	if t.problem != nil {
-		if !t.problemRecorded && c.recordShutdownError(t.problem) {
-			t.problemRecorded = true
-		}
-		return
-	}
-	state := completed
-	switch {
-	case r.failure != nil:
-		state = failed
-	case phase == turnCancelling || r.ctx.Err() != nil:
-		state = cancelled
-	case runErr != nil:
-		state = failed
-	}
-	if err := c.commit(c.cutoff, t, runFinished, finishRecord{RunID: r.id, State: state}); err != nil {
-		c.stopTree(t, err)
-	}
-}
-
-func (c *Core) emit(t *turnTree, r *turn, record outputRecord) error {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if err := t.state.checkTaskOutput(record); err != nil {
-		return commandError(errStorage, err)
-	}
-	return c.commitRunning(t, r, driverOutput, record)
-}
-
-func (c *Core) ruleReceipt(t *turnTree, r *turn, taskID string, startSeq int64) driver.RuleReceipt {
-	return func(sha256 string) error {
-		t.mu.Lock()
-		defer t.mu.Unlock()
-		return c.commitRunning(t, r, rulesApplied, rulesReceiptRecord{
-			RunID: r.id, TaskID: taskID, StartSeq: startSeq, SHA256: sha256,
-		})
-	}
-}
-
-// The caller holds the tree lock and keeps the receipt bound to this lease.
-func (c *Core) commitRunning(t *turnTree, r *turn, typ string, record any) error {
-	if t.lease.Load() != r || r.phase.Load() != turnRunning || r.ctx.Err() != nil {
-		return context.Canceled
-	}
-	err := c.commit(r.ctx, t, typ, record)
-	if err != nil && err != context.Canceled {
-		if !errors.Is(err, errStorage) {
-			err = commandError(errStorage, err)
-		}
-		r.failure = err
-		r.cancel()
-	}
-	return err
 }
 
 func (c *Core) Status(params localipc.RunParams) (localipc.StatusResult, error) {
@@ -474,10 +342,8 @@ func (c *Core) lookupRun(params localipc.RunParams, cancel bool) (string, error)
 	defer c.endActivity()
 	t := c.tree(params.TreeID)
 	defer c.releaseTree(t)
-	if cancel {
-		if r := t.lease.Load(); r != nil && r.id == params.RunID && r.requestCancel() {
-			return running, nil
-		}
+	if known, err := c.runningCommand(t, params.RunID, cancel); known {
+		return running, err
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -511,7 +377,8 @@ func (c *Core) lookupRun(params localipc.RunParams, cancel bool) (string, error)
 			return "", errRunUnresolved
 		}
 		if cancel {
-			r.requestCancel()
+			_, err := c.runningCommand(t, params.RunID, true)
+			return current, err
 		}
 	}
 	return current, nil

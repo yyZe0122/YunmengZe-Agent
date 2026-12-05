@@ -9,14 +9,255 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 	"github.com/yyZe0122/starscode/v2/internal/tools"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
+
+func TestRunEphemeralDirectTasksKeepTwoWorkersAndLeafPermission(t *testing.T) {
+	dir := t.TempDir()
+	const cfg = `{"model":"test/model","provider":{"test":{"protocol":"openai-chat","options":{"baseURL":"http://127.0.0.1"},"models":{"model":{}}}},
+		"chat":{"task":{"max_concurrency":1},"skills":{"enabled":false},"web":{"enabled":false},"compaction":{"enabled":false}},"mcp":{"enabled":false}}`
+	if err := os.WriteFile(filepath.Join(dir, providerconfig.Filename), []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	engine, err := Open(t.Context(), dir, dir, OpenOptions{Ephemeral: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+	var parentRequests atomic.Int32
+	engine.providers["test/model"] = runBinding(runTestProvider{stream: func(_ context.Context, req providerapi.CompletionRequest, h providerapi.StreamHandler) error {
+		if parentRequests.Add(1) == 1 {
+			return respond(h, "",
+				providerapi.ToolCall{ID: "left", Name: "task", Arguments: `{"prompt":"left","independent":true}`},
+				providerapi.ToolCall{ID: "right", Name: "task", Arguments: `{"prompt":"right","independent":true}`})
+		}
+		for i, side := range []string{"left", "right"} {
+			m := req.Messages[len(req.Messages)-2+i]
+			if m.ToolCallID != side || !strings.Contains(m.Content, side+" complete") {
+				t.Errorf("ordered direct result for %s = %+v", side, m)
+			}
+		}
+		return respond(h, "root complete")
+	}})
+	entered := make(chan string, 2)
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	taskConfig := engine.Config.Task
+	enableChildModel(engine, runTestProvider{stream: func(_ context.Context, req providerapi.CompletionRequest, h providerapi.StreamHandler) error {
+		first := ""
+		for _, msg := range req.Messages {
+			if msg.Role == providerapi.RoleUser {
+				first = msg.Content
+				break
+			}
+		}
+		last := req.Messages[len(req.Messages)-1]
+		for _, def := range req.Tools {
+			if def.Name == "task" {
+				t.Error("direct leaf was offered task")
+			}
+		}
+		if last.Role == providerapi.RoleUser {
+			entered <- first
+			<-release
+			return respond(h, "", providerapi.ToolCall{ID: "forged", Name: "task", Arguments: `{"prompt":"never run"}`})
+		}
+		if !strings.Contains(last.Content, "unavailable in child sessions") {
+			t.Errorf("forged leaf delegation = %+v", last)
+		}
+		return respond(h, first+" complete")
+	}})
+	engine.Config.Task = taskConfig
+	root, err := engine.NewSession(t.Context(), session.Agent, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var events []Event
+	done := make(chan error, 1)
+	go func() {
+		text, err := engine.Run(t.Context(), root.ID, "root", RunOptions{Emit: func(event Event) { events = append(events, event) }})
+		if err == nil && text != "root complete" {
+			err = fmt.Errorf("root response was %q", text)
+		}
+		done <- err
+	}()
+	seen := make(map[string]bool)
+	for range 2 {
+		select {
+		case name := <-entered:
+			seen[name] = true
+		case <-time.After(5 * time.Second):
+			t.Fatal("both direct workers did not enter")
+		}
+	}
+	unblock()
+	if err := <-done; err != nil || !seen["left"] || !seen["right"] {
+		t.Fatalf("direct run: workers %v, error %v", seen, err)
+	}
+	var starts, ends int
+	for _, event := range events {
+		if event.Type == "task_start" || event.Type == "task_end" {
+			if event.TaskID == "" || event.TaskID == root.ID {
+				t.Fatalf("direct child event lacks its child ID: %+v", event)
+			}
+			if event.Type == "task_start" {
+				starts++
+			} else if event.Text == "completed" {
+				ends++
+			}
+		}
+	}
+	if starts != 2 || ends != 2 {
+		t.Fatalf("direct task events: starts %d, ends %d", starts, ends)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 || entries[0].Name() != providerconfig.Filename {
+		t.Fatalf("ephemeral session wrote runtime data: %v, %v", entries, err)
+	}
+}
+
+func TestHostedTaskPersistsReadyResultBeforeCancelledBatchReturns(t *testing.T) {
+	parent := runTestProvider{stream: func(_ context.Context, _ providerapi.CompletionRequest, h providerapi.StreamHandler) error {
+		return respond(h, "",
+			providerapi.ToolCall{ID: "finished", Name: "task", Arguments: `{"prompt":"first","independent":true}`},
+			providerapi.ToolCall{ID: "queued", Name: "task", Arguments: `{"prompt":"second","independent":true}`})
+	}}
+	engine, item := newMemoryTestEngine(t, runBinding(parent))
+	enableChildModel(engine, runTestProvider{stream: func(_ context.Context, _ providerapi.CompletionRequest, h providerapi.StreamHandler) error {
+		return respond(h, "first actual result")
+	}})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	saved := make(chan struct{})
+	finished := make(chan error, 1)
+	go func() {
+		_, err := engine.Run(ctx, item.ID, "start", RunOptions{Tasks: driver.TaskHooks{
+			Dispatch: func(ctx context.Context, work []driver.TaskWork) []driver.TaskResult {
+				id := session.NewID()
+				selection := work[0].Spec.Selection
+				selection.BackendRef = id
+				node := driver.AdmittedNode{ParentRef: driver.ParentRef{TaskID: id, Seq: 2}, ParentTaskID: item.ID,
+					Selection: selection, Budget: driver.TaskBudget{Duration: time.Minute}}
+				text, err := work[0].Run(ctx, node, driver.TurnOptions{
+					TaskStarted: func(driver.RuleSummary) (driver.RuleReceipt, error) { return nil, nil },
+				})
+				first := driver.TaskResult{Node: node, Text: text, Err: err, Executed: true}
+				work[0].Settled(first)
+				close(saved)
+				<-ctx.Done()
+				work[1].Settled(driver.TaskResult{})
+				return []driver.TaskResult{first, {}}
+			},
+		}})
+		finished <- err
+	}()
+	select {
+	case <-saved:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first result was not recorded before batch cancellation")
+	}
+	records := sessionRecords(t, engine, item.ID)
+	if len(records) != 3 || records[2].Message.ToolCallID != "finished" ||
+		toolResultBody(t, records[2].Message)["result"] != "first actual result" {
+		t.Errorf("ready result missing before batch returned: %+v", records)
+	}
+	cancel()
+	if err := <-finished; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	records = sessionRecords(t, engine, item.ID)
+	if len(records) != 4 || records[3].Message.ToolCallID != "queued" ||
+		toolResultBody(t, records[3].Message)["status"] != "not_executed" {
+		t.Fatalf("unexecuted item result = %+v", records)
+	}
+}
+
+func TestHostedTaskPersistsLaterResultWhileEarlierTaskExceedsCutoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		parent := runTestProvider{stream: func(_ context.Context, _ providerapi.CompletionRequest, h providerapi.StreamHandler) error {
+			return respond(h, "",
+				providerapi.ToolCall{ID: "slow", Name: "task", Arguments: `{"prompt":"first","independent":true}`},
+				providerapi.ToolCall{ID: "fast", Name: "task", Arguments: `{"prompt":"second","independent":true}`})
+		}}
+		engine, item := newMemoryTestEngine(t, runBinding(parent))
+		started := make(chan struct{})
+		enableChildModel(engine, runTestProvider{stream: func(ctx context.Context, req providerapi.CompletionRequest, h providerapi.StreamHandler) error {
+			if req.Messages[len(req.Messages)-1].Content == "first" {
+				close(started)
+				<-ctx.Done()
+				time.Sleep(teardownGrace + 100*time.Millisecond)
+				return context.Cause(ctx)
+			}
+			return respond(h, "second actual result")
+		}})
+		engine.Config.MaxIterations = 3
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		buffered := make(chan struct{})
+		done := make(chan error, 1)
+		ids := []string{session.NewID(), session.NewID()}
+		go func() {
+			_, err := engine.Run(ctx, item.ID, "start", RunOptions{Tasks: driver.TaskHooks{
+				Dispatch: func(ctx context.Context, work []driver.TaskWork) []driver.TaskResult {
+					run := func(i int) driver.TaskResult {
+						selection := work[i].Spec.Selection
+						selection.BackendRef = ids[i]
+						node := driver.AdmittedNode{ParentRef: driver.ParentRef{TaskID: ids[i], Seq: int64(i + 2)}, ParentTaskID: item.ID,
+							Selection: selection, Budget: driver.TaskBudget{Duration: time.Minute}}
+						text, err := work[i].Run(ctx, node, driver.TurnOptions{
+							TaskStarted: func(driver.RuleSummary) (driver.RuleReceipt, error) { return nil, nil },
+						})
+						return driver.TaskResult{Node: node, Text: text, Err: err, Executed: true}
+					}
+					first := make(chan driver.TaskResult, 1)
+					go func() { first <- run(0) }()
+					<-started
+					fast := run(1)
+					work[1].Settled(fast)
+					close(buffered)
+					slow := <-first
+					work[0].Settled(slow)
+					return []driver.TaskResult{slow, fast}
+				},
+			}})
+			done <- err
+		}()
+		<-buffered
+		if records := sessionRecords(t, engine, item.ID); len(records) != 2 {
+			t.Fatalf("live batch wrote out of declaration order: %+v", records)
+		}
+		cancel()
+		synctest.Wait()
+		records := sessionRecords(t, engine, item.ID)
+		if len(done) != 0 || len(records) != 3 || records[2].Message.ToolCallID != "fast" {
+			t.Fatalf("later tool result missing during cancellation: %+v", records)
+		}
+		if body := toolResultBody(t, records[2].Message); body["result"] != "second actual result" || body["task_id"] != ids[1] {
+			t.Fatalf("saved result = %+v, want second task %s", body, ids[1])
+		}
+		time.Sleep(teardownGrace)
+		if len(done) != 0 {
+			t.Fatal("earlier task already returned at the cleanup cutoff")
+		}
+		if err := <-done; !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled batch returned %v", err)
+		}
+		if records := sessionRecords(t, engine, item.ID); len(records) != 3 || records[2].Message.ToolCallID != "fast" {
+			t.Fatalf("late closeout changed the saved result: %+v", records)
+		}
+	})
+}
 
 func TestIndependentTaskDispatchAndOrderedSaves(t *testing.T) {
 	for _, test := range []struct {

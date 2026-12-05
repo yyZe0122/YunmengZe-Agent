@@ -226,7 +226,7 @@ func TestNativeTaskAdmissionConfirmationAndPrivateCreateFailure(t *testing.T) {
 			if len(view.TreeState) != 2 {
 				t.Fatalf("confirmed node count: %+v", view.TreeState)
 			}
-			wantStarts, wantState := 0, admitted
+			wantStarts, wantState := 0, failed
 			if fault == "confirmed unknown" {
 				wantStarts, wantState = 1, completed
 			}
@@ -240,6 +240,11 @@ func TestNativeTaskAdmissionConfirmationAndPrivateCreateFailure(t *testing.T) {
 				view.TreeState[1].State != wantState || view.TreeState[1].ParentTaskID != start.TreeID {
 				t.Fatalf("admissions %d, starts %d, requests %d, view %+v", admissions, len(taskSelections(t, rows)), leafRequests.Load(), view.TreeState)
 			}
+			next, err := c.StartTurn(localipc.StartTurnParams{Workspace: dir, Input: "another root"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			awaitTurn(t, l, next, completed)
 		})
 	}
 }

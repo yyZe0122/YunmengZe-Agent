@@ -11,9 +11,10 @@ import (
 
 const (
 	ProtocolMajor     = 1
-	ProtocolMinor     = 2
+	ProtocolMinor     = 3
 	TurnSelection     = "turn_selection"
 	TurnRules         = "turn_rules"
+	TurnDeadline      = "turn_deadline"
 	frameTimeout      = 5 * time.Second
 	maxControlReplies = 32
 )
@@ -39,6 +40,10 @@ func (h HelloAck) supportsTurnSelection() bool {
 
 func (h HelloAck) supportsTurnRules() bool {
 	return h.Minor >= 2 && slices.Contains(h.Capabilities, TurnRules)
+}
+
+func (h HelloAck) supportsTurnDeadline() bool {
+	return h.Minor >= 3 && slices.Contains(h.Capabilities, TurnDeadline)
 }
 
 func (Hello) frameKind() string    { return "hello" }
@@ -214,6 +219,7 @@ func (s *Server) Serve(conn net.Conn) error {
 	}
 	c := &serverConn{
 		server: s, wire: wire, selection: ack.supportsTurnSelection(), rules: ack.supportsTurnRules(),
+		deadline:      ack.supportsTurnDeadline(),
 		subscriptions: make(map[string]*tree), requests: make(map[string]localReceipt),
 		wake: make(chan struct{}, 1), done: make(chan struct{}),
 	}
@@ -240,7 +246,8 @@ func (s *Server) handshake(wire frameConn) (HelloAck, error) {
 			InstanceID:   s.instanceID,
 		}
 		ack.Capabilities = slices.DeleteFunc(ack.Capabilities, func(name string) bool {
-			return name == TurnSelection && ack.Minor < 1 || name == TurnRules && ack.Minor < 2
+			return name == TurnSelection && ack.Minor < 1 || name == TurnRules && ack.Minor < 2 ||
+				name == TurnDeadline && ack.Minor < 3
 		})
 		return ack, wire.write(fixedFrame(ack), deadline)
 	}
@@ -271,6 +278,7 @@ type serverConn struct {
 	wire      frameConn
 	selection bool
 	rules     bool
+	deadline  bool
 
 	// Only the reader changes the connection's subscription and request maps.
 	subscriptions map[string]*tree
@@ -354,7 +362,7 @@ func (c *serverConn) dispatch(req Request) error {
 		}
 		c.readCommand(req.RequestID, func() (any, error) { return c.server.rules.TurnRules(req.Params.(TurnRulesParams)) })
 	case methodStartTurn, methodCancelRun, methodApproval, methodQuestion:
-		if p, ok := req.Params.(StartTurnParams); ok && p.hasSelection() && !c.selection {
+		if p, ok := req.Params.(StartTurnParams); ok && (p.hasSelection() && !c.selection || p.TimeoutMS != nil && !c.deadline) {
 			c.reply(errorReply(req.RequestID, "unsupported_command"))
 			return nil
 		}
@@ -645,9 +653,9 @@ func (c *Client) Send(id, method string, params any) error {
 	if method == TurnRules && !c.ack.supportsTurnRules() {
 		return Error{RequestID: id, Code: "unsupported_command"}
 	}
-	if method == methodStartTurn && !c.ack.supportsTurnSelection() {
+	if method == methodStartTurn {
 		if err := checkTypedRequestParams(params, func(p StartTurnParams) error {
-			if p.hasSelection() {
+			if p.hasSelection() && !c.ack.supportsTurnSelection() || p.TimeoutMS != nil && !c.ack.supportsTurnDeadline() {
 				return Error{RequestID: id, Code: "unsupported_command"}
 			}
 			return nil

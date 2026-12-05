@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
 )
 
@@ -84,11 +85,25 @@ func teardownContext(ctx context.Context, deadline time.Time) (context.Context, 
 // With an external deadline the trigger time is known even if its timer
 // callback or a canceled worker was scheduled late.
 func cancellationTime(ctx context.Context) time.Time {
+	var signal driver.Cancellation
+	if errors.As(context.Cause(ctx), &signal) {
+		return signal.At
+	}
 	now := time.Now()
 	if deadline, ok := ctx.Deadline(); ok && ctx.Err() == context.DeadlineExceeded && !deadline.After(now) {
 		return deadline
 	}
 	return now
+}
+
+func observeTaskCancellation(ctx context.Context, hooks driver.TaskHooks) func() {
+	if hooks.Cancel == nil {
+		return func() {}
+	}
+	stop := context.AfterFunc(ctx, func() {
+		hooks.Cancel(driver.Cancellation{At: cancellationTime(ctx), Cause: context.Cause(ctx)})
+	})
+	return func() { stop() }
 }
 
 func (r *runLifetime) cancellationContext() *runCleanup {
@@ -183,7 +198,12 @@ func runExpired(ctx context.Context) bool { return runExpiry(ctx) != nil }
 
 func runExpiry(ctx context.Context) error {
 	if quota, ok := ctx.Value(taskBudgetKey{}).(*taskQuota); ok {
-		quota.expire()
+		quota.budget.mu.Lock()
+		err := quota.pathExpiry(time.Now())
+		quota.budget.mu.Unlock()
+		if err != nil {
+			return err
+		}
 	}
 	return contextExpiry(ctx)
 }

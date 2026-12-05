@@ -204,6 +204,9 @@ func (c *Core) loadSnapshot() (*providerconfig.Snapshot, error) {
 			return nil, commandError("config_error", err)
 		}
 		c.snapshot = snapshot
+		c.mu.Lock()
+		c.slotLimit = snapshot.Chat.TaskConcurrency()
+		c.mu.Unlock()
 	}
 	return c.snapshot, nil
 }

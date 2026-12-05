@@ -79,10 +79,18 @@ type StartTurnParams struct {
 	Model     *string `json:"model,omitempty"`
 	Mode      *string `json:"mode,omitempty"`
 	Role      *string `json:"role,omitempty"`
+	TimeoutMS *int    `json:"timeout_ms,omitempty"`
 }
 
 func (p StartTurnParams) hasSelection() bool {
 	return p.Driver != nil || p.Provider != nil || p.Model != nil || p.Mode != nil || p.Role != nil
+}
+
+func (p StartTurnParams) ValidateTimeout() error {
+	if p.TimeoutMS != nil && (*p.TimeoutMS < 1 || *p.TimeoutMS > 86400000) {
+		return errors.New("localipc: timeout_ms must be an integer in 1..86400000")
+	}
+	return nil
 }
 
 type ApprovalParams struct {
@@ -189,9 +197,12 @@ func decodeParams(method string, o object, raw json.RawMessage) (any, error) {
 		err := o.decode(map[string]any{"workspace": &p.Workspace, "input": &p.Input},
 			map[string]any{
 				"session_id": &p.SessionID, "driver": &p.Driver, "provider": &p.Provider,
-				"model": &p.Model, "mode": &p.Mode, "role": &p.Role,
+				"model": &p.Model, "mode": &p.Mode, "role": &p.Role, "timeout_ms": &p.TimeoutMS,
 			})
-		return p, err
+		if err != nil {
+			return nil, err
+		}
+		return p, p.ValidateTimeout()
 	case methodApproval:
 		var p ApprovalParams
 		err := o.decode(map[string]any{
