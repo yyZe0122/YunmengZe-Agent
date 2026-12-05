@@ -12,6 +12,10 @@ const (
 	defaultMaxIterations = 32
 	DefaultMaxDuration   = 30 * time.Minute
 	DefaultRepeatLimit   = 3
+	DefaultTaskDepth     = 5
+	DefaultTaskTreeNodes = 128
+	MaxTaskDepth         = 8
+	MaxTaskTreeNodes     = 256
 )
 
 // ChatConfig holds the local agent's run limits and feature settings.
@@ -23,7 +27,7 @@ type ChatConfig struct {
 	Commands      map[string]ChatCommandConfig `json:"commands,omitempty"`
 	Web           *ChatWebConfig               `json:"web,omitempty"`
 	Skills        *ChatFeatureConfig           `json:"skills,omitempty"`
-	Task          *ChatFeatureConfig           `json:"task,omitempty"`
+	Task          *ChatTaskConfig              `json:"task,omitempty"`
 }
 
 func defaultChatConfig() ChatConfig {
@@ -112,6 +116,42 @@ func (d chatDuration) MarshalJSON() ([]byte, error) {
 type ChatFeatureConfig struct {
 	Enabled *bool `json:"enabled,omitempty"`
 }
+
+type ChatTaskConfig struct {
+	Enabled      *bool `json:"enabled,omitempty"`
+	MaxDepth     int   `json:"max_depth"`
+	MaxTreeNodes int   `json:"max_tree_nodes"`
+}
+
+func (c *ChatTaskConfig) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		Enabled      *bool           `json:"enabled"`
+		MaxDepth     json.RawMessage `json:"max_depth"`
+		MaxTreeNodes json.RawMessage `json:"max_tree_nodes"`
+	}
+	d := json.NewDecoder(bytes.NewReader(data))
+	d.DisallowUnknownFields()
+	if err := d.Decode(&wire); err != nil {
+		return err
+	}
+	if err := requireEOF(d); err != nil {
+		return err
+	}
+	next := ChatTaskConfig{Enabled: wire.Enabled, MaxDepth: DefaultTaskDepth, MaxTreeNodes: DefaultTaskTreeNodes}
+	if wire.MaxDepth != nil {
+		if err := decodeChatInt(wire.MaxDepth, "task.max_depth", &next.MaxDepth, 0, MaxTaskDepth); err != nil {
+			return err
+		}
+	}
+	if wire.MaxTreeNodes != nil {
+		if err := decodeChatInt(wire.MaxTreeNodes, "task.max_tree_nodes", &next.MaxTreeNodes, 1, MaxTaskTreeNodes); err != nil {
+			return err
+		}
+	}
+	*c = next
+	return nil
+}
+
 type ChatCompactionConfig = ChatFeatureConfig
 type ChatCommandConfig struct {
 	Description string `json:"description,omitempty"`
@@ -137,7 +177,15 @@ func featureEnabled(c *ChatFeatureConfig) bool {
 	return c == nil || c.Enabled == nil || *c.Enabled
 }
 func (c ChatConfig) SkillsEnabled() bool { return featureEnabled(c.Skills) }
-func (c ChatConfig) TaskEnabled() bool   { return featureEnabled(c.Task) }
+func (c ChatConfig) TaskEnabled() bool {
+	return c.Task == nil || c.Task.Enabled == nil || *c.Task.Enabled
+}
+func (c ChatConfig) TaskLimits() (depth, nodes int) {
+	if c.Task == nil {
+		return DefaultTaskDepth, DefaultTaskTreeNodes
+	}
+	return c.Task.MaxDepth, c.Task.MaxTreeNodes
+}
 func (c ChatConfig) WebEnabled() bool {
 	return c.Web == nil || c.Web.Enabled == nil || *c.Web.Enabled
 }

@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
 
@@ -27,6 +28,136 @@ type runBudget struct {
 	timer         *time.Timer
 	cancel        context.CancelCauseFunc
 	run           *runLifetime
+	tasks         map[driver.ParentRef]*taskQuota
+}
+
+type taskBudgetKey struct{}
+
+// A child ceiling narrows claims on the same root meter. Each request still
+// consumes the root's actual remainder under the same lock.
+type taskQuota struct {
+	budget       *runBudget
+	ctx          context.Context
+	cancel       context.CancelCauseFunc
+	stepsLeft    int
+	limitedSteps bool
+	timeLeft     time.Duration
+	deadline     time.Time
+	timer        *time.Timer
+}
+
+func (b *runBudget) taskContext(ctx context.Context, call driver.ParentRef, limit driver.TaskBudget) (context.Context, context.CancelFunc) {
+	stopDeadline := func() {}
+	if !limit.Deadline.IsZero() {
+		ctx, stopDeadline = context.WithDeadline(ctx, limit.Deadline)
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	quota := &taskQuota{
+		budget: b, ctx: ctx, cancel: cancel, stepsLeft: limit.Steps,
+		limitedSteps: limit.LimitedSteps, timeLeft: limit.Duration,
+	}
+	b.mu.Lock()
+	b.tasks[call] = quota
+	if b.waiters == 0 {
+		quota.resume(time.Now())
+	}
+	b.mu.Unlock()
+	return context.WithValue(ctx, taskBudgetKey{}, quota), func() {
+		b.mu.Lock()
+		delete(b.tasks, call)
+		quota.stopTimer()
+		cancel(nil)
+		b.mu.Unlock()
+		stopDeadline()
+	}
+}
+
+// Quota state and timers share the root budget's lock and pause boundary.
+func (q *taskQuota) remainingTime(at time.Time) time.Duration {
+	if q.deadline.IsZero() {
+		return q.timeLeft
+	}
+	return max(0, q.deadline.Sub(at))
+}
+
+func (q *taskQuota) pause(at time.Time) {
+	q.expireIfDue(at)
+	q.timeLeft = q.remainingTime(at)
+	q.deadline = time.Time{}
+	q.stopTimer()
+}
+
+func (q *taskQuota) resume(at time.Time) {
+	if q.ctx.Err() != nil {
+		return
+	}
+	q.deadline = at.Add(q.timeLeft)
+	if q.timer == nil {
+		q.timer = time.AfterFunc(time.Until(q.deadline), q.expire)
+	} else {
+		q.timer.Reset(time.Until(q.deadline))
+	}
+}
+
+func (q *taskQuota) stopTimer() {
+	if q.timer != nil {
+		q.timer.Stop()
+	}
+}
+
+func (q *taskQuota) expire() {
+	q.budget.mu.Lock()
+	defer q.budget.mu.Unlock()
+	q.expireIfDue(time.Now())
+}
+
+func (q *taskQuota) expireIfDue(at time.Time) {
+	if q.deadline.IsZero() || at.Before(q.deadline) || q.ctx.Err() != nil {
+		return
+	}
+	q.stopTimer()
+	q.cancel(fmt.Errorf("%w: %w", driver.TaskBudgetExceeded, errMaxDuration))
+}
+
+func (b *runBudget) remainingTime(at time.Time) time.Duration {
+	if b.waiters > 0 {
+		return b.timeLeft
+	}
+	return max(0, b.deadline.Sub(at))
+}
+
+func (b *runBudget) remaining() driver.BudgetSample {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	at := time.Now()
+	left := b.remainingTime(at)
+	if b.stopped {
+		left = 0
+	}
+	return driver.BudgetSample{At: at, Remaining: driver.TaskBudget{
+		Steps: b.stepsLeft, LimitedSteps: b.maxIterations > 0, Duration: left,
+	}}
+}
+
+func (b *runBudget) sample(root, call driver.ParentRef) (driver.BudgetSample, bool) {
+	if call == root {
+		return b.remaining(), true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	quota, ok := b.tasks[call]
+	if !ok {
+		return driver.BudgetSample{}, false
+	}
+	at := time.Now()
+	left := quota.remainingTime(at)
+	if quota.ctx.Err() != nil {
+		left = 0
+	}
+	deadline, _ := quota.ctx.Deadline()
+	return driver.BudgetSample{At: at, Remaining: driver.TaskBudget{
+		Steps: quota.stepsLeft, LimitedSteps: quota.limitedSteps, Duration: left, Deadline: deadline,
+	}}, true
 }
 
 func newRunBudget(ctx context.Context, config providerconfig.ChatConfig) (context.Context, *runBudget) {
@@ -38,6 +169,7 @@ func newRunBudget(ctx context.Context, config providerconfig.ChatConfig) (contex
 	b := &runBudget{
 		maxIterations: config.MaxIterations, stepsLeft: config.MaxIterations,
 		maxDuration: duration, deadline: time.Now().Add(duration), cancel: cancel, run: lifetimeOf(ctx),
+		tasks: make(map[driver.ParentRef]*taskQuota),
 	}
 	b.mu.Lock()
 	b.timer = time.AfterFunc(time.Until(b.deadline), b.expire)
@@ -52,14 +184,25 @@ func (b *runBudget) claim(ctx context.Context) error {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.expireIfDue(time.Now())
-	if err := runExpiry(ctx); err != nil {
+	now := time.Now()
+	b.expireIfDue(now)
+	quota, _ := ctx.Value(taskBudgetKey{}).(*taskQuota)
+	if quota != nil {
+		quota.expireIfDue(now)
+	}
+	if err := contextExpiry(ctx); err != nil {
 		return runContextError(ctx, err)
 	}
-	if b.maxIterations > 0 {
-		if b.stepsLeft == 0 {
-			return fmt.Errorf("turn reached %w=%d; send another message to continue", errMaxIterations, b.maxIterations)
+	if b.maxIterations > 0 && b.stepsLeft == 0 {
+		return fmt.Errorf("turn reached %w=%d; send another message to continue", errMaxIterations, b.maxIterations)
+	}
+	if quota != nil && quota.limitedSteps {
+		if quota.stepsLeft == 0 {
+			return fmt.Errorf("%w: %w", driver.TaskBudgetExceeded, errMaxIterations)
 		}
+		quota.stepsLeft--
+	}
+	if b.maxIterations > 0 {
 		b.stepsLeft--
 	}
 	return nil
@@ -70,12 +213,18 @@ func (b *runBudget) pause(ctx context.Context) error {
 	defer b.mu.Unlock()
 	now := time.Now()
 	b.expireIfDue(now)
+	if quota, ok := ctx.Value(taskBudgetKey{}).(*taskQuota); ok {
+		quota.expireIfDue(now)
+	}
 	if err := context.Cause(ctx); err != nil {
 		return err
 	}
 	if b.waiters == 0 {
 		b.timeLeft = b.deadline.Sub(now)
 		b.timer.Stop()
+		for _, quota := range b.tasks {
+			quota.pause(now)
+		}
 	}
 	b.waiters++
 	return nil
@@ -86,8 +235,12 @@ func (b *runBudget) resume() {
 	defer b.mu.Unlock()
 	b.waiters--
 	if b.waiters == 0 && !b.stopped {
-		b.deadline = time.Now().Add(b.timeLeft)
+		now := time.Now()
+		b.deadline = now.Add(b.timeLeft)
 		b.timer.Reset(b.timeLeft)
+		for _, quota := range b.tasks {
+			quota.resume(now)
+		}
 	}
 }
 

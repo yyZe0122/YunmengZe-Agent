@@ -47,6 +47,8 @@ type rootChoice struct {
 	spec     driver.TurnSpec
 	adapter  registeredDriver
 	resolved *providerconfig.Resolved
+	limits   treeLimits
+	budget   budgetRecord
 }
 
 func (choice rootChoice) backend(w *workspace) (driver.Driver, error) {
@@ -76,7 +78,7 @@ func checkRootSelection(p localipc.StartTurnParams) error {
 	return nil
 }
 
-func (c *Core) chooseRoot(params localipc.StartTurnParams, workspace string, previous driver.Selection, limit *driver.Permission) (rootChoice, error) {
+func (c *Core) chooseRoot(params localipc.StartTurnParams, workspace string, previous driver.Selection, limit *driver.Permission, limits treeLimits) (rootChoice, error) {
 	resuming := previous.Driver != ""
 	selected := previous
 	if !resuming {
@@ -129,8 +131,15 @@ func (c *Core) chooseRoot(params localipc.StartTurnParams, workspace string, pre
 	if resuming && selected.Driver != driver.NativeID && selected.Model != previous.Model {
 		return rootChoice{}, selectionFailure(driver.BindingMismatch)
 	}
+	if limits == (treeLimits{}) {
+		limits.MaxDepth, limits.MaxTreeNodes = snapshot.Chat.TaskLimits()
+	}
+	requested := providerconfig.EffectPermissions(snapshot.Chat, snapshot.MCP)
+	if limits.MaxDepth == 0 || (selected.Driver != driver.NativeID && !adapter.capabilities.HostTasks) {
+		requested &^= driver.Task
+	}
 	selected, err = selected.Admit(adapter.capabilities, driver.Admission{
-		Ancestor: driver.AllEffects, Requested: providerconfig.EffectPermissions(snapshot.Chat, snapshot.MCP),
+		Ancestor: driver.AllEffects, Requested: requested,
 		NodeLimit: limit, Resume: resuming,
 	})
 	if err != nil {
@@ -142,6 +151,9 @@ func (c *Core) chooseRoot(params localipc.StartTurnParams, workspace string, pre
 	}
 	return rootChoice{
 		spec: driver.TurnSpec{Workspace: workspace, Selection: selected, ModelID: resolved.ModelID, Rules: rules}, adapter: adapter, resolved: resolved,
+		limits: limits, budget: budgetRecord{
+			Steps: snapshot.Chat.MaxIterations, LimitedSteps: snapshot.Chat.MaxIterations > 0, Duration: snapshot.Chat.MaxDuration,
+		},
 	}, nil
 }
 

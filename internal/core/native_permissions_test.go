@@ -140,7 +140,7 @@ func TestNativeConcurrentTreesAndResumedReadOnlyTask(t *testing.T) {
 	foreignRows := readTree(t, log, writer.TreeID)
 	var ownershipError bool
 	for _, row := range foreignRows {
-		if bytes.Contains(row.Payload, []byte("task_id does not belong to this parent session")) {
+		if bytes.Contains(row.Payload, []byte("task_parent_mismatch")) {
 			ownershipError = true
 		}
 	}

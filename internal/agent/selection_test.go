@@ -93,7 +93,7 @@ func TestTaskModelDefaultsAndFeatureAdmission(t *testing.T) {
 	if _, err := e.selectTask(t.Context(), root, tools.Env{}, driver.TaskHooks{}, taskRequest{ID: child.ID}); err == nil || !strings.Contains(err.Error(), "web tasks are disabled") {
 		t.Fatalf("disabled web continuation = %v", err)
 	}
-	e.Config.Task = &providerconfig.ChatFeatureConfig{Enabled: new(false)}
+	e.Config.Task = &providerconfig.ChatTaskConfig{Enabled: new(false)}
 	if _, err := e.registry(root, RunOptions{}, nil, nil).Execute(t.Context(), tools.Env{Permission: new(driver.Task)}, "task", json.RawMessage(`{"prompt":"run"}`)); err == nil || !strings.Contains(err.Error(), "unknown tool") {
 		t.Fatalf("disabled task dispatched = %v", err)
 	}

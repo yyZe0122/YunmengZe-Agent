@@ -33,6 +33,11 @@ func (e *Engine) Run(ctx context.Context, id, input string, options RunOptions) 
 	defer finish()
 	ctx, budget := newRunBudget(ctx, e.Config)
 	defer func() { err = budget.finish(ctx, err) }()
+	if options.Tasks.BindMeter != nil {
+		options.Tasks.BindMeter(func(call driver.ParentRef) (driver.BudgetSample, bool) {
+			return budget.sample(options.Tasks.Parent, call)
+		})
+	}
 	return e.run(ctx, id, input, options, budget)
 }
 
@@ -59,6 +64,8 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 		// The tree event is the binding. Apply it only to this leased run.
 		s.Mode, s.Model, s.Kind = session.Mode(selected.Mode), selected.Model, selected.Role
 		permission &= selected.Permission
+	} else if depth, _ := e.Config.TaskLimits(); depth == 0 {
+		permission &^= driver.Task
 	}
 	if s.Kind == driver.RoleExplore {
 		s.Mode = session.Plan
@@ -89,6 +96,9 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 	}
 	confirmRules := options.RulesApplied
 	if options.taskStart != nil {
+		if err := runExpiry(ctx); err != nil {
+			return "", err
+		}
 		confirmRules, err = options.taskStart()
 		if err != nil {
 			return "", err
@@ -117,7 +127,7 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 	defs := registry.Definitions(env)
 	toolTokens := contextpack.EstimateTools(defs)
 	inputWindow := contextpack.UsableWindow(b.config.ContextWindow, b.config.MaxTokens, 0)
-	system := e.systemMessages(s, catalog, skillCatalogBudget(inputWindow, toolTokens), rules.Text)
+	system := systemMessages(s, catalog, skillCatalogBudget(inputWindow, toolTokens), rules.Text, permission)
 	key := calibrationKey{b.config.ProviderID, b.config.ModelID, requestMain}
 	if env.Child {
 		key.kind = requestChild
@@ -163,7 +173,7 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 		}
 	collected:
 		if needsSteering {
-			return last, nil
+			return last, runExpiry(ctx)
 		}
 		if repeats.repeated(1) || repeats.repeated(2) {
 			return last, fmt.Errorf("turn stopped after repeated tool batches (repeat_limit=%d); send another message to continue", repeats.limit)

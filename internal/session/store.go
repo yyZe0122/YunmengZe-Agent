@@ -143,6 +143,18 @@ func (s *Store) ready(ctx context.Context) error {
 }
 
 func (s *Store) Create(ctx context.Context, item Session) (Session, error) {
+	return s.create(ctx, "", item)
+}
+
+// CreateChild binds a private child session to its already admitted task ID.
+func (s *Store) CreateChild(ctx context.Context, id string, item Session) (Session, error) {
+	if !treeIDPattern.MatchString(id) || !treeIDPattern.MatchString(item.ParentID) || id == item.ParentID {
+		return item, errors.New("invalid admitted child or parent ID")
+	}
+	return s.create(ctx, id, item)
+}
+
+func (s *Store) create(ctx context.Context, id string, item Session) (Session, error) {
 	mode, err := ParseMode(string(item.Mode))
 	if err != nil {
 		return item, err
@@ -150,8 +162,12 @@ func (s *Store) Create(ctx context.Context, item Session) (Session, error) {
 	if item.Workspace == "" || !utf8.ValidString(item.Workspace) {
 		return item, errors.New("a valid session workspace is required")
 	}
+	if id == "" {
+		id = NewID()
+	}
+	item.ID = id
 	item.Mode = mode
-	item.ID, item.CreatedAt = NewID(), now()
+	item.CreatedAt = now()
 	item.UpdatedAt = item.CreatedAt
 	item.Summary, item.SummaryThrough, item.SummaryReplay = "", 0, nil
 	if item.Kind == "" {
@@ -163,6 +179,9 @@ func (s *Store) Create(ctx context.Context, item Session) (Session, error) {
 		return item, err
 	}
 	if s.memory != nil {
+		if _, exists := s.memory[item.ID]; exists {
+			return item, os.ErrExist
+		}
 		if err := newCreateEvent(item).validatePayload(); err != nil {
 			return item, err
 		}

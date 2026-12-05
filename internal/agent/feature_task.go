@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"slices"
 	"strings"
 	"sync"
@@ -58,8 +59,25 @@ func (e *Engine) registerTask(r *tools.Registry, s session.Session, options RunO
 		if err != nil {
 			return nil, err
 		}
+		var node driver.AdmittedNode
+		if options.Tasks.Admit != nil {
+			node, err = options.Tasks.Admit(ctx, driver.NodeSpec{TaskID: a.ID, Selection: selection})
+			if err != nil {
+				return nil, err
+			}
+			selection = node.Selection
+			var cancel context.CancelFunc
+			ctx, cancel = budget.taskContext(ctx, node.ParentRef, node.Budget)
+			defer cancel()
+		}
 		if a.ID == "" {
-			child, err := e.store.Create(ctx, session.Session{ParentID: s.ID, Kind: selection.Role, Workspace: s.Workspace, Mode: session.Mode(selection.Mode), Model: selection.Model})
+			item := session.Session{ParentID: s.ID, Kind: selection.Role, Workspace: s.Workspace, Mode: session.Mode(selection.Mode), Model: selection.Model}
+			var child session.Session
+			if options.Tasks.Admit != nil {
+				child, err = e.store.CreateChild(ctx, node.TaskID, item)
+			} else {
+				child, err = e.store.Create(ctx, item)
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -73,7 +91,7 @@ func (e *Engine) registerTask(r *tools.Registry, s session.Session, options RunO
 			taskStart: func() (driver.RuleReceipt, error) {
 				event := Event{Type: "task_start", TaskID: id, Text: selection.Role}
 				if options.Tasks.Start != nil {
-					return options.Tasks.Start(event, selection, rules.Summary())
+					return options.Tasks.Start(node, rules.Summary())
 				}
 				options.emit(event)
 				return nil, nil
@@ -145,11 +163,20 @@ func (e *Engine) selectTask(ctx context.Context, parent session.Session, env too
 		}
 	} else {
 		child, err := e.store.Get(ctx, req.ID)
+		if hooks.Admit != nil && errors.Is(err, fs.ErrNotExist) {
+			return driver.Selection{}, driver.TaskParentMismatch
+		}
 		if err != nil {
 			return driver.Selection{}, err
 		}
 		if child.ParentID != parent.ID {
+			if hooks.Admit != nil {
+				return driver.Selection{}, driver.TaskParentMismatch
+			}
 			return driver.Selection{}, errors.New("task_id does not belong to this parent session")
+		}
+		if !driver.Mode(child.Mode).Valid() || !driver.ValidRole(child.Kind) {
+			return driver.Selection{}, driver.InvalidSelection
 		}
 		selection.Role, selection.BackendRef, ref = child.Kind, child.ID, child.Model
 		limit := driver.MutatingEffects

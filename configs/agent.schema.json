@@ -246,6 +246,20 @@
               "type": "boolean",
               "default": true,
               "description": "Enable leaf child tasks and delegation prompts. Web children also require chat.web.enabled."
+            },
+            "max_depth": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 8,
+              "default": 5,
+              "description": "Maximum task depth in a Core tree, frozen when its first limited turn starts. The root is at depth 0."
+            },
+            "max_tree_nodes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 256,
+              "default": 128,
+              "description": "Maximum distinct nodes in a Core tree across turns, including the root."
             }
           }
         }

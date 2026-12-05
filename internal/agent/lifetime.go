@@ -182,6 +182,13 @@ func (r *runLifetime) resultContext() context.Context {
 func runExpired(ctx context.Context) bool { return runExpiry(ctx) != nil }
 
 func runExpiry(ctx context.Context) error {
+	if quota, ok := ctx.Value(taskBudgetKey{}).(*taskQuota); ok {
+		quota.expire()
+	}
+	return contextExpiry(ctx)
+}
+
+func contextExpiry(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/contextpack"
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 	"github.com/yyZe0122/starscode/v2/internal/skillcatalog"
@@ -176,21 +177,49 @@ func TestRunKeepsSystemMessagesAcrossStepsAndOverflow(t *testing.T) {
 	}
 }
 
-func TestSystemMessagesLimitDelegationHintToEnabledRoot(t *testing.T) {
+func TestRunDelegationHintFollowsEffectiveTaskPermission(t *testing.T) {
 	for _, test := range []struct {
-		name, parent string
-		enabled      bool
+		name    string
+		depth   int
+		enabled bool
+		child   bool
+		granted *driver.Permission
+		want    bool
 	}{
-		{name: "enabled root", enabled: true},
-		{name: "enabled child", parent: "parent", enabled: true},
-		{name: "disabled root"},
+		{name: "enabled root", depth: 5, enabled: true, want: true},
+		{name: "enabled child", depth: 5, enabled: true, child: true},
+		{name: "zero depth", enabled: true},
+		{name: "Core strips task", depth: 5, enabled: true, granted: new(driver.Permission(0))},
+		{name: "Core keeps frozen permission", enabled: true, granted: new(driver.Task), want: true},
+		{name: "disabled root", depth: 5},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			e := Engine{Config: providerconfig.ChatConfig{Task: &providerconfig.ChatFeatureConfig{Enabled: &test.enabled}}}
-			messages := e.systemMessages(session.Session{Mode: session.Plan, ParentID: test.parent, Model: "test/plan"}, &skillcatalog.Catalog{}, 0, "")
-			if strings.Contains(messages[1].Content, "Use task only") != (test.enabled && test.parent == "") ||
-				!strings.Contains(messages[1].Content, "Mode: plan.\nPlan mode is read-only.") {
-				t.Fatalf("unexpected plan runtime prompt: %q", messages[1].Content)
+			p := runTestProvider{stream: func(_ context.Context, req providerapi.CompletionRequest, h providerapi.StreamHandler) error {
+				hint := strings.Contains(req.Messages[1].Content, "Use task only")
+				tool := slices.ContainsFunc(req.Tools, func(tool providerapi.ToolDefinition) bool { return tool.Name == "task" })
+				if hint != test.want || tool != test.want || !strings.Contains(req.Messages[1].Content, "Plan mode is read-only.") {
+					t.Errorf("task hint=%t, task tool=%t, prompt=%q", hint, tool, req.Messages[1].Content)
+				}
+				return respond(h, "done")
+			}}
+			engine, s := newMemoryTestEngine(t, runBinding(p))
+			engine.Config.Task = &providerconfig.ChatTaskConfig{Enabled: &test.enabled, MaxDepth: test.depth}
+			if test.child {
+				item := session.Session{ParentID: s.ID, Workspace: s.Workspace, Mode: session.Plan, Model: s.Model, Kind: driver.RoleGeneral}
+				child, err := engine.store.Create(t.Context(), item)
+				if err != nil {
+					t.Fatal(err)
+				}
+				s = child
+			} else if err := engine.ConfigureSession(t.Context(), s.ID, session.Plan, s.Model); err != nil {
+				t.Fatal(err)
+			}
+			var options RunOptions
+			if test.granted != nil {
+				options.Selection = &driver.Selection{Mode: driver.Plan, Model: s.Model, Permission: *test.granted}
+			}
+			if answer, err := engine.Run(t.Context(), s.ID, "start", options); answer != "done" || err != nil {
+				t.Fatalf("Run = %q, %v", answer, err)
 			}
 		})
 	}

@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"sync/atomic"
+	"time"
 	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
@@ -23,13 +24,17 @@ const (
 )
 
 type turn struct {
-	id          string
-	workspace   string
-	workspaceID string
-	ctx         context.Context
-	cancel      context.CancelFunc
-	phase       atomic.Uint32
-	failure     error // protected by turnTree.mu
+	id              string
+	workspace       string
+	workspaceID     string
+	ctx             context.Context
+	cancel          context.CancelFunc
+	phase           atomic.Uint32
+	failure         error // protected by turnTree.mu
+	startSeq        int64
+	startedAt       time.Time
+	meter           driver.BudgetMeter       // protected by turnTree.mu
+	timeAtAdmission map[string]time.Duration // protected by turnTree.mu
 }
 
 // A running lease can record cancellation even while an event append holds
@@ -67,6 +72,8 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (localipc.StartTurnRes
 		handle    driver.Handle
 		selection driver.Selection
 		rules     rulesRecord
+		limits    treeLimits
+		budget    budgetRecord
 		accepted  bool
 	)
 	defer func() {
@@ -85,12 +92,13 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (localipc.StartTurnRes
 	}()
 	fresh := params.SessionID == nil
 	if fresh {
-		choice, err := c.chooseRoot(params, path, driver.Selection{}, nil)
+		choice, err := c.chooseRoot(params, path, driver.Selection{}, nil, treeLimits{})
 		if err != nil {
 			return noRun, err
 		}
 		selection = choice.spec.Selection
 		rules = rulesRecord(choice.spec.Rules.Summary())
+		limits, budget = choice.limits, choice.budget
 		if selection.Driver == driver.NativeID {
 			w, err = c.workspace(path, info, id)
 			if err != nil {
@@ -129,6 +137,19 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (localipc.StartTurnRes
 	r, err = c.claim(t, fresh, path, info, id)
 	if err != nil {
 		return noRun, err
+	}
+	if !fresh {
+		limits = t.state.limits
+		if limits == (treeLimits{}) {
+			snapshot, err := c.loadSnapshot()
+			if err != nil {
+				return noRun, err
+			}
+			limits.MaxDepth, limits.MaxTreeNodes = snapshot.Chat.TaskLimits()
+			if err := t.state.checkTreeFit(limits); err != nil {
+				return noRun, selectionFailure(err)
+			}
+		}
 	}
 	var root session.Session
 	if !fresh && (t.state.selection.Driver == "" || t.state.selection.Driver == driver.NativeID) {
@@ -171,6 +192,12 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (localipc.StartTurnRes
 		if state.workspaceID != id || !workspaceMatches(state.workspace, info, id) {
 			return noRun, errWorkspaceMismatch
 		}
+		if state.limits != (treeLimits{}) {
+			limits = state.limits
+		}
+		if err := state.checkTreeFit(limits); err != nil {
+			return noRun, selectionFailure(err)
+		}
 		previous := state.selection
 		if previous.Driver == "" {
 			previous, err = legacyRoot(root)
@@ -182,10 +209,11 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (localipc.StartTurnRes
 		if state.firstRoot.Driver != "" && state.firstRoot.Role == driver.RoleExplore {
 			limit = &state.firstRoot.Permission
 		}
-		choice, err := c.chooseRoot(params, state.workspace, previous, limit)
+		choice, err := c.chooseRoot(params, state.workspace, previous, limit, limits)
 		if err != nil {
 			return noRun, err
 		}
+		limits, budget = choice.limits, choice.budget
 		backend, err := choice.backend(w)
 		if err != nil {
 			return noRun, selectionFailure(err)
@@ -220,7 +248,10 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (localipc.StartTurnRes
 	}
 	started := startRecord{
 		RunID: r.id, InstanceID: c.instance, Workspace: r.workspace, WorkspaceID: r.workspaceID,
-		Selection: selectionRecord(selection), Rules: &rules,
+		Selection: selectionRecord(selection), Rules: &rules, Limits: &limits, Budget: &budget,
+	}
+	if deadline, ok := r.ctx.Deadline(); ok {
+		budget.Deadline = deadline.UTC()
 	}
 	if err := c.commit(c.life, t, runStarted, started); err != nil {
 		c.endActivity()
@@ -229,13 +260,15 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (localipc.StartTurnRes
 		}
 		return noRun, commandError(errStorage, err)
 	}
+	r.startSeq, r.startedAt = t.state.view.Seq, time.Now()
+	r.timeAtAdmission = make(map[string]time.Duration)
 	r.phase.Store(turnRunning)
 	accepted = true
 	var receipt driver.RuleReceipt
 	if selection.Driver == driver.NativeID {
 		receipt = c.ruleReceipt(t, r, t.id, t.state.view.Seq)
 	}
-	go c.run(t, r, handle, params.Input, receipt)
+	go c.run(t, r, handle, params.Input, receipt, selection.Driver)
 	handle = nil
 	return localipc.StartTurnResult{TreeID: treeID, RunID: r.id}, nil
 }
@@ -299,7 +332,7 @@ func (c *Core) claim(t *turnTree, fresh bool, path string, info os.FileInfo, id 
 	return r, nil
 }
 
-func (c *Core) run(t *turnTree, r *turn, handle driver.Handle, input string, receipt driver.RuleReceipt) {
+func (c *Core) run(t *turnTree, r *turn, handle driver.Handle, input string, receipt driver.RuleReceipt, driverID string) {
 	defer c.endActivity()
 	defer r.cancel()
 	// A published start can race shutdown before its executor gets to run.
@@ -308,27 +341,51 @@ func (c *Core) run(t *turnTree, r *turn, handle driver.Handle, input string, rec
 	c.mu.Unlock()
 	var runErr error
 	if dispatch {
+		parent := ParentRef{TreeID: t.id, RunID: r.id, TaskID: t.id, Seq: r.startSeq}
+		source := hostTask
+		if driverID == driver.NativeID {
+			source = nativeTask
+		}
 		_, runErr = handle.RunTurn(r.ctx, input, driver.TurnOptions{
 			Emit:         func(event driver.Event) { c.emit(t, r, outputRecord{RunID: r.id, Event: event}) },
 			RulesApplied: receipt,
 			Tasks: driver.TaskHooks{
+				Parent: parent,
+				BindMeter: func(meter driver.BudgetMeter) {
+					t.mu.Lock()
+					defer t.mu.Unlock()
+					if t.lease.Load() == r && r.phase.Load() == turnRunning && r.meter == nil {
+						r.meter = meter
+					}
+				},
 				Lookup: func(taskID string) (driver.Selection, bool) {
 					t.mu.Lock()
 					defer t.mu.Unlock()
-					selection, ok := t.state.tasks[taskID]
-					return selection, ok
+					node := t.state.nodes[taskID]
+					return node.selection, node.parent == t.id && node.selection.Driver != ""
 				},
-				Start: func(event driver.Event, selection driver.Selection, summary driver.RuleSummary) (driver.RuleReceipt, error) {
+				Admit: func(ctx context.Context, req NodeSpec) (AdmittedNode, error) {
+					return c.admitChild(ctx, parent, req, source)
+				},
+				Start: func(node AdmittedNode, summary driver.RuleSummary) (driver.RuleReceipt, error) {
 					t.mu.Lock()
 					defer t.mu.Unlock()
+					if node.TreeID != t.id || node.RunID != r.id {
+						return nil, selectionFailure(driver.TaskParentMismatch)
+					}
 					rules := rulesRecord(summary.Clone())
-					err := c.commitRunning(t, r, driverOutput, outputRecord{
-						RunID: r.id, Event: event, Selection: selectionRecord(selection), Rules: &rules,
-					})
+					record := outputRecord{
+						RunID: r.id, Event: driver.Event{Type: "task_start", TaskID: node.TaskID, Text: node.Selection.Role},
+						Selection: selectionRecord(node.Selection), Rules: &rules, AdmissionSeq: &node.Seq,
+					}
+					if err := t.state.checkTaskOutput(record); err != nil {
+						return nil, commandError(errStorage, err)
+					}
+					err := c.commitRunning(t, r, driverOutput, record)
 					if err != nil {
 						return nil, err
 					}
-					return c.ruleReceipt(t, r, event.TaskID, t.state.view.Seq), nil
+					return c.ruleReceipt(t, r, node.TaskID, t.state.view.Seq), nil
 				},
 			},
 		})
@@ -365,6 +422,9 @@ func (c *Core) run(t *turnTree, r *turn, handle driver.Handle, input string, rec
 func (c *Core) emit(t *turnTree, r *turn, record outputRecord) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if err := t.state.checkTaskOutput(record); err != nil {
+		return commandError(errStorage, err)
+	}
 	return c.commitRunning(t, r, driverOutput, record)
 }
 

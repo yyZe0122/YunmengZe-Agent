@@ -110,7 +110,43 @@ func (s *treeState) checkRootSelection(next driver.Selection) error {
 	return nil
 }
 
-func (s *treeState) checkTaskSelection(row outputRecord) error {
+func (s *treeState) checkTaskOutput(row outputRecord) error {
+	if s.limits == (treeLimits{}) {
+		if row.AdmissionSeq != nil {
+			return errors.New("unexpected admission reference in legacy task output")
+		}
+		if s.selection.Driver == driver.NativeID && s.nativeTaskStart(row.Event) && !idPattern.MatchString(row.Event.TaskID) {
+			return errors.New("invalid legacy native task ID")
+		}
+		return s.checkLegacyTaskSelection(row)
+	}
+	event := row.Event
+	call := s.calls[event.TaskID]
+	if event.Type == "task_start" {
+		node := s.nodes[event.TaskID]
+		if node.source != nativeTask || event.TaskID == s.view.TreeID || call.state != admitted ||
+			row.AdmissionSeq == nil || *row.AdmissionSeq != call.seq ||
+			driver.Selection(row.Selection) != call.selection || event.Text != call.selection.Role {
+			return errors.New("native task start does not match an active admission")
+		}
+		return nil
+	}
+	if row.AdmissionSeq != nil || row.Selection != (selectionRecord{}) {
+		return errors.New("unexpected task output binding")
+	}
+	if event.TaskID == "" || event.TaskID == s.view.TreeID {
+		if event.Type == "task_end" {
+			return errors.New("task end cannot identify the root")
+		}
+		return nil
+	}
+	if call.state != running {
+		return errors.New("driver output requires a running child")
+	}
+	return nil
+}
+
+func (s *treeState) checkLegacyTaskSelection(row outputRecord) error {
 	selection := driver.Selection(row.Selection)
 	parent := s.selection
 	if selection == (driver.Selection{}) {
@@ -140,7 +176,7 @@ func (s *treeState) checkTaskSelection(row outputRecord) error {
 		selection.RequestedMode != parent.Mode {
 		return errors.New("invalid committed native task binding or permissions")
 	}
-	if first, exists := s.tasks[id]; exists && (selection.Role != first.Role || selection.Model != first.Model ||
+	if first := s.nodes[id].selection; first.Driver != "" && (selection.Role != first.Role || selection.Model != first.Model ||
 		selection.Permission&^first.Permission != 0 || (first.Mode == driver.Plan && selection.Mode != driver.Plan)) {
 		return errors.New("committed task binding changed or exceeded its permission ceiling")
 	}

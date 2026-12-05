@@ -28,7 +28,9 @@
       "enabled": true
     },
     "task": {
-      "enabled": true
+      "enabled": true,
+      "max_depth": 5,
+      "max_tree_nodes": 128
     },
     "web": {
       "enabled": true,

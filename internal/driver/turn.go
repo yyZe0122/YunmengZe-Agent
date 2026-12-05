@@ -51,9 +51,11 @@ type Handle interface {
 	Close(ctx context.Context) error
 }
 
-// TaskHooks let the host supply a leaf's original binding and commit its start
-// before the synchronous Native task runs.
+// TaskHooks bind task operations and the trusted meter to this root turn.
 type TaskHooks struct {
-	Lookup func(taskID string) (Selection, bool)
-	Start  func(Event, Selection, RuleSummary) (RuleReceipt, error)
+	Parent    ParentRef
+	BindMeter func(BudgetMeter)
+	Lookup    func(taskID string) (Selection, bool)
+	Admit     func(context.Context, NodeSpec) (AdmittedNode, error)
+	Start     func(AdmittedNode, RuleSummary) (RuleReceipt, error)
 }

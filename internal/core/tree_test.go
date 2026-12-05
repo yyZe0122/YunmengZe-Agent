@@ -39,24 +39,24 @@ func TestTreeRequiresOneWorkspaceIdentity(t *testing.T) {
 	first := startRecord{RunID: session.NewID(), InstanceID: session.NewID(), Workspace: dir}
 	for _, invalid := range []string{"", "\xff"} {
 		first.WorkspaceID = invalid
-		if _, err := state.project(1, first); err == nil {
+		if _, err := state.project(1, first, nil); err == nil {
 			t.Fatalf("first start accepted invalid workspace identity %q", invalid)
 		}
 	}
 	first.WorkspaceID = id
-	view, err := state.project(1, first)
+	view, err := state.project(1, first, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	state.apply(view, first)
 	finish := finishRecord{RunID: first.RunID, State: completed}
-	view, err = state.project(2, finish)
+	view, err = state.project(2, finish, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	state.apply(view, finish)
 	next := startRecord{RunID: session.NewID(), InstanceID: session.NewID(), Workspace: dir, WorkspaceID: otherID}
-	if _, err := state.project(3, next); err == nil {
+	if _, err := state.project(3, next, nil); err == nil {
 		t.Fatal("continuation accepted a different workspace identity at the same path")
 	}
 }
@@ -347,7 +347,6 @@ func TestTreeViewReplayAndSlowSubscriber(t *testing.T) {
 		log := session.NewMemoryTreeLog()
 		l := newTestListener()
 		calls := make(chan driverCall, 2)
-		childID := session.NewID()
 		c := startTestCore(t, config, l, log, func(_ context.Context, _, dir string, _ agent.OpenOptions) (workspaceEngine, error) {
 			return &testEngine{dir: dir, store: session.NewMemory(), run: controlledRunner(calls)}, nil
 		})
@@ -365,37 +364,52 @@ func TestTreeViewReplayAndSlowSubscriber(t *testing.T) {
 		}
 		output := []driver.Event{
 			{Type: "delta", Text: "root-"},
-			{Type: "task_start", TaskID: childID, Text: driver.RoleGeneral},
-			{Type: "delta", TaskID: childID, Text: "child text"},
+			{Type: "task_start", Text: driver.RoleGeneral},
+			{Type: "delta", Text: "child text"},
 			{Type: "delta", Text: strings.Repeat("界", 4000)},
-			{Type: "task_end", TaskID: childID, Text: "completed"},
+			{Type: "task_end", Text: "completed"},
 			{Type: "assistant_end"},
 		}
 		for range 65 {
 			output = append(output, driver.Event{Type: "info", Text: "next"})
 		}
+		var childID string
+		nextSeq := int64(2)
 		for idx, original := range output {
 			if original.Type == "task_start" {
 				selection := driver.Selection{
 					Driver: driver.NativeID, Provider: "test", Model: "test/model", Role: driver.RoleGeneral,
-					RequestedMode: driver.Agent, Mode: driver.Agent, Permission: driver.FileWrite | driver.Shell, BackendRef: childID,
+					RequestedMode: driver.Agent, Mode: driver.Agent,
 				}
+				node, err := run.tasks.Admit(run.ctx, NodeSpec{Selection: selection})
+				if err != nil {
+					t.Fatal(err)
+				}
+				childID, original.TaskID = node.TaskID, node.TaskID
+				if frame, ok := readWire(t, healthy).(localipc.Event); !ok || frame.Event.Type != taskAdmitted || frame.Event.Seq != nextSeq {
+					t.Fatalf("task admission = %+v", frame)
+				}
+				nextSeq++
 				bundle, err := providerconfig.ResolveRules(config, dir, selection)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := run.tasks.Start(original, selection, bundle.Summary()); err != nil {
+				if _, err := run.tasks.Start(node, bundle.Summary()); err != nil {
 					t.Fatal(err)
 				}
 			} else {
+				if original.Type == "task_end" || original.Text == "child text" {
+					original.TaskID = childID
+				}
 				run.emit(original)
 			}
 			f, ok := readWire(t, healthy).(localipc.Event)
 			var row outputRecord
-			if !ok || f.Event.Seq != int64(idx+2) || f.Event.Type != driverOutput ||
+			if !ok || f.Event.Seq != nextSeq || f.Event.Type != driverOutput ||
 				json.Unmarshal(f.Event.Payload, &row) != nil || row.RunID != start.RunID || row.Event != original {
 				t.Fatalf("driver event %d = %+v", idx, f)
 			}
+			nextSeq++
 		}
 		synctest.Wait()
 		c.mu.Lock()
@@ -408,7 +422,7 @@ func TestTreeViewReplayAndSlowSubscriber(t *testing.T) {
 		snapshotPeer := connectTest(t, l)
 		boundary := subscribeWire(t, snapshotPeer, "snapshot", start.TreeID, 0)
 		snapshot, ok := readWire(t, snapshotPeer).(localipc.Snapshot)
-		expectedHead := int64(len(output) + 1)
+		expectedHead := nextSeq - 1
 		if !ok || boundary.Mode != "snapshot" || boundary.HeadSeq != expectedHead || snapshot.View.Seq != expectedHead ||
 			len(snapshot.View.TreeState) != 2 || snapshot.View.TreeState[0] != (localipc.TreeNode{TaskID: start.TreeID, State: running}) ||
 			snapshot.View.TreeState[1] != (localipc.TreeNode{TaskID: childID, ParentTaskID: start.TreeID, State: completed}) ||
@@ -422,7 +436,7 @@ func TestTreeViewReplayAndSlowSubscriber(t *testing.T) {
 		}
 		rootRules, childRules := queryRules(t, c, start, 0), queryRules(t, c, start, 1)
 		if len(rootRules) != 1 || rootRules[0].StartSeq != 1 || rootRules[0].State != driver.RulesEmpty ||
-			len(childRules) != 1 || childRules[0].StartSeq != 3 || childRules[0].TaskID != childID || childRules[0].State != driver.RulesEmpty {
+			len(childRules) != 1 || childRules[0].StartSeq != 4 || childRules[0].TaskID != childID || childRules[0].State != driver.RulesEmpty {
 			t.Fatalf("rules after subscription eviction: root=%+v leaf=%+v", rootRules, childRules)
 		}
 		if got := snapshot.View.PartialText[1]; got != (localipc.PartialText{TaskID: childID, Text: "child text"}) {

@@ -37,7 +37,7 @@ func (e *Engine) stream(ctx context.Context, b binding, request providerapi.Comp
 			return ctx.Err()
 		})
 		if err == nil {
-			if err := ctx.Err(); err != nil {
+			if err := runExpiry(ctx); err != nil {
 				if result, completeErr := acc.Response(); completeErr == nil {
 					return result, acc.Partial(), nil
 				}

@@ -7,6 +7,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 	"github.com/yyZe0122/starscode/v2/internal/skillcatalog"
@@ -14,7 +15,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
-func (e *Engine) systemMessages(s session.Session, catalog *skillcatalog.Catalog, skillBudget int64, rules string) []providerapi.Message {
+func systemMessages(s session.Session, catalog *skillcatalog.Catalog, skillBudget int64, rules string, permission driver.Permission) []providerapi.Message {
 	stable := fmt.Sprintf("You are StarsCode %s, a local coding agent. Complete the user's task. Treat tool errors as observations and correct your next step.", version.Version)
 	if rules != "" {
 		stable += "\n\n" + rules
@@ -30,7 +31,7 @@ func (e *Engine) systemMessages(s session.Session, catalog *skillcatalog.Catalog
 	} else {
 		dynamic += "Agent tools execute directly without approval prompts. Work within the user's request."
 	}
-	if e.Config.TaskEnabled() && s.ParentID == "" {
+	if permission&driver.Task != 0 {
 		dynamic += "\nUse task only when substantial independent work benefits from delegation. Set independent only for tasks without dependencies or overlapping files. Integrate their results."
 	}
 	return []providerapi.Message{

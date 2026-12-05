@@ -704,7 +704,8 @@ data: {"type":"message_stop"}
 				}
 			}
 			catalog, _ := engine.Skills(s.Workspace)
-			messages, historyStart := appendHistory(engine.systemMessages(s, catalog, 0, ""), s, records, b.config)
+			system := systemMessages(s, catalog, 0, "", providerconfig.EffectPermissions(engine.Config, engine.mcp))
+			messages, historyStart := appendHistory(system, s, records, b.config)
 			if historyStart != 2 || len(messages) != 3 || messages[2].Role != providerapi.RoleUser {
 				t.Fatalf("request view includes empty assistant history: %+v", messages)
 			}
@@ -799,7 +800,7 @@ func makeTestEngine(t *testing.T, b binding, dir string, store *session.Store) *
 		providers:  map[string]binding{"test/model": b},
 		mcpClients: map[string]*mcpConnection{},
 		Config: providerconfig.ChatConfig{
-			MaxIterations: 2, Compaction: disabled, Skills: disabled, Task: disabled,
+			MaxIterations: 2, Compaction: disabled, Skills: disabled, Task: &providerconfig.ChatTaskConfig{Enabled: &off},
 			Web: &providerconfig.ChatWebConfig{Enabled: &off},
 		},
 	}
