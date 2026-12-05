@@ -88,6 +88,8 @@
 | `compaction.enabled` | `true` | 自动压缩和超限重试；不关闭基础打包与手动压缩 |
 | `skills.enabled` | `true` | 技能发现、有界提示词目录、工具、补全和技能 slash 展开。规则与 `chat.commands` 独立可用 |
 | `task.enabled` | `true` | 子任务工具和委派提示 |
+| `task.max_depth` | `5` | 整数 0–8。根深度为 0，设为 0 时只允许根节点 |
+| `task.max_tree_nodes` | `128` | 整数 1–256。Core 按节点 ID 跨轮去重计数，包含根节点 |
 | `web.enabled` | `true` | 内置网页工具、web 子任务入口及搜索后端初始化 |
 | `commands.<name>.description` | 空 | 模板说明 |
 | `commands.<name>.template` | 必填 | 非空，最多 8000 字符；见[模板规则](skills.md) |
@@ -96,6 +98,8 @@
 | `web.tavily_key` | 空 | tavily 必填密钥 |
 
 省略 `chat`、使用 `chat: null` 或省略单项时使用默认值。三个运行上限字段的显式 `null` 和错型值都会报错。每次用户提交新建预算，父会话、子任务和自动压缩共享。手动 `/compact` 独立运行。见[执行流程](architecture.md#执行流程)。
+
+即使 `chat.task.enabled` 为 `false`，启动快照仍会校验 `chat.task.max_depth` 和 `chat.task.max_tree_nodes`。两个字段的显式 `null`、非整数或越界值会导致加载失败，Core 返回 `config_error`。Core 在树的首个新格式根轮冻结两个结构上限，续轮沿用原值，新树采用当前配置快照。[Core 任务树准入](architecture.md#core-任务树准入)
 
 启用技能后，提示词目录额度由本轮初始输入预算和工具定义大小计算。完整目录可通过技能工具及显式技能命令访问。见[技能目录额度](skills.md#文件技能)。
 

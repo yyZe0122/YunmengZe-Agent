@@ -69,6 +69,18 @@ M1.3 的历史起始记录可同时缺少 `selection` 和 `rules`，M2.1 的历�
 
 冷重放从已提交日志验证 CRC32C。Core 在提交和重放时共用校验，检查摘要字段、层级与覆盖链、码点预算、截断标记、字节数和哈希格式，并将回执与当次起始事件的运行、节点、序号和哈希核对。摘要残缺、格式回退及错绑或重复回执均返回 `storage_error`。历史校验只使用当时已提交的记录。[树记录重放](../../internal/core/tree.go)
 
+### 任务树准入与重放
+
+新格式的 `run.started` 额外保存冻结的 `tree_limits`（`max_depth`、`max_tree_nodes`）和本轮根 `budget`。预算记录用 `duration_ns` 保存整数纳秒，省略 `steps` 时步数不限，可选 `deadline` 使用以 `Z` 结尾的 UTC RFC3339Nano。[根轮记录](../../internal/core/tree.go) · [预算格式](../../internal/core/tree_budget.go)
+
+每次子节点准入提交一条 `task.admitted`。`run_id`、`task_id`、`parent_task_id`、`parent_seq` 和 `depth` 记录运行、节点和父边。`op` 为 `create` 或 `resume`，`source` 为 `host` 或 `native_sync`，`selection` 保存本次选择和有效权限。`sampled_at`、`remaining`、`budget` 分别保存 UTC 采样时间、采样余量和有效预算。节点首次获准显式绝对截止时另记 `first_deadline`。[准入记录](../../internal/core/tree_tasks.go)
+
+Native 叶子的 `driver.event`（`task_start`）用 `admission_seq` 引用本次 `task.admitted`，同时记录实际启动的 `selection` 和 `rules`。`rules.applied.start_seq` 仍指向实际 `task_start`。`TreeView.TreeState` 投影本轮节点，`ParentTaskID` 对应实际父节点。子节点获准后为 `admitted`，Native 叶子实际启动后变为 `running`。[树状态投影](../../internal/core/tree.go) · [启动关联校验](../../internal/core/tree_selection.go)
+
+热提交与冷重放共用结构校验，逐条核验根与父链、父边绑定、深度、节点数以及权限和预算的收窄。重放用记录的 `sampled_at` 核对绝对截止，并校验有效预算不超过采样余量、采样余量不超过祖先上限。新格式的必填字段缺失、非法 `null`、格式回退或违反结构约束均返回 `storage_error`。[结构校验](../../internal/core/tree_tasks.go)
+
+合法的 M1.3、M2.1 和 M2.2 旧树可直接冷重放。旧 Native 叶子按根的直接子节点跨轮去重，保留已记录的首轮权限，首次新格式准入为旧叶子建立预算上限。旧树首次按新格式续写时，若历史深度或节点数超出拟绑定的上限，会返回 `tree_depth_limit` 或 `tree_node_limit`，旧树头保留，仍可查询。[历史投影](../../internal/core/tree.go) · [旧树续写](../../internal/core/turn.go)
+
 ## v1 历史与续写分支
 
 内部 `session.History` 在打开时只解析路径。`ListV1` 按工作区列出最多 200 条根会话，按更新时间倒序排列，同一时间按原 ID 升序。`ReadV1` 从权威日志还原会话、摘要、回放和全部消息，也可浏览子会话或按锚点读取冻结前缀。`NewMemoryHistory` 复制调用方提供的 v1 文件字节，并在内存中读历史和追加 v2 事件。源码见[历史读取](../../internal/session/v1_history.go)。

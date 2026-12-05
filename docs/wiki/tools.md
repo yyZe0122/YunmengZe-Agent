@@ -69,13 +69,17 @@ HTTP 读取超限会返回明确错误，搜索响应必须完整。web_extract 
 | `ask_user` | `question`；（`options`、`multiple`） | 两者；仅 TUI | 非空问题，最多 12 选项，同步等待回答，多个子任务问题在 TUI 排队 |
 | `task` | `prompt`（`kind`、`model`、`task_id`、`independent`） | 两者，需启用 task 且当前根有 `Task` 权限 | 新建或续接叶子子会话，默认 `kind=general` |
 
+根轮适用的 `max_depth` 为 `0` 时，模型的工具列表隐藏 `task`，系统提示也省去委派指引。Core 路径中新建叶子先提交准入取得获准 ID，再以该 ID 创建私有 Native 子会话。子会话取得租约后记录实际启动。[Core 任务树准入](architecture.md#core-任务树准入) · [Native 子会话](../../internal/agent/feature_task.go)
+
 `ask_user` 开始等待时暂停共享的有效耗时计时，最后一个问题结束后恢复计时。根问题可等待超过 10 分钟，子问题受外层 `task` 的 10 分钟截止时间约束。Esc、Ctrl+C 和 Engine 关闭会取消等待。
 
 新子会话的 `kind` 可选 `general`、`explore` 或 `roles` 配置的自定义角色，`model` 可指定完整 `provider/model` 引用。叶子权限受父轮和角色约束，`explore` 始终只读。启用 web 时，工具参数也提供 `web` 角色，其创建和续接均受该开关控制。[模型默认值与任务角色](configuration.md#模型角色)
 
-`task_id` 只能续接当前父会话的子会话，保留原角色和模型。显式传入 `kind` 或 `model` 时须与已绑定值一致。Core 以叶子首次提交的有效权限为上限，旧会话及进程内的 CLI / TUI 从已存模式和角色恢复限制。续接同时受该上限和父轮有效权限约束，只读叶子在父根切回 `agent` 后仍受原有上限约束。[叶子选择](../../internal/agent/feature_task.go)
+`task_id` 只能续接当前父会话的子会话，保留原角色和模型。显式传入 `kind` 或 `model` 时须与已绑定值一致。Core 以叶子首次提交的有效权限为上限，无选择记录的旧会话及进程内的 CLI / TUI 从已存模式和角色恢复限制。续接同时受该上限和父轮有效权限约束，只读叶子在父根切回 `agent` 后仍受原有上限约束。[叶子选择](../../internal/agent/feature_task.go)
 
-同步返回 `task_id`、`result` 和可选 `error`。子会话是叶子，消息独立保存，消耗本轮共享预算。只有较大、目标独立、文件不重叠的任务才应设 independent=true。连续独立 task 最多两个并行，结果按声明顺序边完成边保存，整段结束后再执行后续工具。串行工具完成后立即保存。取消后优先保存已完成的真实结果，再为确定未派发的项补写 `not_executed`。收尾时的补写和文件会话 `io.lock` 等待使用同一运行树的截止时间。子结果文字最多 10000 字节，主 Agent 统一收尾。
+叶子共享根轮的预算。Core 下每次调用还受本节点获准的步数、有效耗时和绝对截止约束。Core 若已为节点记录首次显式绝对截止，续接也须遵守该截止。`task` 的外层超时只约束当次调用。[预算计量](../../internal/agent/budget.go) · [截止记录](../../internal/core/tree_tasks.go)
+
+同步返回 `task_id`、`result` 和可选 `error`，子会话消息独立保存。只有较大、目标独立、文件不重叠的任务才应设 independent=true。连续独立 task 最多两个并行，结果按声明顺序边完成边保存，整段结束后再执行后续工具。串行工具完成后立即保存。取消后优先保存已完成的真实结果，再为确定未派发的项补写 `not_executed`。收尾时的补写和文件会话 `io.lock` 等待使用同一运行树的截止时间。子结果文字最多 10000 字节，主 Agent 统一收尾。
 
 源码见[装配入口](../../internal/agent/features.go)、[技能](../../internal/agent/feature_skills.go)和[子会话](../../internal/agent/feature_task.go)。
 

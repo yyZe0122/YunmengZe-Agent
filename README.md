@@ -104,7 +104,9 @@ The model gets a bounded list of skill IDs and descriptions and can load skill b
 
 Each submission shares a budget of 32 model requests and 30 minutes of active time with its child tasks. Waiting for TUI answers pauses the time budget. The run also stops after three identical tool batches or three repetitions of an alternating pair. Configure these limits under [chat](docs/wiki/configuration.md#chat).
 
-Cancellation, active-time expiry or Engine shutdown starts one shared three-second grace period across the parent and its children for process cleanup, session saves and lease release. Session I/O lock waits respect that deadline. Healthy MCP connections remain cached for child task continuation and close concurrently on shutdown. [Execution and cancellation](docs/wiki/architecture.md#错误与取消)
+The first root turn with recorded limits fixes `chat.task.max_depth` (default `5`, `0` for root only) and `chat.task.max_tree_nodes` (default `128` distinct nodes across turns, including the root) for the Core tree. Core checks these limits, ancestor permissions, remaining steps and active time, and inherited deadlines in one atomic admission. [Core task tree admission](docs/wiki/architecture.md#core-任务树准入)
+
+Cancelling the root turn, exhausting its active-time budget or shutting down the Engine starts one shared three-second grace period for process cleanup, session saves and lease release. Session I/O lock waits respect that deadline. Healthy MCP connections remain cached for child task continuation and close concurrently on shutdown. [Execution and cancellation](docs/wiki/architecture.md#错误与取消)
 
 The following switches default to `true`, including when omitted. Set a switch to `false` to disable that capability. Existing sessions remain stored.
 

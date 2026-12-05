@@ -73,11 +73,19 @@ providers 不依赖 tools，tools 不依赖 providerconfig。session 负责会�
 
 新根默认使用 `native`、配置的主模型、`agent` 和 `general`。`model` 使用完整 `provider/model` 引用，`provider` 校验引用的实例前缀。同一节点绑定 Driver、后端会话和角色，更换 Driver 或角色会返回 `binding_mismatch`。续轮省略字段时沿用最近一次已提交选择。Native 根可在空闲轮界更换完整模型引用，包括切到另一已配置的 Provider 实例。根角色为 `general` 或自定义角色时，也可在空闲轮界显式切换 `plan` ↔ `agent`。变更须通过本轮准入。[轮次选择](../../internal/core/selection.go)
 
-四类受控效果用 `FileWrite | Shell | MCP | Task` 表示。有效权限取祖先权限、请求权限和 Driver 能力上限的按位交集。功能开关、模式和角色可收窄请求权限，`plan` 和 `explore` 清除文件修改、shell 和 MCP 三位。`explore` 根始终以 `plan` 运行，权限受首轮记录约束。叶子以父轮有效权限为上限，续接还受自身首轮权限上限约束。有 `Task` 权限的只读根可以派生只读叶子，叶子的 `Task` 位关闭。[权限准入](../../internal/driver/selection.go)
+四类受控效果用 `FileWrite | Shell | MCP | Task` 表示。有效权限取祖先权限、请求权限和 Driver 能力上限的按位交集。功能开关、模式和角色可收窄请求权限，`plan` 和 `explore` 清除文件修改、shell 和 MCP 三位。`explore` 根始终以 `plan` 运行，权限受首轮记录约束。[权限准入](../../internal/driver/selection.go)
 
 严格只读轮次在 `Open` 或 `Resume` 前要求 Driver 支持 `plan` 且声明 `StrictPlan`，否则返回 `strict_plan_unsupported`。其他无法落实的权限组合、所需审批桥缺席和不支持原生续接分别返回 `permission_unsupported`、`approval_unavailable` 和 `resume_unsupported`。[准入错误](../../internal/driver/selection.go)
 
 Core 在 `Open` 或 `Resume` 前按已准入的选择解析规则，将本轮不可变的 `RuleBundle` 随 `TurnSpec` 交给 Driver。Native 叶子按自己的选择解析规则，新叶子在创建会话前解析，续接时使用已绑定的模型和角色。直连 CLI 和 TUI 由 Engine 在未收到规则包时读取规则。显式传入的空包也是本轮结果。[规则读取顺序](skills.md#运行规则) · [规则包](../../internal/driver/rules.go)
+
+### Core 任务树准入
+
+Core 的 `AdmitChild` 在树锁内核验活动运行租约和父节点当次调用，校验归属、深度、节点数、权限和预算，再提交一条 `task.admitted`。确认提交后才发布节点和推进 IPC 游标。根深度为 0，子深度为父深度加 1，父边在首次准入时固定。`max_tree_nodes` 按整棵树跨轮的不同节点计数，包含根节点。达到节点上限后仍可在原父节点下续接已有节点。[子节点准入](../../internal/core/tree_tasks.go)
+
+父节点须具有 `Task` 权限，子节点的权限沿父链收窄，续接时还受首次获准权限约束。有 `Task` 权限的只读父节点可派生只读子节点。节点达到 `max_depth` 时清除 `Task` 位，`max_depth=0` 时根也适用。Native 同步子任务始终为叶子。Native 的工具列表、执行入口和委派提示均使用本轮有效的 `Task` 位。[根轮选择](../../internal/core/selection.go) · [主循环](../../internal/agent/loop.go)
+
+步数、有效耗时和绝对截止沿祖先链收紧。Core 以祖先上限、准入时采样的实际余量及节点自身已记录的上限共同限制本次预算，显式请求可进一步收窄。兄弟任务共享实际余量，准入授予上限，模型请求按实际消费计步。每个 Native 叶子有独立的有效耗时计时器，和根计时器一起在 `ask_user` 等待时暂停，最后一个问答结束后恢复。绝对截止照常生效。[预算校验](../../internal/core/tree_budget.go) · [Native 计量](../../internal/agent/budget.go)
 
 ## 本机 IPC 线协议
 
@@ -119,7 +127,7 @@ Linux 使用 `SO_PEERCRED` 核对对端有效 UID，macOS 使用 `LOCAL_PEERCRED
 
 串行工具完成后立即保存，再开始下一个。连续独立 task 并行，运行期间按调用顺序保存已完成的结果。保存失败或取消后停止新派发。取消后，在共享宽限内及时保存已完成的真实结果，即使排在前面的任务还在收尾。等待已派发任务退出后，为确定未派发的项补写 `not_executed`。到达运行树的收尾截止时间或失去租约时立即停止补写。下次取得租约后，缺少记录的尾批调用标为 `outcome_unknown`，会话恢复不会重放外部操作。
 
-根运行取锁前建立共享预算。父会话、新建子任务及本轮续接的子任务在每次逻辑模型请求前共同领一步，自动原生压缩、实际请求摘要回退和溢出后的重新推理也分别计步。传输重试只占用时间。有效耗时扣除全部 TUI 问答等待区间的并集，包含排队时间，期间其他子任务仍须领步。耗时到期主动取消整棵运行树，每次用户提交重新计量。[运行预算](../../internal/agent/budget.go)
+根运行取锁前建立共享预算。父会话、新建子任务及本轮续接的子任务在每次逻辑模型请求前共同领一步，自动原生压缩、实际请求摘要回退和溢出后的重新推理也分别计步。传输重试只占用时间。有效耗时扣除全部 TUI 问答等待区间的并集，包含排队时间，期间其他子任务仍须领步。根有效耗时到期主动取消整棵运行树，每次用户提交重新计量。[运行预算](../../internal/agent/budget.go)
 
 每次会话运行独立记录最近两倍 `repeat_limit` 个完整保存的工具批次签名。按调用声明顺序比较工具名、规范化参数及结果类别和摘要，结果变化算作进展。忽略调用 ID 和结果中新生成的 `task_id`，参数中的 `task_id` 参与比较。结果截断前识别 Go 错误、shell 非零退出、`task.error` 和 MCP `isError: true`。默认遇到三个相同批次或三对交替批次，即在下次请求前结束运行。已展开且保存的非空纠偏清空本会话的重复记录。子任务检测到重复时通过 `task.error` 返回原因。[重复检测](../../internal/agent/repeat.go)
 
@@ -133,7 +141,7 @@ Engine 在各轮重建的工具注册表之间共享一份文件证明缓存。�
 
 ## 上下文与压缩
 
-Native 的普通推理请求以两条 system 消息开头。第一条按顺序包含基础指令与版本、原样插入的非空 `RuleBundle.Text`、有界技能目录。版本、规则、目录和目录额度相同时，第一条消息跨轮逐字节相同。第二条包含 UTC 日期、工作区、模型、模式、已设置的角色和模式限制。只有启用了 task 的根会话获得委派提示。
+Native 的普通推理请求以两条 system 消息开头。第一条按顺序包含基础指令与版本、原样插入的非空 `RuleBundle.Text`、有界技能目录。版本、规则、目录和目录额度相同时，第一条消息跨轮逐字节相同。第二条包含 UTC 日期、工作区、模型、模式、已设置的角色和模式限制，具备 `Task` 权限时加入委派提示。
 
 运行开始构造这两条消息，并用于每次工具步骤、纠偏、压缩重建和超限重试。工具定义按名称排序并每轮估算一次。两条 system 消息之后依次追加旧的原生回放或文本摘要、必要的续接提示，以及按会话内 ID 增量读取的未归档记录。本地 token 估算包含原始协议状态。参阅[提示词与历史](../../internal/agent/prompt.go)和[技能目录额度](skills.md#文件技能)。
 
