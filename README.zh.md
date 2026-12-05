@@ -150,6 +150,8 @@ TUI 要求输入和输出都连接到终端。脚本调用使用 `starscode run`
 
 内部 `internal/localipc` 实现了有界 JSON 帧、版本协商、幂等命令，以及通过事件补发或快照恢复树订阅的线协议。[本机 IPC 线协议](docs/wiki/architecture.md#本机-ipc-线协议)
 
+`internal/core` 通过本机 IPC 执行 Native 轮次。Core 按实际工作区目录装配 Engine，每棵树同时保有一份运行租约。已提交的树事件推进订阅游标，Native 对话保存在 `platform/v2/native-sessions/`。Core 连续空闲 60 秒后撤下端点，关停过程共用一次 3 秒截止时间。[Core 生命周期](docs/wiki/architecture.md#core-生命周期)
+
 内部 Windows IPC 端点按用户和规范化配置目录提供单实例命名管道。双方在交换协议帧前核对对端的 Windows 进程身份。[Windows 本机 IPC 端点](docs/wiki/architecture.md#windows-本机-ipc-端点)
 
 内部 Linux 和 macOS IPC 端点按有效 UID 和规范化配置目录提供单实例 Unix 域套接字。双方在交换协议帧前核对对端的有效 UID。[Linux 与 macOS 本机 IPC 端点](docs/wiki/architecture.md#linux-与-macos-本机-ipc-端点)

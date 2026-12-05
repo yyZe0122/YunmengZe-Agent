@@ -150,6 +150,8 @@ The internal `session.History` reads v1 sessions and lets the caller resume a le
 
 The internal `internal/localipc` package implements bounded JSON frames, version negotiation, idempotent commands and tree subscriptions that resume through replay or a snapshot. [Local IPC protocol](docs/wiki/architecture.md#本机-ipc-线协议)
 
+`internal/core` hosts Native turns over local IPC. It opens one Engine per workspace directory on demand and holds one run lease per tree. Committed tree events advance the subscription cursor, while Native conversation history lives under `platform/v2/native-sessions/`. Core withdraws its endpoint after 60 seconds without activity and uses one three-second deadline for shutdown. [Core lifecycle](docs/wiki/architecture.md#core-生命周期)
+
 The internal Windows IPC endpoint gives each user and canonical configuration directory a single named-pipe listener. Both sides check the peer's Windows process identity before exchanging frames. [Windows IPC endpoint](docs/wiki/architecture.md#windows-本机-ipc-端点)
 
 The internal Linux and macOS IPC endpoint gives each effective user and canonical configuration directory a single Unix domain socket listener. Both sides verify the peer's effective UID before exchanging frames. [Linux and macOS IPC endpoint](docs/wiki/architecture.md#linux-与-macos-本机-ipc-端点)

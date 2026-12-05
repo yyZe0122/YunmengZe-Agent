@@ -9,6 +9,7 @@
 | [cmd/starscode](../../cmd/starscode/main.go) | CLI、配置目录、信号与 Engine 生命周期 |
 | [internal/driver](../../internal/driver/turn.go) | 轮次接口、请求和统一事件 |
 | [internal/driver/native](../../internal/driver/native/turn.go) | 将 `run` 的单轮请求交给已打开的 Engine |
+| [internal/core](../../internal/core/core.go) | 按需装配工作区 Engine、管理运行租约、发布已提交树事件和关闭本机端点 |
 | [internal/localipc](../../internal/localipc/protocol.go) | 已连接流上的线协议、命令回执与树订阅 |
 | [internal/localipc/endpoint](../../internal/localipc/endpoint/endpoint.go) | Windows 命名管道与 Linux、macOS Unix 域套接字的单实例监听、双方身份校验与拨号启动协调 |
 | [internal/tui](../../internal/tui/) | 输入、选择器、问答与消息呈现 |
@@ -57,6 +58,14 @@ Engine 的会话 Store 为私有成员，CLI / TUI 通过 Engine 管理会话。
 providers 不依赖 tools，tools 不依赖 providerconfig。session 负责会话文件、日志校验和独占锁。Agent 负责跨能力依赖的装配。web 子任务需要同时启用 task 和 web。网页搜索和提取使用有界 HTTP 请求。源码见 [HTTP 请求](../../internal/tools/http.go)。
 
 内部依赖在构造和装配时确定。必要校验保留在用户参数、配置、文件、进程和网络响应入口。配置开关见[配置说明](configuration.md)。
+
+## Core 生命周期
+
+`core.Start` 按操作系统用户和规范化配置目录取得监听权，每次启动生成独立的实例 ID。启动、握手、`ping` 和 `status` 无需 Engine。首次有效轮次从现有配置读取快照，同一代的 Engine 共用该快照。实际目录相同的工作区路径共用一次 Engine 装配。缺少配置或凭证时，新轮次返回错误。会话 Store 保持在 Engine 内部，Core 的 Native 会话存入 `<config>/platform/v2/native-sessions/`。[工作区装配](../../internal/core/workspace.go)
+
+每棵树同一时间持有一份运行租约。`start_turn` 提交并发布 `run.started` 后返回树 ID 和运行 ID。Driver 事件和 `run.finished` 按树序号追加，IPC 使用实际落盘事件的时间戳、序号和对应快照。快照按任务投影状态及截短正文。`status` 可装载冷树并建立订阅边界。新一代看到旧轮次尚无终态时返回 `run_unresolved`，后续查询重新读取日志。取消必须匹配树 ID 和运行 ID，轮次在 Driver 退出且终态发布后归还租约。[运行租约](../../internal/core/turn.go) · [树发布与重放](../../internal/core/tree.go)
+
+连续 60 秒没有连接、待处理写请求、工作区装配或活动轮次时，Core 停止接入并撤下监听端点。握手、空闲订阅和客户端断连后的待处理写请求都算活动。断连只结束连接。空闲退出和宿主调用 `Close` 共用一次关停，从首次触发起给全部 Engine、终态补写和传输清理同一个 3 秒截止时间。超时返回可识别的截止错误，正在使用的存储由写者保留。[Core 关停](../../internal/core/core.go)
 
 ## 本机 IPC 线协议
 
@@ -136,6 +145,6 @@ Responses 模型显式开启 `nativeCompaction` 时优先处理全部未归档�
 
 文件会话的 `io.lock` 等待遵循调用的取消与截止时间。写者在跨进程等锁期间释放 Store 的内部互斥锁，取得 `io.lock` 后在落盘前再次检查上下文、租约与 Store 状态。即使 `io.lock` 仍被占用，会话操作结束时也会释放自己的 `turn.lock`。主循环与手动压缩都在持有租约时恢复未归档的尾批结果。[会话存储](database.md)
 
-Engine 关闭先封住新运行和 MCP 连接发布，为本次关闭设定共享的 `D`，通知仍在运行的任务树并在缓存锁外并发关闭所有已缓存连接。已触发收尾的任务树保留原有截止时间。Engine 在宽限内确认全部写入者退出后才关闭 Store。若 `D` 到达时仍有写入者，返回明确的收尾超时并保留 Store。并发调用 `Engine.Close()` 共享同一次关闭结果。[Engine 生命周期](../../internal/agent/engine.go)
+Engine 关闭先封住新运行和 MCP 连接发布，通知正在运行的任务树，并在缓存锁外并发关闭已缓存的连接。`Engine.CloseBy(D)` 接收绝对截止时间，每个任务树使用自身收尾截止与 `D` 中较早的时间。Engine 确认全部写入者在宽限内退出后才关闭 Store。若截止时仍有写入者，返回收尾超时并保留 Store。并发和重复关闭共享同一次结果。[Engine 生命周期](../../internal/agent/engine.go)
 
 TUI 将子 task 事件与主回复分开显示，问题按队列处理，流式重绘最多每 50 毫秒合并一次。主调用、子任务和自动压缩通过事件上报 token 用量。手动 `/compact` 当前不回传用量事件。显示的用量以服务返回为准。源码见[执行与重试](../../internal/agent/execution.go)和 [MCP 生命周期](../../internal/agent/mcp.go)。
