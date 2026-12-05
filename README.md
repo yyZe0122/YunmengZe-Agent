@@ -92,7 +92,7 @@ starscode run --ephemeral --mode plan "Summarize the working tree"
 starscode run --json "Summarize the changes in this workspace"
 ```
 
-Use `starscode models` to list the configured main model, role models and provider catalog entries without requiring complete API credentials.
+Use `starscode models` to list the configured main model, models configured for specific uses and provider catalog entries without requiring complete API credentials.
 
 ## Configuration
 
@@ -118,7 +118,9 @@ The following switches default to `true`, including when omitted. Set a switch t
 
 Manual `/compact [focus]` remains available when automatic compaction is off. The session log stores the original transcript and publishes each summary with an anchor marking the last record it covers. [Context compaction](docs/wiki/architecture.md#上下文与压缩)
 
-Missing credential references block startup only for the main model or enabled capabilities. Other affected models appear unavailable and report the reason when selected. Configuration, resolved credentials and resolution errors are fixed at startup; restart after changing them. See [configuration](docs/wiki/configuration.md) for model roles, defaults and enabled-feature dependencies.
+Missing credential references block startup only for the main model or enabled capabilities. Other affected models appear unavailable and report the reason when selected. Configuration, resolved credentials and resolution errors are fixed at startup; restart after changing them. See [configuration](docs/wiki/configuration.md) for model defaults and enabled-feature dependencies.
+
+Declare custom task roles such as `reviewer` in the optional top-level `roles` array. Set model defaults by purpose under `models`. [Task roles](docs/wiki/configuration.md#任务角色)
 
 ## Working with the agent
 
@@ -150,7 +152,7 @@ The internal `session.History` reads v1 sessions and lets the caller resume a le
 
 The internal `internal/localipc` package implements bounded JSON frames, version negotiation, idempotent commands and tree subscriptions that resume through replay or a snapshot. [Local IPC protocol](docs/wiki/architecture.md#本机-ipc-线协议)
 
-`internal/core` hosts Native turns over local IPC. It opens one Engine per workspace directory on demand and holds one run lease per tree. Committed tree events advance the subscription cursor, while Native conversation history lives under `platform/v2/native-sessions/`. Core withdraws its endpoint after 60 seconds without activity and uses one three-second deadline for shutdown. [Core lifecycle](docs/wiki/architecture.md#core-生命周期)
+`internal/core` hosts Native turns over local IPC. Core resolves the turn selection and checks the effective tool permissions against the Driver's capabilities before opening or resuming a backend session. It opens one Engine per workspace directory on demand and holds one run lease per tree. Committed tree events advance the subscription cursor, while Native conversation history lives under `platform/v2/native-sessions/`. Core withdraws its endpoint after 60 seconds without activity and uses one three-second deadline for shutdown. [Core lifecycle](docs/wiki/architecture.md#core-生命周期)
 
 The internal Windows IPC endpoint gives each user and canonical configuration directory a single named-pipe listener. Both sides check the peer's Windows process identity before exchanging frames. [Windows IPC endpoint](docs/wiki/architecture.md#windows-本机-ipc-端点)
 

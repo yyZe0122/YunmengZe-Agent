@@ -7,15 +7,15 @@
 | 源码 | 职责 |
 | --- | --- |
 | [cmd/starscode](../../cmd/starscode/main.go) | CLI、配置目录、信号与 Engine 生命周期 |
-| [internal/driver](../../internal/driver/turn.go) | 轮次接口、请求和统一事件 |
-| [internal/driver/native](../../internal/driver/native/turn.go) | 将 `run` 的单轮请求交给已打开的 Engine |
+| [internal/driver](../../internal/driver/turn.go) | 轮次接口、Driver 生命周期、能力声明与统一事件 |
+| [internal/driver/native](../../internal/driver/native/turn.go) | 将 CLI 单轮请求和 Core 的轮次句柄接入 Engine |
 | [internal/core](../../internal/core/core.go) | 按需装配工作区 Engine、管理运行租约、发布已提交树事件和关闭本机端点 |
 | [internal/localipc](../../internal/localipc/protocol.go) | 已连接流上的线协议、命令回执与树订阅 |
 | [internal/localipc/endpoint](../../internal/localipc/endpoint/endpoint.go) | Windows 命名管道与 Linux、macOS Unix 域套接字的单实例监听、双方身份校验与拨号启动协调 |
 | [internal/tui](../../internal/tui/) | 输入、选择器、问答与消息呈现 |
 | [internal/agent](../../internal/agent/) | 装配、模型循环、可选功能、子会话与压缩 |
 | [internal/session](../../internal/session/store.go) | 会话、消息、摘要、会话锁、v1 历史读取与 v2 树事件存储 |
-| [internal/tools](../../internal/tools/) | 工具注册、模式检查、文件、shell、web |
+| [internal/tools](../../internal/tools/) | 工具注册、权限检查、文件、shell、web |
 | [internal/providers](../../internal/providers/)、[pkg/providerapi](../../pkg/providerapi/) | 协议适配、统一消息、流事件、用量和错误 |
 | [internal/providerconfig](../../internal/providerconfig/) | 配置、密钥、角色、规则和模板 |
 | [internal/contextpack](../../internal/contextpack/) | token 估算、工具配对、上下文裁剪 |
@@ -67,11 +67,23 @@ providers 不依赖 tools，tools 不依赖 providerconfig。session 负责会�
 
 连续 60 秒没有连接、待处理写请求、工作区装配或活动轮次时，Core 停止接入并撤下监听端点。握手、空闲订阅和客户端断连后的待处理写请求都算活动。断连只结束连接。空闲退出和宿主调用 `Close` 共用一次关停，从首次触发起给全部 Engine、终态补写和传输清理同一个 3 秒截止时间。超时返回可识别的截止错误，正在使用的存储由写者保留。[Core 关停](../../internal/core/core.go)
 
+### Driver 生命周期与轮次准入
+
+`internal/driver` 统一后端会话的生命周期。`Describe` 声明支持的模式、可强制的工具权限、`StrictPlan`、审批桥需求、宿主任务与原生续接能力。`Open` 新建后端会话，`Resume` 使用句柄 `Ref()` 提供的非敏感标识续接。两者返回绑定本轮选择的句柄。Core 确认起始事件已提交并发布后调用 `RunTurn`，每个成功取得的句柄都由 Core 调用 `Close`。当前注册的 `native` 支持 `agent`、严格 `plan` 和原生续接，叶子任务由工作区 Engine 同步执行。[Driver 接口](../../internal/driver/turn.go) · [Native 适配器](../../internal/driver/native/turn.go)
+
+新根默认使用 `native`、配置的主模型、`agent` 和 `general`。`model` 使用完整 `provider/model` 引用，`provider` 校验引用的实例前缀。同一节点绑定 Driver、后端会话和角色，更换 Driver 或角色会返回 `binding_mismatch`。续轮省略字段时沿用最近一次已提交选择。Native 根可在空闲轮界更换完整模型引用，包括切到另一已配置的 Provider 实例。根角色为 `general` 或自定义角色时，也可在空闲轮界显式切换 `plan` ↔ `agent`。变更须通过本轮准入。[轮次选择](../../internal/core/selection.go)
+
+四类受控效果用 `FileWrite | Shell | MCP | Task` 表示。有效权限取祖先权限、请求权限和 Driver 能力上限的按位交集。功能开关、模式和角色可收窄请求权限，`plan` 和 `explore` 清除文件修改、shell 和 MCP 三位。`explore` 根始终以 `plan` 运行，权限受首轮记录约束。叶子以父轮有效权限为上限，续接还受自身首轮权限上限约束。有 `Task` 权限的只读根可以派生只读叶子，叶子的 `Task` 位关闭。[权限准入](../../internal/driver/selection.go)
+
+严格只读轮次在 `Open` 或 `Resume` 前要求 Driver 支持 `plan` 且声明 `StrictPlan`，否则返回 `strict_plan_unsupported`。其他无法落实的权限组合、所需审批桥缺席和不支持原生续接分别返回 `permission_unsupported`、`approval_unavailable` 和 `resume_unsupported`。[准入错误](../../internal/driver/selection.go)
+
 ## 本机 IPC 线协议
 
 每帧以 4 字节大端整数记录载荷长度，随后是 1 字节至 1 MiB 的 UTF-8 JSON 对象。`kind` 区分握手、请求、回执、快照和事件。固定字段区分大小写，事件 `payload` 保留原始 JSON 值。所有树游标在线上使用十进制字符串。[帧编解码](../../internal/localipc/frame.go)
 
-首帧 `hello` 协商版本和双方支持的能力，`hello_ack` 返回协商结果及实例 ID。当前版本为 1.0。握手及每次写帧限 5 秒，握手后读帧从首字节开始计时，空闲连接可以继续等待。[连接状态机](../../internal/localipc/protocol.go)
+首帧 `hello` 协商版本和双方支持的能力，`hello_ack` 返回协商结果及实例 ID。当前版本为 1.1。握手及每次写帧限 5 秒，握手后读帧从首字节开始计时，空闲连接可以继续等待。[连接状态机](../../internal/localipc/protocol.go)
+
+`start_turn` 可带五个可选字符串 `driver`、`provider`、`model`、`mode` 和 `role`。客户端在写帧前、服务端在登记写请求前检查该连接是否协商到 1.1 且包含 `turn_selection`。未经协商使用任一新字段会返回 `unsupported_command`，显式填写默认值也适用。1.0 请求格式仍可用，新字段参与类型化参数摘要。[写请求参数](../../internal/localipc/request.go)
 
 请求携带实例 ID 和请求 ID。请求 ID 使用 `[A-Za-z0-9_.:-]` 中的 1 至 64 个字符。启动轮次、取消及问答回执在每代实例内按请求 ID、方法和类型化参数去重，成功与失败回执都可在同代重连后取回。每代留存最多 4096 个写请求 ID，单份留存回执最多 1 KiB（按完整帧字节计）。[请求分发](../../internal/localipc/request.go)
 
@@ -107,13 +119,13 @@ Linux 使用 `SO_PEERCRED` 核对对端有效 UID，macOS 使用 `LOCAL_PEERCRED
 
 每次会话运行独立记录最近两倍 `repeat_limit` 个完整保存的工具批次签名。按调用声明顺序比较工具名、规范化参数及结果类别和摘要，结果变化算作进展。忽略调用 ID 和结果中新生成的 `task_id`，参数中的 `task_id` 参与比较。结果截断前识别 Go 错误、shell 非零退出、`task.error` 和 MCP `isError: true`。默认遇到三个相同批次或三对交替批次，即在下次请求前结束运行。已展开且保存的非空纠偏清空本会话的重复记录。子任务检测到重复时通过 `task.error` 返回原因。[重复检测](../../internal/agent/repeat.go)
 
-模式只有 agent / plan。Agent 按 OS 账户权限直接执行，无审批门；plan 在工具列表和执行入口都限制写入能力，仍保存会话、摘要并可联网。具体可用工具见[工具表](tools.md)，权限边界见 [SECURITY.md](../../SECURITY.md)。
+Native 的 `agent` 模式按 OS 账户权限直接执行，无审批门。`plan` 在工具列表和执行入口都禁用文件修改、shell 和 MCP，仍可保存会话、生成摘要和使用启用的网页工具。具体工具与执行边界见[工具表](tools.md)和 [SECURITY.md](../../SECURITY.md)。
 
 Engine 在各轮重建的工具注册表之间共享一份文件证明缓存。键由会话 ID 和精确路径组成，父子、兄弟会话各自取证。已有文件的别名按实际目录项匹配。文件缺失时，按记录时的逐段大小写规则和 Windows 短名识别删除冲突。每个 Engine 最多保留 256 项，按插入顺序淘汰，更新原项保留其顺序。完整读取开始时登记票据，成功到达 EOF 后可记录原始字节 SHA-256。同会话修改同一目录项时作废其在途票据，旧读取仍可返回正文，完成后不再登记证明。Engine 重启后缓存为空，恢复的工具结果仅用于会话上下文。修改工具在进程内持锁核对并在成功发布后更新证明。源码见[文件证明](../../internal/tools/file_versions.go)和[注册表装配](../../internal/agent/features.go)。
 
 `read` 使用固定缓冲逐块扫描，只保留当前页。默认模式同时校验 UTF-8、计算原始字节哈希和统计行数。快页读取到页满即停止，字节游标直接定位。初始大小超过 8 MiB 或默认扫描越过上限时使用快页，已有证明保持原值。返回前按完整序列化 JSON 校验页大小，保留可继续的行号或原始字节位置。源码见[文件读取](../../internal/tools/read.go)。
 
-[子会话](../../internal/agent/feature_task.go)通过 task 执行，共享 Engine 和工作目录，但不继承父会话完整消息；父会话只接收结果。explore 固定 plan，其余继承父模式；所有子会话都是叶子。同一模型批次中连续且显式标为 independent 的 task 使用两个 worker 调度；普通工具和依赖任务串行。独立性由主模型判断，要求目标独立且修改文件不重叠；内置文件写入串行并保留哈希冲突检查，共享目录并不提供 shell / 编辑器事务隔离。主 Agent 负责整合。模型回退规则见[配置](configuration.md)。
+[子会话](../../internal/agent/feature_task.go)通过 task 执行，共享 Engine 和工作目录，但不继承父会话完整消息；父会话只接收结果。子会话都是叶子，权限受父轮和角色约束。`task_id` 续接保留角色、模型及节点权限上限。同一模型批次中连续且显式标为 independent 的 task 使用两个 worker 调度；普通工具和依赖任务串行。独立性由主模型判断，要求目标独立且修改文件不重叠；内置文件写入串行并保留哈希冲突检查，共享目录并不提供 shell / 编辑器事务隔离。主 Agent 负责整合。模型回退规则见[配置](configuration.md)。
 
 ## 上下文与压缩
 

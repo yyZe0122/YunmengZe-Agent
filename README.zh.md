@@ -92,7 +92,7 @@ starscode run --ephemeral --mode plan "总结当前工作区的修改"
 starscode run --json "总结当前工作区的修改"
 ```
 
-使用 `starscode models` 列出配置的主模型、角色模型和 provider 目录模型，不要求密钥齐全。
+使用 `starscode models` 列出主模型、按用途配置的模型和 provider 目录模型，不要求密钥齐全。
 
 ## 配置
 
@@ -118,7 +118,9 @@ starscode run --json "总结当前工作区的修改"
 
 关闭自动压缩后仍可使用 `/compact [重点]` 手动压缩。会话日志保留原始记录，并在同一次写入中保存摘要及其覆盖的末条记录锚点。[上下文与压缩](docs/wiki/architecture.md#上下文与压缩)
 
-只有主模型或已启用功能的凭证引用缺失才阻止启动；其他受影响模型标为不可用，选择时显示原因。配置、已解析凭证和解析错误均在启动时固定，修改后需重启。模型角色、默认值和启用依赖见[配置文档](docs/wiki/configuration.md)。
+只有主模型或已启用功能的凭证引用缺失才阻止启动；其他受影响模型标为不可用，选择时显示原因。配置、已解析凭证和解析错误均在启动时固定，修改后需重启。模型默认值和启用依赖见[配置文档](docs/wiki/configuration.md)。
+
+可选的顶层 `roles` 数组用于声明 `reviewer` 等自定义任务角色。`models` 按用途设置默认模型。[任务角色](docs/wiki/configuration.md#任务角色)
 
 ## 使用方式
 
@@ -150,7 +152,7 @@ TUI 要求输入和输出都连接到终端。脚本调用使用 `starscode run`
 
 内部 `internal/localipc` 实现了有界 JSON 帧、版本协商、幂等命令，以及通过事件补发或快照恢复树订阅的线协议。[本机 IPC 线协议](docs/wiki/architecture.md#本机-ipc-线协议)
 
-`internal/core` 通过本机 IPC 执行 Native 轮次。Core 按实际工作区目录装配 Engine，每棵树同时保有一份运行租约。已提交的树事件推进订阅游标，Native 对话保存在 `platform/v2/native-sessions/`。Core 连续空闲 60 秒后撤下端点，关停过程共用一次 3 秒截止时间。[Core 生命周期](docs/wiki/architecture.md#core-生命周期)
+`internal/core` 通过本机 IPC 执行 Native 轮次。打开或续接后端会话前，Core 确定轮次选择，并校验 Driver 能否落实本轮的有效工具权限。Core 按实际工作区目录装配 Engine，每棵树同时保有一份运行租约。已提交的树事件推进订阅游标，Native 对话保存在 `platform/v2/native-sessions/`。Core 连续空闲 60 秒后撤下端点，关停过程共用一次 3 秒截止时间。[Core 生命周期](docs/wiki/architecture.md#core-生命周期)
 
 内部 Windows IPC 端点按用户和规范化配置目录提供单实例命名管道。双方在交换协议帧前核对对端的 Windows 进程身份。[Windows 本机 IPC 端点](docs/wiki/architecture.md#windows-本机-ipc-端点)
 

@@ -11,9 +11,9 @@
 - provider 的 `apiKey` / `headers`、MCP 的 `env` / `headers`、当前搜索后端的 `searxng_url` / `tavily_key` 支持整个值为 `{env:NAME}` 或 `{file:path}`。相对文件基于配置目录，主模型或已启用功能的引用值缺失或为空时阻止启动；其他模型记录为不可用，选择时明确报错。不支持嵌入字符串。认证头的引用值应包含完整 `Bearer ...`。
 - 修改 JSON 或密钥后重启。启动一次读取 JSON、环境和密钥引用，固定为 Engine 快照；以后首次使用其他模型也不重读文件，启动时记录的解析失败也不会重试读取。禁用的 web / MCP 不解析专用密钥引用；未知 JSON 字段仍拒绝。适配器按模型引用惰性创建。[规则和已启用技能](skills.md)在每次运行开始发现，正文按需读取。
 
-`starscode config validate` 使用同一套启动快照规则。主模型和已启用功能依赖通过时返回成功，其他模型的不可用原因写入 stderr；这只确认本地配置解析，不验证远端认证或模型能力，也不逐个创建适配器。未使用模型的缺失凭证可以保留，但 JSON 结构错误、未知字段、非法角色名或角色引用格式错误仍会拒绝加载。
+`starscode config validate` 使用同一套启动快照规则。主模型和已启用功能依赖通过时返回成功，其他模型的不可用原因写入 stderr；这只确认本地配置解析，不验证远端认证或模型能力，也不逐个创建适配器。未使用模型的缺失凭证可以保留，但 JSON 结构错误、未知字段、非法任务角色名或模型用途槽引用格式错误仍会拒绝加载。
 
-运行快照在构建模型列表时解析模型引用，主模型与已启用角色的校验复用同一结果。离线 `starscode models` 使用模型引用列表，涵盖主模型、角色模型和 provider 目录模型，无需解析密钥。角色模型包括仅由角色引用的透传模型。 [ListModelRefs](../../internal/providerconfig/load.go)
+运行快照在构建模型列表时解析模型引用，主模型与已启用模型用途槽的校验复用同一结果。离线 `starscode models` 使用模型引用列表，涵盖主模型、用途槽模型和 provider 目录模型，无需解析密钥。用途槽模型包括仅由用途槽引用的透传模型。 [ListModelRefs](../../internal/providerconfig/load.go)
 
 ## 顶层与 provider
 
@@ -22,7 +22,8 @@
 | `$schema` | 编辑器提示，程序不下载 schema |
 | `model` | 新会话默认模型 `provider/model` |
 | `provider` | 按 ID 命名的连接与模型目录 |
-| `models` | 可选模型角色，见下表 |
+| `models` | 可选的模型用途槽 `subagent`、`compact`、`web` |
+| `roles` | 可选的自定义任务角色名数组 |
 | `chat` | 运行上限、压缩、技能、子任务、模板和网页设置 |
 | `mcp` | MCP 总开关与服务配置 |
 
@@ -55,17 +56,23 @@
 
 ## 模型角色
 
-`models` 中的值为 `provider/model`，空值视为未配置；不接受 `models.main`。
+顶层 `models` 按用途配置默认模型，值为 `provider/model`，空值视为未配置。主模型由顶层 `model` 指定，填写 `models.main` 会导致配置加载失败。
 
 | key | 用途 | 未配置时 |
 | --- | --- | --- |
-| `subagent` | general / explore 子会话 | 父会话模型 |
+| `subagent` | 非 web 子会话的默认模型及 web 子会话的回退 | 父会话模型 |
 | `compact` | 通用摘要压缩 | 当前会话模型 |
 | `web` | web 子会话 | subagent → 父会话模型 |
 
-启动时解析已启用功能对应的角色凭证和模型设置。subagent 受 task 控制，web 需要 task 和 web 均启用，compact 受自动 compaction 控制。省略角色时按表中的默认模型回退。关闭自动压缩后仍可手动压缩。需要通用摘要时，配置的 compact 模型不可用会报错。
+启动时解析已启用功能对应的用途槽凭证和模型设置。`models.subagent` 受 task 控制，`models.web` 需要 task 和 web 均启用，`models.compact` 受自动 compaction 控制。未配置的用途槽按表回退。关闭自动压缩后仍可手动压缩。需要通用摘要时，配置的 compact 模型不可用会报错。
 
-`web` 角色不改变搜索后端。续接子会话保留其模型；CLI / TUI 模型选择规则见[使用说明](usage.md)。
+新子会话显式指定的 `task.model` 优先于用途槽。续接子会话保留已绑定模型。网页搜索后端由 `chat.web.search` 控制。CLI / TUI 模型选择规则见[使用说明](usage.md)。
+
+## 任务角色
+
+顶层 `roles` 是可省略的字符串数组，例如 `"roles": ["reviewer"]`。名称区分大小写，须匹配 `^[a-z][a-z0-9_-]{0,63}$`。非法名称、重复条目以及使用内置保留名 `general`、`explore`、`web` 都会导致配置加载失败，Core 返回 `config_error`。[角色校验](../../internal/providerconfig/resolve.go)
+
+自定义任务角色可通过 Core 的 `start_turn.role` 或工具的 `task.kind` 选择，沿用所在节点的默认模型和权限计算。新根和新叶子默认 `general`，`explore` 始终只读，`web` 仅用于同时启用 task 和 web 时的叶子。[轮次准入](architecture.md#driver-生命周期与轮次准入) · [子任务工具](tools.md)
 
 ## chat
 

@@ -1,6 +1,8 @@
 # 工具
 
-模型工具的列表过滤和执行入口都检查模式。工具调用的外层超时为 10 分钟，`ask_user` 直接继承调用的取消与截止时间。文本结果最多 64000 字节，普通 JSON 超限时保留首尾并包裹 `truncated: true`。必填、未知字段和 null 在执行前校验。见 [Registry.Execute](../../internal/tools/registry.go)。
+`Registry.Definitions` 和 `Registry.Execute` 共用同一权限判定。有效掩码的 `FileWrite` 控制 `write` 和 `edit`，`Shell` 控制 `shell`，`MCP` 控制 `mcp_*` 的列举和调用，`Task` 控制 `task`。缺少对应位的工具从列表中滤除，直接调用也会在处理器执行前被拒绝，包括 MCP 建连和连接复用。`plan` 禁用前三类效果。[工具注册表](../../internal/tools/registry.go)
+
+工具调用的外层超时为 10 分钟，`ask_user` 直接继承调用的取消与截止时间。文本结果最多 64000 字节，普通 JSON 超限时保留首尾并包裹 `truncated: true`。必填、未知字段和 null 在执行前校验。
 
 可选能力按[配置开关](configuration.md)注册，禁用后执行入口也无法找到对应工具。RootOnly 元数据同时控制列表与执行入口，阻止子会话创建下一层任务。
 
@@ -65,11 +67,15 @@ HTTP 读取超限会返回明确错误，搜索响应必须完整。web_extract 
 | `skills_list` | 无 | 两者；skills 启用 | 列出技能 ID、描述和来源 |
 | `skill_view` | `id`；（`file_path`） | 两者；skills 启用 | 读取[技能正文或目录内文件](skills.md) |
 | `ask_user` | `question`；（`options`、`multiple`） | 两者；仅 TUI | 非空问题，最多 12 选项，同步等待回答，多个子任务问题在 TUI 排队 |
-| `task` | `prompt`；（`kind`、`task_id`、`independent`） | 两者；task 启用且仅父会话可用 | 新建或续接叶子子会话，默认 kind=general |
+| `task` | `prompt`（`kind`、`model`、`task_id`、`independent`） | 两者，需启用 task 且当前根有 `Task` 权限 | 新建或续接叶子子会话，默认 `kind=general` |
 
 `ask_user` 开始等待时暂停共享的有效耗时计时，最后一个问题结束后恢复计时。根问题可等待超过 10 分钟，子问题受外层 `task` 的 10 分钟截止时间约束。Esc、Ctrl+C 和 Engine 关闭会取消等待。
 
-task 的 kind 可选 general / explore / web。关闭 web 后 schema 不提供 web，续接已有 web 子会话也会拒绝。explore 固定 plan，其余继承父模式。续接只能使用当前父会话的 task_id，kind 保持不变。同步返回 task_id、result 和可选 error。子会话是叶子，消息独立保存，消耗本轮共享预算。只有较大、目标独立、文件不重叠的任务才应设 independent=true。连续独立 task 最多两个并行，结果按声明顺序边完成边保存，整段结束后再执行后续工具。串行工具完成后立即保存。取消后优先保存已完成的真实结果，再为确定未派发的项补写 `not_executed`。收尾时的补写和文件会话 `io.lock` 等待使用同一运行树的截止时间。子结果文字最多 10000 字节，主 Agent 统一收尾。模型选择见[配置](configuration.md)。
+新子会话的 `kind` 可选 `general`、`explore` 或 `roles` 配置的自定义角色，`model` 可指定完整 `provider/model` 引用。叶子权限受父轮和角色约束，`explore` 始终只读。启用 web 时，工具参数也提供 `web` 角色，其创建和续接均受该开关控制。[模型默认值与任务角色](configuration.md#模型角色)
+
+`task_id` 只能续接当前父会话的子会话，保留原角色和模型。显式传入 `kind` 或 `model` 时须与已绑定值一致。Core 以叶子首次提交的有效权限为上限，旧会话及进程内的 CLI / TUI 从已存模式和角色恢复限制。续接同时受该上限和父轮有效权限约束，只读叶子在父根切回 `agent` 后仍受原有上限约束。[叶子选择](../../internal/agent/feature_task.go)
+
+同步返回 `task_id`、`result` 和可选 `error`。子会话是叶子，消息独立保存，消耗本轮共享预算。只有较大、目标独立、文件不重叠的任务才应设 independent=true。连续独立 task 最多两个并行，结果按声明顺序边完成边保存，整段结束后再执行后续工具。串行工具完成后立即保存。取消后优先保存已完成的真实结果，再为确定未派发的项补写 `not_executed`。收尾时的补写和文件会话 `io.lock` 等待使用同一运行树的截止时间。子结果文字最多 10000 字节，主 Agent 统一收尾。
 
 源码见[装配入口](../../internal/agent/features.go)、[技能](../../internal/agent/feature_skills.go)和[子会话](../../internal/agent/feature_task.go)。
 
