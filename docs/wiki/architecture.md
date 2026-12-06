@@ -18,6 +18,7 @@
 | [internal/tools](../../internal/tools/) | 工具注册、权限检查、文件、shell、web |
 | [internal/providers](../../internal/providers/)、[pkg/providerapi](../../pkg/providerapi/) | 协议适配、统一消息、流事件、用量和错误 |
 | [internal/providerconfig](../../internal/providerconfig/) | 配置、密钥、角色、规则和模板 |
+| [internal/platform/agentenv](../../internal/platform/agentenv/prepare.go) | 官方 Agent 实例的程序定位、认证目录和子进程环境装配 |
 | [internal/contextpack](../../internal/contextpack/) | token 估算、工具配对、上下文裁剪 |
 | [internal/skillcatalog](../../internal/skillcatalog/catalog.go) | 技能发现与按需读取 |
 | [internal/mcp](../../internal/mcp/) | stdio、HTTP / SSE 客户端 |
@@ -71,13 +72,23 @@ providers 不依赖 tools，tools 不依赖 providerconfig。session 负责会�
 
 `internal/driver` 统一后端会话的生命周期。`Describe` 声明支持的模式、可强制的工具权限、`StrictPlan`、审批桥需求、宿主任务与原生续接能力。`Open` 新建后端会话，`Resume` 使用句柄 `Ref()` 提供的非敏感标识续接。两者返回绑定本轮选择的句柄。Core 确认起始事件已提交并发布、根节点获槽后调用 `RunTurn`，每个成功取得的句柄都由 Core 调用 `Close`。当前注册的 `native` 支持 `agent`、严格 `plan` 和原生续接，并声明 `HostTasks=true`。在 Core 路径中，宿主通过为当次调用绑定的 `TaskHooks` 接管同步 `task` 批次的派发和等待，每项工具调用都经过 `Registry.Execute`。[Driver 接口](../../internal/driver/turn.go) · [Native 适配器](../../internal/driver/native/turn.go) · [宿主回调](../../internal/core/scheduler_turn.go)
 
-新根默认使用 `native`、配置的主模型、`agent` 和 `general`。`model` 使用完整 `provider/model` 引用，`provider` 校验引用的实例前缀。同一节点绑定 Driver、后端会话和角色，更换 Driver 或角色会返回 `binding_mismatch`。续轮省略字段时沿用最近一次已提交选择。Native 根可在空闲轮界更换完整模型引用，包括切到另一已配置的 Provider 实例。根角色为 `general` 或自定义角色时，也可在空闲轮界显式切换 `plan` ↔ `agent`。变更须通过本轮准入。[轮次选择](../../internal/core/selection.go)
+新根默认使用 `native`、配置的主模型、`agent` 和 `general`。`model` 使用完整 `provider/model` 引用，`provider` 校验引用的实例前缀。同一节点绑定 Driver、后端会话和角色，更换 Driver 或角色会返回 `binding_mismatch`。续轮省略字段时沿用最近一次已提交选择。Native 根可在空闲轮界更换完整模型引用，包括切到另一已配置的 HTTP Provider。根角色为 `general` 或自定义角色时，也可在空闲轮界显式切换 `plan` ↔ `agent`。变更须通过本轮准入。[轮次选择](../../internal/core/selection.go)
 
 四类受控效果用 `FileWrite | Shell | MCP | Task` 表示。有效权限取祖先权限、请求权限和 Driver 能力上限的按位交集。功能开关、模式和角色可收窄请求权限，`plan` 和 `explore` 清除文件修改、shell 和 MCP 三位。`explore` 根始终以 `plan` 运行，权限受首轮记录约束。[权限准入](../../internal/driver/selection.go)
 
 严格只读轮次在 `Open` 或 `Resume` 前要求 Driver 支持 `plan` 且声明 `StrictPlan`，否则返回 `strict_plan_unsupported`。其他无法落实的权限组合、所需审批桥缺席和不支持原生续接分别返回 `permission_unsupported`、`approval_unavailable` 和 `resume_unsupported`。[准入错误](../../internal/driver/selection.go)
 
 Core 在 `Open` 或 `Resume` 前按已准入的选择解析规则，将本轮不可变的 `RuleBundle` 随 `TurnSpec` 交给 Driver。Native 子任务按自己的选择解析规则，新子任务在创建会话前解析，续接时使用已绑定的模型和角色。直连 CLI 和 TUI 由 Engine 在未收到规则包时读取规则。显式传入的空包也是本轮结果。[规则读取顺序](skills.md#运行规则) · [规则包](../../internal/driver/rules.go)
+
+### 官方实例环境与认证隔离
+
+`providerconfig` 根据 `(driver, id)` 从全局快照返回单个实例的声明副本。`agentenv.Prepare` 接收该声明、宿主配置目录、已核验的工作区和临时模式，交付一份独立的 `Launch{Path, ArgsPrefix, Dir, Env}`。程序和环境来自全局声明及宿主白名单，认证位置固定由宿主推导。生产注册表当前只有 `native`，向 Core 请求未注册的 Driver 会返回 `unknown_driver`，Native 解析官方条目会返回 `config_error`。[实例快照](../../internal/providerconfig/official.go) · [装配入口](../../internal/platform/agentenv/prepare.go) · [Driver 注册及选择](../../internal/core/selection.go)
+
+装配从空白构造 `Env`。`PATH` 仅含核验过的目录，`HOME` 和 `USERPROFILE` 使用实例认证根，XDG、`APPDATA`、`LOCALAPPDATA` 和临时目录指向实例私有子目录。区域设置仅使用为该实例声明的 `LANG` 和 `LC_ALL`。Windows 另提供系统定位的 `SystemRoot`、`ComSpec` 与固定的 `PATHEXT=.EXE`。宿主 API Key、Git / SSH、代理及其他实例环境均排除在白名单外。隔离范围是同一 OS 账户下的环境零跨实例注入和官方程序的常规凭据发现。同账户进程仍能按该账户的文件系统权限访问已知路径。[子进程环境](../../internal/platform/agentenv/prepare.go) · [Windows 系统变量](../../internal/platform/agentenv/platform_windows.go)
+
+装配按需创建 `<config>/platform/v2/auth/<driver>/<id>/` 并核验认证子树的目录和已知凭据文件元数据，保留已有登录资料。Linux 和 macOS 要求认证子树目录归当前有效 UID 所有且权限为 `0700`，凭据文件须同属该 UID 且无组或其他权限。Linux 的 POSIX ACL 有效掩码体现于组权限位，macOS 额外检查扩展 ACL 并拒绝授予访问的条目。Windows 核验当前用户 SID 所有权。目录的受保护 DACL 只含授予该 SID 完全访问的一条规则，由子文件和子目录继承。凭据文件的 DACL 也只允许该 SID 获权。[Unix 权限](../../internal/platform/agentenv/platform_unix.go) · [macOS 扩展 ACL](../../internal/platform/agentenv/acl_darwin.go) · [Windows DACL](../../internal/platform/agentenv/platform_windows.go)
+
+装配为 Codex 设置 `CODEX_HOME`，为 Claude Code 设置 `CLAUDE_CONFIG_DIR`，两者各自指向实例认证根。Codex 的固定 `-c` 参数请求 `cli_auth_credentials_store="file"`。ACP 的装配入口要求有已验证的认证目录映射，当前因缺少映射而返回 `config_error`。临时模式在任何目录访问前拒绝官方实例装配。[认证入口](../../internal/platform/agentenv/prepare.go) · [实例配置](configuration.md#官方-agent-实例)
 
 ### Core 任务树准入
 

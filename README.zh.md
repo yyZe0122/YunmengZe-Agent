@@ -98,6 +98,10 @@ starscode run --json "总结当前工作区的修改"
 
 通过 `STARSCODE_HOME` 可以更换配置目录。对话保存在其中的 `sessions/`，可用 `starscode sessions check` 检查文件完整性。`agent.local.json` 优先于 `agent.json`，两者不合并。其他 provider 和模型可参照[配置示例](configs/agent.json.example)填写。
 
+`provider.<id>` 也可声明官方编程 Agent 实例，填写 `driver`（`codex`、`claude` 或 `acp`）、`executable`，以及可选的 `env` 区域设置 `LANG` 和 `LC_ALL`。宿主按实例推导私有认证目录 `<config>/platform/v2/auth/<driver>/<id>/`，按白名单构造最小子进程环境。`<config>/env` 载入私有查找表，宿主进程环境保持原样。官方实例装配拒绝 `--ephemeral`。[官方实例](docs/wiki/configuration.md#官方-agent-实例)
+
+生产 Driver 注册表当前只有 `native`。Codex 的官方运行时协议由 M3.3 接入，Claude Code 和 ACP 由 M4 接入。[当前待办](docs/backlog/current.md)
+
 `AGENTS.md` 运行规则分八级。先读全局 `<config>`，再读项目 `<workspace>/.starscode`，每个作用域依次应用默认文件、Provider 实例、完整模型引用和任务角色的规则。高优先级的同名块覆盖先前定义。每次根轮或 Native 子任务调用对最终规则文本计算 SHA-256。[运行规则](docs/wiki/skills.md#运行规则)
 
 模型提示词中的技能目录只列有限数量的 ID 和描述，正文按需加载。关闭文件技能后，运行规则和 `chat.commands` 模板仍可用。见[规则、技能与模板](docs/wiki/skills.md)。

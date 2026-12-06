@@ -6,7 +6,7 @@
 
 - `STARSCODE_HOME` 指定配置目录，默认使用 `~/.starscode`。相对路径基于启动目录。provider 配置只从配置目录加载。
 - 优先 `agent.local.json`，其次 `agent.json`，两者不合并。JSON 解码最多读取 1 MiB，拒绝未知字段和多个顶层值。
-- 可选 `env` 使用 `KEY=value`，支持行首注释、`export ` 和一层引号，不执行 shell 展开；非空进程环境变量优先。
+- 可选 `<config>/env` 使用 `KEY=value`，支持行首注释、`export ` 和一层引号，不执行 shell 展开。文件内容解析为本次加载的私有查找表，宿主进程环境保持原样。解析 Native 的 Provider、MCP 和 Web 配置中的 `{env:NAME}` 时，优先采用非空进程环境值，其次查表。[env 文件加载](../../internal/providerconfig/envfile.go) · [引用解析](../../internal/providerconfig/resolve.go)
 - 常规启动与 `starscode config validate` 补齐缺失的配置模板，并复用探测到的配置路径和已加载的 `env`。`--ephemeral` 只读加载已有配置和 `env`，缺少 `agent.local.json` 和 `agent.json` 时启动报错。
 - provider 的 `apiKey` / `headers`、MCP 的 `env` / `headers`、当前搜索后端的 `searxng_url` / `tavily_key` 支持整个值为 `{env:NAME}` 或 `{file:path}`。相对文件基于配置目录，主模型或已启用功能的引用值缺失或为空时阻止启动；其他模型记录为不可用，选择时明确报错。不支持嵌入字符串。认证头的引用值应包含完整 `Bearer ...`。
 - 修改 JSON 或密钥后重启。启动一次读取 JSON、环境和密钥引用，固定为 Engine 快照；以后首次使用其他模型也不重读文件，启动时记录的解析失败也不会重试读取。禁用的 web / MCP 不解析专用密钥引用；未知 JSON 字段仍拒绝。适配器按模型引用惰性创建。已启用的技能在每次运行开始发现，正文按需读取。[文件技能](skills.md#文件技能)
@@ -23,13 +23,17 @@
 | --- | --- |
 | `$schema` | 编辑器提示，程序不下载 schema |
 | `model` | 新会话默认模型 `provider/model` |
-| `provider` | 按 ID 命名的连接与模型目录 |
+| `provider` | 按 ID 命名的 HTTP Provider 和官方 Agent 实例 |
 | `models` | 可选的模型用途槽 `subagent`、`compact`、`web` |
 | `roles` | 可选的自定义任务角色名数组 |
 | `chat` | 运行上限、压缩、技能、子任务、模板和网页设置 |
 | `mcp` | MCP 总开关与服务配置 |
 
-模型引用只按第一个 `/` 分隔：`router/vendor/model` 对应 provider `router`、模型 key `vendor/model`。provider 模型目录为空时透传模型段；非空时必须命中目录。
+模型引用只按第一个 `/` 分隔，`router/vendor/model` 对应 provider `router`、模型 key `vendor/model`。每个 `provider.<id>` 使用下列两种形状之一，同一配置可同时声明 HTTP Provider 和官方实例。
+
+### HTTP Provider
+
+HTTP 条目必填 `options` 对象并在其中提供 `baseURL`。`type: "claude"` 表示 Anthropic Messages HTTP 协议。HTTP Provider 的模型目录为空时透传模型段，非空时必须命中目录。
 
 | `provider.<id>` 字段 | 含义 / 默认值 |
 | --- | --- |
@@ -55,6 +59,22 @@
 目录查询使用实际模型 ID，未命中时窗口回退为 32768 tokens；应按服务限制显式填写。窗口用于本地估算，不发送给 API。输出上限必须小于窗口；未知模型的默认值是保守预算，不代表服务实际能力。参数映射和结构化输出限制见[协议说明](provider-protocols.md)。
 
 主对话请求使用已解析的输出上限。文本摘要请求最多生成 2048 tokens，compact 模型有更小的正输出上限时使用该值。对已知窗口，先扣除该请求的输出上限，剩余容量记为 `A = max(0, contextWindow - MaxOutputTokens)`。默认留白为输出上限夹在 1024 到 8192 之间后与 `floor(A / 4)` 取较小值，扣除留白即可得到可用输入 `U`。本地打包按实际输入用量校准该容量。见[上下文与压缩](architecture.md#上下文与压缩)。
+
+### 官方 Agent 实例
+
+官方条目只接受 `driver`、`executable` 和可选的 `env`，与 HTTP 条目的 `type`、`protocol`、`options` 和 `models` 互斥。在 `provider` 内可写 `"codex-work": {"driver": "codex", "executable": "codex", "env": {"LANG": "C"}}`。官方实例 ID 须匹配 `^[a-z][a-z0-9_-]{0,63}$`，并排除 `con`、`prn`、`aux`、`nul`、`com1`–`com9` 和 `lpt1`–`lpt9`。ID 对应模型引用首段和运行规则的 Provider 键。重复 ID、混用形状、未知字段、缺少必填字段及官方字段的显式 `null` 均会导致 `config_error`。[实例校验](../../internal/providerconfig/official.go) · [配置示例](../../configs/agent.json.example)
+
+| 字段 | 约束 |
+| --- | --- |
+| `driver` | 必填，取 `codex`、`claude` 或 `acp` |
+| `executable` | 必填，本机安装的绝对路径且无 `..` 路径段。Codex 和 Claude 也分别接受固定裸名 `codex`、`claude`。ACP 必须使用绝对路径 |
+| `env` | 可选对象，键仅为 `LANG`、`LC_ALL`。值可用字面量或完整的同名引用 `{env:LANG}`、`{env:LC_ALL}`。同名引用只读宿主启动时捕获的变量，缺少该变量时装配报错。跨名引用、文件引用和其他环境变量均被拒绝 |
+
+裸名只在宿主启动时捕获并清洗的绝对 `PATH` 目录中查找。装配检查候选路径及链接最终目标，排除工作区、Git 工作树与管理目录、认证子树、系统桌面和临时目录。Windows 要求可直接启动的 `.exe`。Linux 和 macOS 要求可执行普通文件，脚本须使用通过核验的非 shell 解释器。装配交付解析后的绝对程序路径。[程序定位](../../internal/platform/agentenv/executable.go)
+
+认证目录由宿主固定推导为 `<config>/platform/v2/auth/<driver>/<id>/`。`auth` 子树与工作区不得相互包含，实例目录须位于 Git 工作树、Git 管理目录、系统桌面和临时目录之外。首次装配时按需创建，复用前逐段校验目录并检查已知认证入口，拒绝链接、重定向和权限不符的条目。`--ephemeral` 模式在访问目录和探测程序之前拒绝官方实例，包括已存在登录资料的实例。[装配与认证隔离](architecture.md#官方实例环境与认证隔离)
+
+`starscode config validate` 可接受仅声明官方实例的合法配置。程序定位和认证目录检查在装配时执行。当前生产 Driver 仅注册 `native`，Native 模型解析拒绝官方实例。
 
 ## 模型角色
 

@@ -98,6 +98,10 @@ Use `starscode models` to list the configured main model, models configured for 
 
 `STARSCODE_HOME` changes the configuration directory, which holds transcripts under `sessions/`. Use `starscode sessions check` to verify them. `agent.local.json` takes precedence over `agent.json`; the two files are not merged. Start from the [configuration example](configs/agent.json.example) to use another provider or model.
 
+`provider.<id>` also accepts official coding agent declarations with `driver` (`codex`, `claude` or `acp`), `executable` and optional `env` entries for `LANG` and `LC_ALL`. The host derives a private authentication directory for each instance at `<config>/platform/v2/auth/<driver>/<id>/` and assembles a minimal subprocess environment from an allowlist. It loads `<config>/env` into a private lookup table and leaves the host process environment untouched. Official instance preparation rejects `--ephemeral`. [Official instances](docs/wiki/configuration.md#官方-agent-实例)
+
+The production Driver registry currently contains only `native`. Official runtime protocol integration is tracked in M3.3 for Codex and M4 for Claude Code and ACP. [Current backlog](docs/backlog/current.md)
+
 StarsCode applies up to eight levels of `AGENTS.md` rules, first under `<config>` and then under `<workspace>/.starscode`. Within each scope, the default file comes first, followed by rules for the provider instance, full model reference and task role. Higher-priority named blocks replace earlier definitions. StarsCode computes a SHA-256 hash of the final rule text for each root turn or Native child invocation. [Runtime rules](docs/wiki/skills.md#运行规则)
 
 The model gets a bounded list of skill IDs and descriptions and can load skill bodies on demand. Runtime rules and `chat.commands` templates remain available when file skills are off. See [rules, skills and templates](docs/wiki/skills.md).
