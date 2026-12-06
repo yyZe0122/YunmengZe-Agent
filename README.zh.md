@@ -116,6 +116,8 @@ Core 在首个新格式根轮为整棵树冻结 `chat.task.max_depth`（默认 `
 
 Core 取消可从根任务或指定子树级联到活动后代。受影响的调用从首次有效触发起共用 3 秒收尾宽限，用于终止进程、补写记录和释放租约。会话 `io.lock` 按该截止时间等待。健康的 MCP 连接可在子任务续接时复用，Engine 关闭时并发释放。[执行与取消](docs/wiki/architecture.md#错误与取消)
 
+`internal/platform/proctree` 通过 `StartInteractive` 托管交互式 stdio。Windows 挂起启动进程，绑定启用 `KILL_ON_JOB_CLOSE` 的 Job Object 后恢复运行。Unix 以 `Setpgid` 建立进程组，并以 `kill(-pgid, 0)` 返回 `ESRCH` 确认组已退出。`ShutdownContext` 发起优雅关闭，传入 Core 收尾上下文时遵循同一共享截止。Native Shell 与 stdio MCP 使用 `Start`。[受管子进程](docs/wiki/architecture.md#受管子进程启动与回收)
+
 以下开关默认均为 `true`，省略时也保持启用。设为 `false` 可关闭对应能力，已有会话继续保留。
 
 | 能力 | 配置项 |

@@ -116,6 +116,8 @@ In persistent Core, `task` accepts `worktree: true` to request a sibling checkou
 
 Core cancellation cascades from a root or selected subtree to its active descendants. The affected calls share a three-second cleanup window from the first effective trigger for process termination, final writes and lease release. Session I/O lock waits respect that deadline. Healthy MCP connections can be reused when resuming a child task and close concurrently on shutdown. [Execution and cancellation](docs/wiki/architecture.md#错误与取消)
 
+`internal/platform/proctree` manages interactive stdio through `StartInteractive`. Windows binds the suspended process to a Job Object with `KILL_ON_JOB_CLOSE` before resuming it. Unix uses `Setpgid` to create a process group and confirms group exit when `kill(-pgid, 0)` returns `ESRCH`. `ShutdownContext` requests graceful shutdown and follows the same shared deadline when given a Core cleanup context. Native Shell and stdio MCP use `Start`. [Managed subprocesses](docs/wiki/architecture.md#受管子进程启动与回收)
+
 The following switches default to `true`, including when omitted. Set a switch to `false` to disable that capability. Existing sessions remain stored.
 
 | Capability | Configuration key |

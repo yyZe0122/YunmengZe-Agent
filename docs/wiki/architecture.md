@@ -19,6 +19,7 @@
 | [internal/providers](../../internal/providers/)、[pkg/providerapi](../../pkg/providerapi/) | 协议适配、统一消息、流事件、用量和错误 |
 | [internal/providerconfig](../../internal/providerconfig/) | 配置、密钥、角色、规则和模板 |
 | [internal/platform/agentenv](../../internal/platform/agentenv/prepare.go) | 官方 Agent 实例的程序定位、认证目录和子进程环境装配 |
+| [internal/platform/proctree](../../internal/platform/proctree/managed.go) | 交互式 stdio 托管与受管进程树回收 |
 | [internal/contextpack](../../internal/contextpack/) | token 估算、工具配对、上下文裁剪 |
 | [internal/skillcatalog](../../internal/skillcatalog/catalog.go) | 技能发现与按需读取 |
 | [internal/mcp](../../internal/mcp/) | stdio、HTTP / SSE 客户端 |
@@ -90,6 +91,26 @@ Core 在 `Open` 或 `Resume` 前按已准入的选择解析规则，将本轮不
 
 装配为 Codex 设置 `CODEX_HOME`，为 Claude Code 设置 `CLAUDE_CONFIG_DIR`，两者各自指向实例认证根。Codex 的固定 `-c` 参数请求 `cli_auth_credentials_store="file"`。ACP 的装配入口要求有已验证的认证目录映射，当前因缺少映射而返回 `config_error`。临时模式在任何目录访问前拒绝官方实例装配。[认证入口](../../internal/platform/agentenv/prepare.go) · [实例配置](configuration.md#官方-agent-实例)
 
+### 受管子进程启动与回收
+
+`StartTracked(cmd)` 建立 Job 或进程组归属。`StartInteractive(cmd)` 复用该启动路径，创建并持有三组 stdio 管道，向调用方交付父端 `Stdin`、`Stdout` 和 `Stderr`。受管命令须留空 `cmd.Cancel`，交互式命令的三个 stdio 字段也须留空。调用方可分别读取 stdout 和 stderr 至 EOF 或收尾截止。`Done()` 通知根退出，`WaitContext` 返回根进程的真实退出状态和命令错误，等待者自己的超时只结束本次等待。根自然退出也会触发后代回收。Native Shell 与 stdio MCP 使用普通 `Start`。[受管启动](../../internal/platform/proctree/managed.go) · [交互管道](../../internal/platform/proctree/interactive.go) · [进程等待](../../internal/platform/proctree/process.go)
+
+Windows 以挂起状态启动根进程，绑定启用 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 的 Job Object 后才恢复主线程。绑定或恢复失败时，启动方终止并回收根进程。绑定成功后，内核在最后一个 Job 句柄关闭时终止 Job 内仍存活的进程。[Windows Job Object](../../internal/platform/proctree/tracked_windows.go)
+
+Unix 用 `Setpgid` 建立独立进程组。Linux 用 `waitid(WNOWAIT)`，macOS 用 `kqueue` 的 `NOTE_EXIT` 观察根退出。回收器保留组长身份到最后一次组信号，再由唯一等待者回收根进程，此后只用 `kill(-pgid, 0)` 探测原组。[Unix 进程组](../../internal/platform/proctree/process_unix.go)
+
+`ShutdownContext(cleanup)` 先关闭交互进程的 stdin，让子进程收到 EOF 后有机会写完尾部输出。对未由回收层托管 stdin 的命令，Unix 向原进程组发送 `SIGTERM`，Windows 直接强停。将宽限开始时刻记为 `now`，宽限按 `min(250ms, max(0, D-now)/2)` 计算，随实时截止 `D` 收紧。宽限结束后用 `TerminateJobObject` 或组 `SIGKILL` 强停仍待回收的进程。`TerminateContext(cleanup)` 可跳过宽限，两种关闭调用共享同一次回收结果。到 `D` 时按已有证据返回，回收器仍会发起必要且安全的强停。[共享收尾](../../internal/platform/proctree/managed.go)
+
+| `Termination.Scope` | 截止 `D` 内取得的退出证据 |
+| --- | --- |
+| `Tree` (`tree`) | Windows 的 Job 报告 `ActiveProcesses == 0`，且通过已持有的成员句柄确认相应进程均已退出。Unix 在根进程回收后探测到 `kill(-pgid, 0)` 返回 `ESRCH`。 |
+| `RootOnly` (`root_only`) | 仅确认根进程退出。 |
+| `Unconfirmed` (`unconfirmed`) | 根退出和整树退出均缺少确认。 |
+
+`RootOnly` 和 `Unconfirmed` 附带确认失败的原因。整树退出可早于输出排空，`Tree` 也可能带有排空超时错误。截止错误可用 `errors.Is(err, context.DeadlineExceeded)` 识别。[结果取证](../../internal/platform/proctree/managed.go)
+
+Core 的生命周期上下文和调度调用上下文通过 `WithTeardownContextSource` 携带实时收尾截止。取消、到期或关停以首次有效触发时刻加 3 秒设定 `D`。到期按预定时刻起算，后续截止只能收紧。交互进程持有者可调用 `ShutdownOnCancel(work)`，在工作取消时开始回收并解除阻塞 I/O，随后在 `Handle.Close(cleanup)` 汇合结果。宽限、整树确认、输出排空、终态补写和租约释放共用这个截止。进程层在没有上游截止时使用本地 2 秒预算。[Core 生命周期](../../internal/core/core.go) · [调度调用](../../internal/core/scheduler.go) · [轮次句柄收尾](../../internal/core/scheduler_turn.go)
+
 ### Core 任务树准入
 
 Core 在树锁内核验活动运行租约和父节点当次调用，校验归属、深度、节点数、权限和预算，再提交一条 `task.admitted`。直接父节点须处于 `running`，更上层的祖先可以处于 `waiting`。确认提交后才发布节点和推进 IPC 游标。根深度为 0，子深度为父深度加 1，父边在首次准入时固定。`max_tree_nodes` 按整棵树跨轮的不同节点计数，包含根节点。同一节点的活动调用独占准入，释放后原父节点可用新的准入序号续接，节点数保持原值。[子节点准入](../../internal/core/tree_tasks.go)
@@ -122,7 +143,7 @@ Core 从已提交父边及调用序号生成从根到发起任务的完整 `line
 
 Core 核验检出 OID、工作区与 Git 登记身份并确认 `worktree.allocated` 提交后，才将目录交给 Native。子会话、文件工具、项目规则和技能使用该目录，共享后代沿用目录和权限上限。已确认的目录跨任务完成、失败、取消、空闲退出和 Core 重启保留。按原父节点续接时，Core 核验目录、目标仓及登记。目录可有未提交的改动，detached HEAD 可停留在固定基线或指向其后代提交。绑定失效时在启动子任务前报错。保存成果后，可从目标仓用 `git worktree remove` 显式清理。[分配与续接](../../internal/core/worktree.go) · [Native 子会话](../../internal/agent/feature_task.go)
 
-分配确认前失败或取消时，Core 通过 `proctree` 跟踪和回收 Git 检出进程树，并定点回滚本次分配的目录及 Git 登记。提交结果不明时先用 `ConfirmEvent` 核实。取消、到期或关停时，进程回收、回滚和日志确认共用首次有效触发起 3 秒的截止 `D`。若仍有写者、回滚失败或无法确认提交归属，Core 封住受影响的执行入口，报告目录键及未决状态，保留可能已交付的成果。[Git 进程回收](../../internal/core/worktree_git.go) · [日志确认与回滚](../../internal/core/worktree.go)
+Core 通过 `StartTrackedWithCleanup` 启动全部自有 Git 命令，包括探查、核验和检出。检出进程启动后，根退出或工作取消即触发整树强停。Core 确认整树退出并取得 Git 根进程的等待结果后，才继续交付或定点回滚本次分配的目录及 Git 登记。提交结果不明时先用 `ConfirmEvent` 核实。取消、到期或关停时，进程回收、回滚和日志确认共用首次有效触发起 3 秒的截止 `D`。写者退出无法确认、回滚失败或提交归属无法确认时，Core 封住受影响的执行入口，报告目录键及未决状态，保留可能已交付的成果。[Git 进程回收](../../internal/core/worktree_git.go) · [日志确认与回滚](../../internal/core/worktree.go)
 
 ## 本机 IPC 线协议
 
