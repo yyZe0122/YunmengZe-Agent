@@ -9,9 +9,6 @@ import (
 )
 
 func ListModelRefs(configDir string) (selected string, models []ModelRef, err error) {
-	if err := LoadEnvFromConfigDir(configDir); err != nil {
-		return "", nil, err
-	}
 	path, err := findConfigPath(configDir)
 	if err != nil {
 		return "", nil, err
@@ -70,7 +67,7 @@ func collectModelRefs(config File) []ModelRef {
 	return models
 }
 
-func (c *ChatConfig) resolveWeb(configDirectory string) error {
+func (c *ChatConfig) resolveWeb(values configValues) error {
 	if c.Web == nil || !c.WebEnabled() {
 		return nil
 	}
@@ -82,14 +79,14 @@ func (c *ChatConfig) resolveWeb(configDirectory string) error {
 	case WebSearchDDG:
 		return nil
 	case WebSearchSearxNG:
-		resolved, err := resolveValue(c.Web.SearxNGURL, configDirectory)
+		resolved, err := values.resolve(c.Web.SearxNGURL)
 		if err != nil {
 			return fmt.Errorf("chat.web.searxng_url: %w", err)
 		}
 		c.Web.SearxNGURL = resolved
 		return nil
 	case WebSearchTavily:
-		resolved, err := resolveValue(c.Web.TavilyKey, configDirectory)
+		resolved, err := values.resolve(c.Web.TavilyKey)
 		if err != nil {
 			return fmt.Errorf("chat.web.tavily_key: %w", err)
 		}

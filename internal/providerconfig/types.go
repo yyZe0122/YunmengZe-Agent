@@ -24,7 +24,7 @@ type File struct {
 	// Allowed keys: subagent, compact, web. Unknown keys are rejected.
 	Models   map[string]string   `json:"models,omitempty"`
 	Roles    taskRoles           `json:"roles,omitempty"`
-	Provider map[string]Provider `json:"provider"`
+	Provider configuredProviders `json:"provider"`
 	// Chat configures optional features of the local loop.
 	Chat *ChatConfig `json:"chat,omitempty"`
 	// MCP configures stdio and/or remote MCP servers (optional).
@@ -88,10 +88,13 @@ type MCPServer struct {
 }
 
 type Provider struct {
-	Protocol string           `json:"protocol,omitempty"`
-	Type     string           `json:"type,omitempty"`
-	Options  ProviderOptions  `json:"options"`
-	Models   map[string]Model `json:"models,omitempty"`
+	Protocol   string            `json:"protocol,omitempty"`
+	Type       string            `json:"type,omitempty"`
+	Options    ProviderOptions   `json:"options,omitzero"`
+	Models     map[string]Model  `json:"models,omitempty"`
+	Driver     string            `json:"driver,omitempty"`
+	Executable string            `json:"executable,omitempty"`
+	Env        map[string]string `json:"env,omitempty"`
 }
 
 type ProviderOptions struct {

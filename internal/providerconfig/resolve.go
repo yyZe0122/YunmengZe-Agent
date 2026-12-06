@@ -277,22 +277,29 @@ func requireEOF(decoder *json.Decoder) error {
 	return nil
 }
 
-func resolveValue(value, configDirectory string) (string, error) {
+type configValues struct {
+	dir string
+	env map[string]string
+}
+
+func (c configValues) resolve(value string) (string, error) {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return "", nil
 	}
 	if inner, ok := placeholder(value, "env"); ok {
-		resolved, exists := os.LookupEnv(inner)
-		if !exists || strings.TrimSpace(resolved) == "" {
-			return "", fmt.Errorf("environment variable %s is unavailable", inner)
+		if value := strings.TrimSpace(os.Getenv(inner)); value != "" {
+			return value, nil
 		}
-		return strings.TrimSpace(resolved), nil
+		if value := strings.TrimSpace(c.env[envKey(inner)]); value != "" {
+			return value, nil
+		}
+		return "", fmt.Errorf("environment variable %s is unavailable", inner)
 	}
 	if inner, ok := placeholder(value, "file"); ok {
 		path := inner
 		if !filepath.IsAbs(path) {
-			path = filepath.Join(configDirectory, path)
+			path = filepath.Join(c.dir, path)
 		}
 		content, err := os.ReadFile(filepath.Clean(path))
 		if err != nil {
@@ -307,7 +314,7 @@ func resolveValue(value, configDirectory string) (string, error) {
 	return value, nil
 }
 
-func resolveValues(values map[string]string, configDirectory string) (map[string]string, error) {
+func (c configValues) resolveMap(values map[string]string) (map[string]string, error) {
 	if len(values) == 0 {
 		return nil, nil
 	}
@@ -317,7 +324,7 @@ func resolveValues(values map[string]string, configDirectory string) (map[string
 		if name == "" {
 			return nil, errors.New("header name is required")
 		}
-		resolvedValue, err := resolveValue(value, configDirectory)
+		resolvedValue, err := c.resolve(value)
 		if err != nil {
 			return nil, fmt.Errorf("header %q: %w", name, err)
 		}

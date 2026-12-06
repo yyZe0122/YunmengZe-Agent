@@ -136,22 +136,20 @@ func TestConfigDirectoryPreservesTrailingSpace(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if snapshot.Main != "provider/literal" || snapshot.path != filepath.Join(literal, Filename) || os.Getenv(key) != "literal" {
+			if snapshot.Main != "provider/literal" || snapshot.path != filepath.Join(literal, Filename) || os.Getenv(key) != "" {
 				t.Fatalf("literal snapshot = %q at %q, env %q", snapshot.Main, snapshot.path, os.Getenv(key))
 			}
 			resolved, err := snapshot.Resolve("provider/literal")
 			if err != nil || resolved.ContextWindow != literalLimits.Context || resolved.MaxTokens != literalLimits.Output {
 				t.Fatalf("literal model limits = %+v, %v; want %+v", resolved, err, literalLimits)
 			}
-			t.Setenv(key, "")
-			if err := LoadEnvFromConfigDir(literal); err != nil || os.Getenv(key) != "literal" {
-				t.Fatalf("literal directory env = %q, %v", os.Getenv(key), err)
+			if values, err := LoadEnvFromConfigDir(literal); err != nil || values[key] != "literal" {
+				t.Fatalf("literal directory env = %q, %v", values[key], err)
 			}
-			t.Setenv(key, "")
 			envPath := filepath.Join(literal, "alternate-env ")
 			write(envPath, key+"=literal-file\n")
-			if err := LoadEnvFile(envPath); err != nil || os.Getenv(key) != "literal-file" {
-				t.Fatalf("literal env filename = %q, %v", os.Getenv(key), err)
+			if values, err := LoadEnvFile(envPath); err != nil || values[key] != "literal-file" {
+				t.Fatalf("literal env filename = %q, %v", values[key], err)
 			}
 			want := AgentsPreamble + "\n\n### global\nUse literal global rules.\n\n### project\nUse literal project rules."
 			if got, err := ResolveRules(literal, literal, driver.Selection{Driver: driver.NativeID}); err != nil || got.Text != want {
@@ -540,7 +538,7 @@ func TestPreparedSnapshotReusesConfigPathAndEnv(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeConfig(t, filepath.Join(root, LocalFilename), "other/model", "https://other.example")
-	snapshot, err := loadSnapshot(prepared.Path)
+	snapshot, err := loadSnapshot(prepared.Path, prepared.env)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -548,7 +546,7 @@ func TestPreparedSnapshotReusesConfigPathAndEnv(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resolved.SelectionRef != "test/model" || resolved.APIKey != "prepared-key" {
+	if resolved.SelectionRef != "test/model" || resolved.APIKey != "prepared-key" || os.Getenv("STARSCODE_TEST_PREPARED_KEY") != "" {
 		t.Fatalf("prepared resolution = %q, %q", resolved.SelectionRef, resolved.APIKey)
 	}
 }

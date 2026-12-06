@@ -158,6 +158,9 @@ func (c *Core) chooseRoot(params localipc.StartTurnParams, workspace string, pre
 }
 
 func selectionFailure(err error) error {
+	if errors.Is(err, providerconfig.ConfigError) {
+		return commandError("config_error", err)
+	}
 	var code driver.SelectionError
 	if errors.As(err, &code) {
 		failure := commandError(localipc.CommandError(code), err)

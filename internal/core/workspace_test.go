@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -422,7 +423,10 @@ func TestCoreBindsLiteralConfigDirectory(t *testing.T) {
 			}
 			writeConfig := func(dir, host, env string) {
 				t.Helper()
-				writeCoreConfig(t, dir, host)
+				writeSelectionConfig(t, dir, fmt.Sprintf(`{"model":"test/model","provider":{"test":{"protocol":"openai-chat",
+					"options":{"baseURL":%q,"apiKey":"{env:%s}"},"models":{"model":{}}}},
+					"chat":{"skills":{"enabled":false},"task":{"enabled":false},"web":{"enabled":false},"compaction":{"enabled":false}},
+					"mcp":{"enabled":false}}`, host, key))
 				if err := os.WriteFile(filepath.Join(dir, providerconfig.EnvFilename), []byte(key+"="+env+"\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
@@ -458,11 +462,11 @@ func TestCoreBindsLiteralConfigDirectory(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if opened == nil || opened.ConfigDir != c.Endpoint().ConfigDir() || opened.Workspace != wantWorkspace || os.Getenv(key) != "literal" {
+				if opened == nil || opened.ConfigDir != c.Endpoint().ConfigDir() || opened.Workspace != wantWorkspace || os.Getenv(key) != "" {
 					t.Fatalf("Engine literal directory binding failed, env=%q", os.Getenv(key))
 				}
 				resolved, err := c.snapshot.Resolve(c.snapshot.Main)
-				if err != nil || resolved.BaseURL != "http://127.0.0.1:2" {
+				if err != nil || resolved.BaseURL != "http://127.0.0.1:2" || resolved.APIKey != "literal" {
 					t.Fatalf("Core resolved provider = %+v, %v", resolved, err)
 				}
 				item, err := opened.GetSession(t.Context(), got.TreeID)

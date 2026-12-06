@@ -35,7 +35,7 @@ func PrepareSnapshot(dir string) (*Snapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	return loadSnapshot(prepared.Path)
+	return loadSnapshot(prepared.Path, prepared.env)
 }
 
 // LoadSnapshot loads existing configuration without creating files or directories.
@@ -47,13 +47,14 @@ func LoadSnapshot(dir string) (*Snapshot, error) {
 	if path == "" {
 		return nil, fmt.Errorf("provider config not found in %s (expected %s or %s)", dir, LocalFilename, Filename)
 	}
-	if err := LoadEnvFromConfigDir(dir); err != nil {
+	env, err := LoadEnvFromConfigDir(dir)
+	if err != nil {
 		return nil, err
 	}
-	return loadSnapshot(path)
+	return loadSnapshot(path, env)
 }
 
-func loadSnapshot(path string) (*Snapshot, error) {
+func loadSnapshot(path string, env map[string]string) (*Snapshot, error) {
 	file, err := decodeConfigFile(path)
 	if err != nil {
 		return nil, err
@@ -71,13 +72,17 @@ func loadSnapshot(path string) (*Snapshot, error) {
 		}
 	}
 	base := filepath.Dir(path)
+	values := configValues{base, env}
 	for name, provider := range file.Provider {
-		provider.Options.APIKey, err = resolveValue(provider.Options.APIKey, base)
+		if provider.Driver != "" {
+			continue
+		}
+		provider.Options.APIKey, err = values.resolve(provider.Options.APIKey)
 		if err != nil {
 			snapshot.providerErrors[name] = fmt.Errorf("provider %s apiKey: %w", name, err)
 			continue
 		}
-		provider.Options.Headers, err = resolveValues(provider.Options.Headers, base)
+		provider.Options.Headers, err = values.resolveMap(provider.Options.Headers)
 		if err != nil {
 			snapshot.providerErrors[name] = fmt.Errorf("provider %s headers: %w", name, err)
 			continue
@@ -88,7 +93,7 @@ func loadSnapshot(path string) (*Snapshot, error) {
 	if file.Chat != nil {
 		snapshot.Chat = *file.Chat
 	}
-	if err = snapshot.Chat.resolveWeb(base); err != nil {
+	if err = snapshot.Chat.resolveWeb(values); err != nil {
 		return nil, err
 	}
 	if err = snapshot.Chat.validate(); err != nil {
@@ -102,11 +107,11 @@ func loadSnapshot(path string) (*Snapshot, error) {
 	}
 	if snapshot.MCP.IsEnabled() {
 		for name, server := range snapshot.MCP.Servers {
-			server.Env, err = resolveValues(server.Env, base)
+			server.Env, err = values.resolveMap(server.Env)
 			if err != nil {
 				return nil, fmt.Errorf("mcp %s env: %w", name, err)
 			}
-			server.Headers, err = resolveValues(server.Headers, base)
+			server.Headers, err = values.resolveMap(server.Headers)
 			if err != nil {
 				return nil, fmt.Errorf("mcp %s headers: %w", name, err)
 			}
@@ -117,6 +122,9 @@ func loadSnapshot(path string) (*Snapshot, error) {
 	snapshot.Models = collectModelRefs(file)
 	snapshot.resolutions = make(map[string]modelResolution, len(snapshot.Models))
 	for i, model := range snapshot.Models {
+		if id, _, ok := strings.Cut(model.ID, "/"); ok && ValidModelRef(model.ID) && file.Provider[strings.TrimSpace(id)].Driver != "" {
+			continue
+		}
 		resolved, resolveErr := snapshot.resolve(model.ID)
 		snapshot.resolutions[model.ID] = modelResolution{model: resolved, err: resolveErr}
 		if resolveErr != nil {
@@ -171,6 +179,9 @@ func (s *Snapshot) resolve(ref string) (*Resolved, error) {
 	configured, exists := s.file.Provider[provider]
 	if !exists {
 		return nil, fmt.Errorf("%w: selected provider %q is not configured", driver.UnknownProvider, provider)
+	}
+	if configured.Driver != "" {
+		return nil, providerFieldError(provider, "driver", "official instance cannot be selected by Native")
 	}
 	modelConfig, exists := lookupModel(configured.Models, provider, model)
 	if !exists {

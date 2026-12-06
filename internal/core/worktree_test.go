@@ -717,7 +717,11 @@ func TestWorktreeAdmissionRejectsInvalidSourcesAndRoots(t *testing.T) {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)
 	}
-	if err := checkWorktreeRootLocation(filepath.Join(actualDesktop, "worktree-location-check"), worktreeSystemDirectories()); err == nil ||
+	blocked, err := pathsecurity.SystemDirectories()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkWorktreeRootLocation(filepath.Join(actualDesktop, "worktree-location-check"), blocked); err == nil ||
 		!strings.Contains(err.Error(), "system desktop or temporary") {
 		t.Fatalf("actual system desktop guard: %v", err)
 	}

@@ -38,12 +38,13 @@ func findConfigPath(configDir string) (string, error) {
 type EnsureResult struct {
 	Path    string // active config path under configDir (may be empty only on error)
 	Created bool   // wrote the default template
+	env     map[string]string
 }
 
 // EnsureConfig prepares configDir for provider loading:
 //  1. MkdirAll configDir
-//  2. If ConfigDir already has a config file, use it
-//  3. Else write a default template (env-based keys, no secrets) as Filename
+//  2. Read optional env values and create missing env and rules templates
+//  3. Use the existing config or write the default template as Filename
 func EnsureConfig(configDir string) (EnsureResult, error) {
 	if strings.TrimSpace(configDir) == "" {
 		return EnsureResult{}, errors.New("config directory is required")
@@ -51,8 +52,8 @@ func EnsureConfig(configDir string) (EnsureResult, error) {
 	if err := os.MkdirAll(configDir, 0o750); err != nil {
 		return EnsureResult{}, fmt.Errorf("create config directory %s: %w", configDir, err)
 	}
-	// Optional ConfigDir/env (installers may seed it). Never fails the ensure path on load errors beyond I/O.
-	if err := LoadEnvFromConfigDir(configDir); err != nil {
+	env, err := LoadEnvFromConfigDir(configDir)
+	if err != nil {
 		return EnsureResult{}, err
 	}
 	if _, _, err := EnsureEnvFile(configDir); err != nil {
@@ -66,13 +67,13 @@ func EnsureConfig(configDir string) (EnsureResult, error) {
 		return EnsureResult{}, err
 	}
 	if existing != "" {
-		return EnsureResult{Path: existing}, nil
+		return EnsureResult{Path: existing, env: env}, nil
 	}
 	dst := filepath.Join(configDir, Filename)
 	if err := os.WriteFile(dst, []byte(defaultConfigTemplate), 0o600); err != nil {
 		return EnsureResult{}, fmt.Errorf("write default provider config %s: %w", dst, err)
 	}
-	return EnsureResult{Path: dst, Created: true}, nil
+	return EnsureResult{Path: dst, Created: true, env: env}, nil
 }
 
 // EnsureAgentsFile writes ConfigDir/AGENTS.md when missing. Existing files are left untouched.

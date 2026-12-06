@@ -378,6 +378,27 @@ func TestInvalidTaskRoleDeclarationsAreConfigErrors(t *testing.T) {
 	}
 }
 
+func TestOfficialDeclarationsDoNotRegisterDriversOrOpenNative(t *testing.T) {
+	config, workspace := t.TempDir(), t.TempDir()
+	writeSelectionConfig(t, config, `{"model":"work/chat","provider":{"work":{"driver":"codex","executable":"codex"}}}`)
+	c := startTestCore(t, config, newTestListener(), session.NewMemoryTreeLog(), func(context.Context, string, string, agent.OpenOptions) (workspaceEngine, error) {
+		t.Error("official provider reached the Native Engine factory")
+		return nil, errors.New("unexpected factory call")
+	})
+	if len(c.drivers) != 1 {
+		t.Fatalf("unexpected production drivers: %v", c.drivers)
+	}
+	p := localipc.StartTurnParams{Workspace: workspace, Input: "run", Driver: new("codex")}
+	_, err := c.StartTurn(p)
+	requireCode(t, err, "unknown_driver")
+	p.Driver = nil
+	_, err = c.StartTurn(p)
+	requireCode(t, err, "config_error")
+	if _, err := os.Lstat(filepath.Join(config, "platform", "v2", "auth")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rejected request accessed the authentication filesystem: %v", err)
+	}
+}
+
 type countingDriver struct {
 	caps              driver.Capabilities
 	open, resume, run atomic.Int32

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -13,25 +14,25 @@ import (
 // Not required: users may set process env, use {file:…}, or put a literal apiKey in JSON.
 const EnvFilename = "env"
 
-// LoadEnvFile reads path as KEY=value lines and sets process environment for keys
-// that are unset or empty. Existing non-empty env wins. Missing file is a no-op.
+// LoadEnvFile parses KEY=value lines into a private map. A missing file is a no-op.
 // Lines starting with # and blank lines are ignored. Values may be single- or double-quoted.
-func LoadEnvFile(path string) error {
+func LoadEnvFile(path string) (map[string]string, error) {
 	if strings.TrimSpace(path) == "" {
-		return nil
+		return nil, nil
 	}
 	f, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil
+			return nil, nil
 		}
-		return fmt.Errorf("open env file %s: %w", path, err)
+		return nil, fmt.Errorf("open env file %s: %w", path, err)
 	}
 	defer f.Close()
 
 	scanner := bufio.NewScanner(f)
 	// Allow long values (API keys).
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	values := make(map[string]string)
 	lineNo := 0
 	for scanner.Scan() {
 		lineNo++
@@ -56,25 +57,33 @@ func LoadEnvFile(path string) error {
 				val = val[1 : len(val)-1]
 			}
 		}
-		if cur, exists := os.LookupEnv(key); exists && strings.TrimSpace(cur) != "" {
-			continue
+		if strings.ContainsRune(key, 0) || strings.ContainsRune(val, 0) {
+			return nil, fmt.Errorf("invalid environment entry in %s:%d", path, lineNo)
 		}
-		if err := os.Setenv(key, val); err != nil {
-			return fmt.Errorf("set env %s from %s:%d: %w", key, path, lineNo, err)
+		key = envKey(key)
+		if strings.TrimSpace(values[key]) == "" {
+			values[key] = val
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("read env file %s: %w", path, err)
+		return nil, fmt.Errorf("read env file %s: %w", path, err)
 	}
-	return nil
+	return values, nil
 }
 
 // LoadEnvFromConfigDir loads ConfigDir/env if present.
-func LoadEnvFromConfigDir(configDir string) error {
+func LoadEnvFromConfigDir(configDir string) (map[string]string, error) {
 	if strings.TrimSpace(configDir) == "" {
-		return nil
+		return nil, nil
 	}
 	return LoadEnvFile(filepath.Join(configDir, EnvFilename))
+}
+
+func envKey(name string) string {
+	if runtime.GOOS == "windows" {
+		return strings.ToUpper(name)
+	}
+	return name
 }
 
 // EnsureEnvFile writes a template env file when missing (mode 0600).
@@ -99,7 +108,7 @@ func EnsureEnvFile(configDir string) (created bool, path string, err error) {
 
 // defaultEnvTemplate is optional; empty values are fine. Fill any keys you use with {env:NAME} in config.
 const defaultEnvTemplate = `# StarsCode optional environment file (KEY=value).
-# Loaded when starscode starts; does not override variables already set in the process.
+# Used to resolve configuration references when the process variable is unset or empty.
 # Pair with config apiKey "{env:DEEPSEEK1_API_KEY}" / "{env:DEEPSEEK2_API_KEY}" (recommended), or literal / {file:…}.
 # Keep this file private (mode 600). Do not commit secrets.
 #

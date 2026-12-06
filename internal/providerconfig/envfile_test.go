@@ -6,8 +6,10 @@ import (
 	"testing"
 )
 
-func TestLoadEnvFileSetsMissingOnly(t *testing.T) {
+func TestLoadEnvFileDoesNotModifyHost(t *testing.T) {
 	t.Setenv("AZE_TEST_EXISTING", "keep-me")
+	t.Setenv("AZE_TEST_NEW", "")
+	t.Setenv("AZE_TEST_QUOTED", "")
 	dir := t.TempDir()
 	path := filepath.Join(dir, "env")
 	content := `
@@ -20,23 +22,21 @@ AZE_TEST_EMPTY=
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := LoadEnvFile(path); err != nil {
+	values, err := LoadEnvFile(path)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if got := os.Getenv("AZE_TEST_NEW"); got != "hello" {
-		t.Fatalf("AZE_TEST_NEW=%q", got)
+	if values["AZE_TEST_NEW"] != "hello" || values["AZE_TEST_QUOTED"] != "quoted value" || values["AZE_TEST_EXISTING"] != "should-not-win" {
+		t.Fatalf("unexpected parsed values: %v", values)
 	}
-	if got := os.Getenv("AZE_TEST_EXISTING"); got != "keep-me" {
-		t.Fatalf("existing overridden: %q", got)
-	}
-	if got := os.Getenv("AZE_TEST_QUOTED"); got != "quoted value" {
-		t.Fatalf("quoted=%q", got)
+	if os.Getenv("AZE_TEST_EXISTING") != "keep-me" || os.Getenv("AZE_TEST_NEW") != "" || os.Getenv("AZE_TEST_QUOTED") != "" {
+		t.Fatal("parsing env changed the host environment")
 	}
 }
 
 func TestLoadEnvFileMissingOK(t *testing.T) {
-	if err := LoadEnvFile(filepath.Join(t.TempDir(), "nope")); err != nil {
-		t.Fatal(err)
+	if values, err := LoadEnvFile(filepath.Join(t.TempDir(), "nope")); err != nil || len(values) != 0 {
+		t.Fatalf("missing env file = %v, %v", values, err)
 	}
 }
 

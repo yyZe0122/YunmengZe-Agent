@@ -25,11 +25,16 @@ func (c *Core) worktreeRoot() (string, error) {
 			break
 		}
 	}
-	dirs := worktreeSystemDirectories
+	var dirs []string
 	if c.worktreeTests.systemDirectories != nil {
-		dirs = c.worktreeTests.systemDirectories
+		dirs = c.worktreeTests.systemDirectories()
+	} else {
+		dirs, err = pathsecurity.SystemDirectories()
+		if err != nil {
+			return "", err
+		}
 	}
-	if err := checkWorktreeRootLocation(root, dirs()); err != nil {
+	if err := checkWorktreeRootLocation(root, dirs); err != nil {
 		return "", err
 	}
 	return root, nil
@@ -48,36 +53,10 @@ func checkWorktreeRootLocation(root string, blockedDirs []string) error {
 			return fmt.Errorf("worktree root is in a system desktop or temporary directory (%q)", blocked)
 		}
 	}
-	for dir := root; ; dir = filepath.Dir(dir) {
-		if strings.EqualFold(filepath.Base(dir), ".git") {
-			return errors.New("worktree root is inside a Git administration directory")
-		}
-		hasEntry, err := existingEntry(filepath.Join(dir, ".git"))
-		if err != nil {
-			return err
-		}
-		if hasEntry {
-			return errors.New("worktree root is inside a Git working tree")
-		}
-		head, err := existingEntry(filepath.Join(dir, "HEAD"))
-		if err != nil {
-			return err
-		}
-		if head {
-			for _, name := range []string{"objects", "commondir"} {
-				exists, err := existingEntry(filepath.Join(dir, name))
-				if err != nil {
-					return err
-				}
-				if exists {
-					return errors.New("worktree root is inside a Git administration directory")
-				}
-			}
-		}
-		if filepath.Dir(dir) == dir {
-			return nil
-		}
+	if err := pathsecurity.CheckOutsideGit(root); err != nil {
+		return fmt.Errorf("worktree root: %w", err)
 	}
+	return nil
 }
 
 func existingEntry(path string) (bool, error) {

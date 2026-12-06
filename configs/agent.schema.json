@@ -3,6 +3,154 @@
   "title": "StarsCode local agent configuration",
   "type": "object",
   "additionalProperties": false,
+  "$defs": {
+    "httpProvider": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "enum": [
+            "openai-chat",
+            "openai-responses",
+            "anthropic-messages",
+            "gemini-generate-content"
+          ]
+        },
+        "type": {
+          "type": "string"
+        },
+        "options": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "baseURL": {
+              "type": "string"
+            },
+            "apiKey": {
+              "type": "string",
+              "description": "Literal key or a whole-value {env:NAME}/{file:path} reference, resolved once at startup. Omit for services that need no key."
+            },
+            "completionPath": {
+              "type": "string"
+            },
+            "responseFormat": {
+              "type": "string"
+            },
+            "anthropicVersion": {
+              "type": "string"
+            },
+            "headers": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "baseURL"
+          ]
+        },
+        "models": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "responseFormat": {
+                "enum": [
+                  "auto",
+                  "json_schema",
+                  "json_object"
+                ]
+              },
+              "temperature": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 2
+              },
+              "maxTokens": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "contextWindow": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "limit": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "context": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "output": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                }
+              },
+              "reasoningEffort": {
+                "type": "string"
+              },
+              "nativeCompaction": {
+                "type": "boolean",
+                "default": false,
+                "description": "Opt in to the Responses /compact endpoint when supported by this service and model."
+              }
+            }
+          }
+        }
+      },
+      "required": [
+        "options"
+      ]
+    },
+    "officialInstance": {
+      "description": "Declaration for one isolated official Agent instance.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "driver": {"enum": ["codex", "claude", "acp"]},
+        "executable": {
+          "type": "string",
+          "description": "An absolute local path, or the fixed bare name for Codex or Claude."
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "LANG": {
+              "anyOf": [{"const": "{env:LANG}"}, {"$ref": "#/$defs/localeLiteral"}]
+            },
+            "LC_ALL": {
+              "anyOf": [{"const": "{env:LC_ALL}"}, {"$ref": "#/$defs/localeLiteral"}]
+            }
+          }
+        }
+      },
+      "required": ["driver", "executable"],
+      "anyOf": [
+        {"properties": {"executable": {"$ref": "#/$defs/absoluteExecutable"}}},
+        {"properties": {"driver": {"const": "codex"}, "executable": {"const": "codex"}}},
+        {"properties": {"driver": {"const": "claude"}, "executable": {"const": "claude"}}}
+      ]
+    },
+    "absoluteExecutable": {
+      "pattern": "^(?:/|[a-zA-Z]:[/\\\\]|\\\\\\\\)",
+      "not": {"pattern": "(?:^|[/\\\\])\\.\\.(?:$|[/\\\\])|\\u0000"}
+    },
+    "localeLiteral": {
+      "type": "string",
+      "not": {"pattern": "\\{(?:env|file):|\\u0000"}
+    }
+  },
   "properties": {
     "$schema": {
       "type": "string"
@@ -37,114 +185,15 @@
     },
     "provider": {
       "type": "object",
-      "additionalProperties": {
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {
-          "protocol": {
-            "enum": [
-              "openai-chat",
-              "openai-responses",
-              "anthropic-messages",
-              "gemini-generate-content"
-            ]
-          },
-          "type": {
-            "type": "string"
-          },
-          "options": {
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-              "baseURL": {
-                "type": "string"
-              },
-              "apiKey": {
-                "type": "string",
-                "description": "Literal key or a whole-value {env:NAME}/{file:path} reference, resolved once at startup. Omit for services that need no key."
-              },
-              "completionPath": {
-                "type": "string"
-              },
-              "responseFormat": {
-                "type": "string"
-              },
-              "anthropicVersion": {
-                "type": "string"
-              },
-              "headers": {
-                "type": "object",
-                "additionalProperties": {
-                  "type": "string"
-                }
-              }
-            },
-            "required": [
-              "baseURL"
-            ]
-          },
-          "models": {
-            "type": "object",
-            "additionalProperties": {
-              "type": "object",
-              "additionalProperties": false,
-              "properties": {
-                "name": {
-                  "type": "string"
-                },
-                "id": {
-                  "type": "string"
-                },
-                "responseFormat": {
-                  "enum": [
-                    "auto",
-                    "json_schema",
-                    "json_object"
-                  ]
-                },
-                "temperature": {
-                  "type": "number",
-                  "minimum": 0,
-                  "maximum": 2
-                },
-                "maxTokens": {
-                  "type": "integer",
-                  "minimum": 0
-                },
-                "contextWindow": {
-                  "type": "integer",
-                  "minimum": 0
-                },
-                "limit": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "properties": {
-                    "context": {
-                      "type": "integer",
-                      "minimum": 0
-                    },
-                    "output": {
-                      "type": "integer",
-                      "minimum": 0
-                    }
-                  }
-                },
-                "reasoningEffort": {
-                  "type": "string"
-                },
-                "nativeCompaction": {
-                  "type": "boolean",
-                  "default": false,
-                  "description": "Opt in to the Responses /compact endpoint when supported by this service and model."
-                }
-              }
-            }
-          }
-        },
-        "required": [
-          "options"
-        ]
-      }
+      "patternProperties": {
+        "^(?!(?:con|prn|aux|nul|(?:com|lpt)[1-9])$)[a-z][a-z0-9_-]{0,63}$": {
+          "oneOf": [
+            {"$ref": "#/$defs/httpProvider"},
+            {"$ref": "#/$defs/officialInstance"}
+          ]
+        }
+      },
+      "additionalProperties": {"$ref": "#/$defs/httpProvider"}
     },
     "chat": {
       "type": ["object", "null"],
