@@ -371,6 +371,7 @@ func TestTaskTreeUsesLiveBudgetAndKeepsOnlyFirstExplicitDeadline(t *testing.T) {
 		_, err = c.AdmitChild(parent.ParentRef, excess)
 		taskFailure(t, err, driver.TaskBudgetExceeded)
 		meter.Duration -= 750 * time.Millisecond
+		time.Sleep(750 * time.Millisecond)
 		excess.Budget = driver.BudgetRequest{Duration: new(500 * time.Millisecond)}
 		_, err = c.AdmitChild(parent.ParentRef, excess)
 		taskFailure(t, err, driver.TaskBudgetExceeded)

@@ -19,6 +19,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/session"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 const (
@@ -91,34 +92,37 @@ func (m treeLock) lockUntil(ctx context.Context) bool {
 }
 
 type treeState struct {
-	view             localipc.TreeView
-	workspace        string
-	workspaceID      string
-	active           string
-	lastRun          string
-	runs             map[string]string
-	selection        driver.Selection
-	firstRoot        driver.Selection
-	limits           treeLimits
-	nodes            map[string]taskNode        // permanent parent edges and first ceilings
-	calls            map[string]taskCall        // current run only
-	ruleStarts       map[string][]turnRuleStart // run ID, then committed start sequence
-	recordedRules    bool                       // rules appeared on a root start
-	schedulerVersion int
-	worktreeVersion  int
+	view               localipc.TreeView
+	workspace          string
+	workspaceID        string
+	active             string
+	instance           string
+	lastRun            string
+	runs               map[string]string
+	selection          driver.Selection
+	firstRoot          driver.Selection
+	limits             treeLimits
+	nodes              map[string]taskNode        // permanent parent edges and first ceilings
+	calls              map[string]taskCall        // current run only
+	ruleStarts         map[string][]turnRuleStart // run ID, then committed start sequence
+	recordedRules      bool                       // rules appeared on a root start
+	schedulerVersion   int
+	worktreeVersion    int
+	interactionVersion int
 }
 
 type startRecord struct {
-	RunID            string          `json:"run_id"`
-	InstanceID       string          `json:"instance_id"`
-	Workspace        string          `json:"workspace"`
-	WorkspaceID      string          `json:"workspace_id"`
-	Selection        selectionRecord `json:"selection,omitzero"`
-	Rules            *rulesRecord    `json:"rules,omitempty"`
-	Limits           *treeLimits     `json:"tree_limits,omitempty"`
-	Budget           *budgetRecord   `json:"budget,omitempty"`
-	SchedulerVersion int             `json:"scheduler_version,omitempty"`
-	WorktreeVersion  int             `json:"worktree_version,omitempty"`
+	RunID              string          `json:"run_id"`
+	InstanceID         string          `json:"instance_id"`
+	Workspace          string          `json:"workspace"`
+	WorkspaceID        string          `json:"workspace_id"`
+	Selection          selectionRecord `json:"selection,omitzero"`
+	Rules              *rulesRecord    `json:"rules,omitempty"`
+	Limits             *treeLimits     `json:"tree_limits,omitempty"`
+	Budget             *budgetRecord   `json:"budget,omitempty"`
+	SchedulerVersion   int             `json:"scheduler_version,omitempty"`
+	WorktreeVersion    int             `json:"worktree_version,omitempty"`
+	InteractionVersion int             `json:"interaction_version,omitempty"`
 }
 
 type outputRecord struct {
@@ -246,7 +250,7 @@ func (c *Core) syncTree(t *turnTree) (*treeState, error) {
 			if row.Seq == 1 && row.Type != runStarted {
 				return nil, errUnsupportedTree
 			}
-			record, err := decodeTreeRecord(row)
+			record, err := decodeVersionedTreeRecord(row, state.interactionVersion)
 			if err != nil {
 				return nil, commandError(errStorage, err)
 			}
@@ -289,15 +293,57 @@ func (c *Core) syncTree(t *turnTree) (*treeState, error) {
 }
 
 func decodeTreeRecord(row session.TreeEvent) (any, error) {
+	return decodeVersionedTreeRecord(row, 0)
+}
+
+type strictCost providerapi.Cost
+
+func (c *strictCost) UnmarshalJSON(raw []byte) error {
+	return decodeRecordFields(raw, nil, map[string]any{
+		"currency": &c.Currency, "micros": &c.Micros,
+	})
+}
+
+type strictUsage providerapi.Usage
+
+func (u *strictUsage) UnmarshalJSON(raw []byte) error {
+	var cost strictCost
+	err := decodeRecordFields(raw, nil, map[string]any{
+		"input_tokens": &u.InputTokens, "output_tokens": &u.OutputTokens, "total_tokens": &u.TotalTokens,
+		"cache_read_tokens": &u.CacheReadTokens, "cache_write_tokens": &u.CacheWriteTokens, "cost": &cost,
+	})
+	if err == nil {
+		u.Cost = providerapi.Cost(cost)
+	}
+	return err
+}
+
+type strictDriverEvent driver.Event
+
+func (e *strictDriverEvent) UnmarshalJSON(raw []byte) error {
+	var usage *strictUsage
+	err := decodeRecordFields(raw, map[string]any{"type": &e.Type}, map[string]any{
+		"task_id": &e.TaskID, "purpose": &e.Purpose, "text": &e.Text,
+		"tool": &e.Tool, "usage": &usage, "state": &e.State,
+	})
+	if err == nil && usage != nil {
+		u := providerapi.Usage(*usage)
+		e.Usage = &u
+	}
+	return err
+}
+
+func decodeVersionedTreeRecord(row session.TreeEvent, interactions int) (any, error) {
 	switch row.Type {
 	case runStarted:
 		var record startRecord
-		var version, worktrees *int
+		var version, worktrees, interactions *int
 		err := decodeRecordFields(row.Payload, map[string]any{
 			"run_id": &record.RunID, "instance_id": &record.InstanceID,
 			"workspace": &record.Workspace, "workspace_id": &record.WorkspaceID,
 		}, map[string]any{"selection": &record.Selection, "rules": &record.Rules, "tree_limits": &record.Limits,
-			"budget": &record.Budget, "scheduler_version": &version, "worktree_version": &worktrees})
+			"budget": &record.Budget, "scheduler_version": &version, "worktree_version": &worktrees,
+			"interaction_version": &interactions})
 		if err == nil && version != nil {
 			record.SchedulerVersion = *version
 			if *version != schedulerVersion {
@@ -308,6 +354,12 @@ func decodeTreeRecord(row session.TreeEvent) (any, error) {
 			record.WorktreeVersion = *worktrees
 			if *worktrees != worktreeVersion {
 				return nil, errors.New("unsupported committed worktree version")
+			}
+		}
+		if err == nil && interactions != nil {
+			record.InteractionVersion = *interactions
+			if *interactions != interactionVersion {
+				return nil, errors.New("unsupported committed interaction version")
 			}
 		}
 		return record, err
@@ -324,7 +376,11 @@ func decodeTreeRecord(row session.TreeEvent) (any, error) {
 		return record, err
 	case driverOutput:
 		var record outputRecord
-		err := decodeRecordFields(row.Payload, map[string]any{"run_id": &record.RunID, "event": &record.Event},
+		event := any(&record.Event)
+		if interactions != 0 {
+			event = (*strictDriverEvent)(&record.Event)
+		}
+		err := decodeRecordFields(row.Payload, map[string]any{"run_id": &record.RunID, "event": event},
 			map[string]any{"selection": &record.Selection, "rules": &record.Rules, "admission_seq": &record.AdmissionSeq})
 		return record, err
 	case taskState:
@@ -338,6 +394,16 @@ func decodeTreeRecord(row session.TreeEvent) (any, error) {
 		err := decodeRecordFields(row.Payload, map[string]any{
 			"run_id": &record.RunID, "task_id": &record.TaskID, "admission_seq": &record.Seq, "reason": &record.Reason,
 		}, nil)
+		return record, err
+	case interactionRequested:
+		var record interactionRequestRecord
+		err := decodeRecordFields(row.Payload, record.fields(), map[string]any{
+			"effects": &record.Effects, "option_count": &record.OptionCount, "multiple": &record.Multiple,
+		})
+		return record, err
+	case interactionAnswered:
+		var record interactionAnswerRecord
+		err := decodeRecordFields(row.Payload, record.fields(), map[string]any{"decision": &record.Decision})
 		return record, err
 	case rulesApplied:
 		var record rulesReceiptRecord
@@ -359,15 +425,25 @@ func (c *Core) commit(ctx context.Context, t *turnTree, typ string, record any) 
 	return c.commitWithConfirmation(ctx, c.cutoff, t, typ, record)
 }
 
-// Only Core's own preflight can say that AppendEvent was never called.
-var errAppendDeadline = fmt.Errorf("tree append did not start: %w", context.DeadlineExceeded)
+// A known uncommitted append can be handed off to a live ancestor.
+var errAppendDeadline = fmt.Errorf("tree append reached its deadline before committing: %w", context.DeadlineExceeded)
 
 func treeAppendContextError(ctx context.Context) error {
-	err := ctx.Err()
-	if err == context.DeadlineExceeded {
+	if cause := context.Cause(ctx); cause != nil {
+		if cause == context.DeadlineExceeded {
+			return errAppendDeadline
+		}
+		return cause
+	}
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
 		return errAppendDeadline
 	}
-	return err
+	return nil
+}
+
+func callAppendCanceled(ctx context.Context, err error) bool {
+	return !errors.Is(err, errStorage) && (errors.Is(err, context.Cause(ctx)) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))
 }
 
 func (c *Core) commitWithConfirmation(ctx, confirmation context.Context, t *turnTree, typ string, record any) error {
@@ -427,11 +503,11 @@ func (c *Core) commitTreeRecord(ctx context.Context, t *turnTree, typ string, re
 		if errors.Is(err, session.ErrInvalidTreeInput) {
 			return false, err
 		}
-		if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
-			if ctxErr == context.DeadlineExceeded && event.Seq == 0 {
-				return false, errAppendDeadline
+		if event.Seq == 0 {
+			if stopped := treeAppendContextError(ctx); stopped != nil && (errors.Is(err, stopped) || errors.Is(err, ctx.Err()) ||
+				errors.Is(stopped, context.DeadlineExceeded) && errors.Is(err, context.DeadlineExceeded)) {
+				return false, stopped
 			}
-			return false, ctxErr
 		}
 		return false, stop(err, false)
 	}
@@ -517,8 +593,13 @@ func (s *treeState) project(seq int64, record any, drivers map[string]registered
 			row.WorktreeVersion != 0 && (row.WorktreeVersion != worktreeVersion || row.SchedulerVersion == 0) {
 			return bad, errors.New("invalid committed worktree version")
 		}
+		if row.InteractionVersion == 0 && s.interactionVersion != 0 ||
+			row.InteractionVersion != 0 && (row.InteractionVersion != interactionVersion || row.WorktreeVersion != worktreeVersion) {
+			return bad, errors.New("invalid committed interaction version")
+		}
 		view.TreeState = []localipc.TreeNode{{TaskID: view.TreeID, State: rootState}}
 		view.PartialText = nil
+		view.Pending = nil
 	case taskAdmissionRecord:
 		if err := s.checkAdmission(row, drivers); err != nil {
 			return bad, err
@@ -532,6 +613,13 @@ func (s *treeState) project(seq int64, record any, drivers map[string]registered
 		if err := s.checkTaskCancel(row); err != nil {
 			return bad, err
 		}
+		view.Pending = removePending(view.Pending, func(p localipc.Pending) bool {
+			return s.inTaskScope(p.TaskID, row.TaskID)
+		})
+	case interactionRequestRecord:
+		return s.projectInteractionRequest(view, row)
+	case interactionAnswerRecord:
+		return s.projectInteractionAnswer(view, row)
 	case worktreeAllocationRecord:
 		if err := s.checkWorktreeAllocation(row); err != nil {
 			return bad, err
@@ -578,11 +666,13 @@ func (s *treeState) apply(view localipc.TreeView, record any) {
 		s.workspace = row.Workspace
 		s.workspaceID = row.WorkspaceID
 		s.active = row.RunID
+		s.instance = row.InstanceID
 		s.lastRun = row.RunID
 		s.runs[row.RunID] = running
 		s.selection = driver.Selection(row.Selection)
 		s.schedulerVersion = row.SchedulerVersion
 		s.worktreeVersion = row.WorktreeVersion
+		s.interactionVersion = row.InteractionVersion
 		s.recordedRules = row.Rules != nil
 		s.ruleStarts[row.RunID] = []turnRuleStart{{seq: view.Seq, taskID: view.TreeID, rules: row.Rules}}
 		s.nodes[view.TreeID] = taskNode{}
@@ -629,6 +719,7 @@ func (s *treeState) apply(view localipc.TreeView, record any) {
 		call := s.calls[row.TaskID]
 		if row.State == running {
 			call.started = true
+			call.interaction = localipc.Pending{}
 		}
 		call.children = row.Children
 		s.calls[row.TaskID] = call
@@ -636,6 +727,20 @@ func (s *treeState) apply(view localipc.TreeView, record any) {
 	case taskCancelRecord:
 		call := s.calls[row.TaskID]
 		call.cancelReason = row.Reason
+		s.calls[row.TaskID] = call
+		for id, call := range s.calls {
+			if call.interaction.ID != "" && s.inTaskScope(id, row.TaskID) {
+				call.interaction = localipc.Pending{}
+				s.calls[id] = call
+			}
+		}
+	case interactionRequestRecord:
+		call := s.calls[row.TaskID]
+		call.interaction, call.state = row.pending(), waiting
+		s.calls[row.TaskID] = call
+	case interactionAnswerRecord:
+		call := s.calls[row.TaskID]
+		call.state = queued
 		s.calls[row.TaskID] = call
 	case outputRecord:
 		if event := row.Event; s.nativeTaskStart(event) {
@@ -739,8 +844,9 @@ func (s *treeState) projectOutput(view localipc.TreeView, event driver.Event) lo
 	if event.Type == "delta" && event.Text != "" {
 		escapedLimit := 0
 		if s.limits.MaxTreeNodes > 1 && taskID != view.TreeID {
-			// Reserve room for root text, all node and text headers, and
-			// terminal state changes. Each child gets an encoded-text cap.
+			// The 128 KiB reserve covers 8 KiB of root text at 6x escape
+			// expansion, and up to 256 nodes, text headers and pending
+			// entries (286 bytes per node at their longest), plus framing.
 			escapedLimit = (localipc.MaxPayloadBytes - 128*1024) / (s.limits.MaxTreeNodes - 1)
 		}
 		view.PartialText = appendPartial(view.PartialText, taskID, event.Text, escapedLimit)

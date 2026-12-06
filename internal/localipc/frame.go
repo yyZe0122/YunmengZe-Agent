@@ -39,10 +39,10 @@ func ReadFrame(r io.Reader) (Frame, error) {
 	if _, err := io.ReadFull(r, header[:]); err != nil {
 		return nil, err
 	}
-	return readBody(r, header)
+	return readBody(r, header, decodeFrame)
 }
 
-func readBody(r io.Reader, header [frameHeaderSize]byte) (Frame, error) {
+func readBody(r io.Reader, header [frameHeaderSize]byte, decode func([]byte) (Frame, error)) (Frame, error) {
 	n := binary.BigEndian.Uint32(header[:])
 	if n == 0 || n > MaxPayloadBytes {
 		return nil, ErrFrameSize
@@ -51,7 +51,7 @@ func readBody(r io.Reader, header [frameHeaderSize]byte) (Frame, error) {
 	if _, err := io.ReadFull(r, body); err != nil {
 		return nil, partialFrameError(err)
 	}
-	return decodeFrame(body)
+	return decode(body)
 }
 
 func WriteFrame(w io.Writer, frame Frame) error {
@@ -199,6 +199,13 @@ func checkRequestParams(method string, params any) error {
 			}
 			return checkTurnRulesParams(p)
 		})
+	case GetInteraction:
+		return checkTypedRequestParams(params, func(p InteractionParams) error {
+			if err := checkFrameStrings(p.TreeID, p.TaskID, p.Kind, p.ID); err != nil {
+				return err
+			}
+			return checkTreeID(p.TreeID)
+		})
 	case methodStartTurn:
 		return checkTypedRequestParams(params, func(p StartTurnParams) error {
 			if err := p.ValidateTimeout(); err != nil {
@@ -291,6 +298,12 @@ func checkResultValue(value any) error {
 		if v != nil {
 			return checkResultValue(*v)
 		}
+	case InteractionResult:
+		return checkInteractionDetail(v.Interaction)
+	case *InteractionResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
 	default:
 		return fmt.Errorf("localipc: unsupported result value type %T", value)
 	}
@@ -323,6 +336,14 @@ func validatePayload(payload []byte) error {
 }
 
 func decodeFrame(payload []byte) (Frame, error) {
+	return decodeWireFrame(payload, false)
+}
+
+func decodeServerFrame(payload []byte) (Frame, error) {
+	return decodeWireFrame(payload, true)
+}
+
+func decodeWireFrame(payload []byte, deferInteractionParams bool) (Frame, error) {
 	if err := validatePayload(payload); err != nil {
 		return nil, err
 	}
@@ -340,7 +361,7 @@ func decodeFrame(payload []byte) (Frame, error) {
 	case "hello_ack":
 		return decodeHelloAck(fields)
 	case "request":
-		return decodeRequest(fields)
+		return decodeRequest(fields, deferInteractionParams)
 	case "result":
 		return decodeResult(fields)
 	case "error":

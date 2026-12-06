@@ -140,7 +140,7 @@ func (c *Core) chooseRoot(params localipc.StartTurnParams, workspace string, pre
 	}
 	selected, err = selected.Admit(adapter.capabilities, driver.Admission{
 		Ancestor: driver.AllEffects, Requested: requested,
-		NodeLimit: limit, Resume: resuming,
+		NodeLimit: limit, Resume: resuming, ApprovalBridge: c.bindInteractions != nil,
 	})
 	if err != nil {
 		return rootChoice{}, selectionFailure(err)

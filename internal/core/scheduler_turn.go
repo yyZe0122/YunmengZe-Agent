@@ -9,12 +9,11 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 )
 
-func (c *Core) startScheduled(r *turn, seq int64, at, deadline time.Time, handle driver.Handle, input, driverID string) {
+func (c *Core) startScheduled(r *turn, seq int64, at time.Time, budget budgetRecord, handle driver.Handle, input, driverID string) {
 	ready := make(chan struct{})
 	c.mu.Lock()
-	r.startedAt = at
 	r.calls = make(map[string]*scheduledCall)
-	root := c.newCallLocked(r, driver.ParentRef{TreeID: r.tree.id, RunID: r.id, TaskID: r.tree.id, Seq: seq}, nil, deadline)
+	root := c.newCallLocked(r, driver.ParentRef{TreeID: r.tree.id, RunID: r.id, TaskID: r.tree.id, Seq: seq}, nil, at, budget)
 	r.root, root.launched = root, true
 	c.turns[r] = struct{}{}
 	if c.closing {
@@ -77,7 +76,7 @@ func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, hand
 
 func (c *Core) turnOptions(call *scheduledCall) driver.TurnOptions {
 	r, t, ref := call.run, call.run.tree, call.ref
-	return driver.TurnOptions{
+	opts := driver.TurnOptions{
 		Emit: func(event driver.Event) { c.emit(call, event) },
 		TaskStarted: func(summary driver.RuleSummary) (driver.RuleReceipt, error) {
 			if !c.canExecute(call) {
@@ -106,6 +105,13 @@ func (c *Core) turnOptions(call *scheduledCall) driver.TurnOptions {
 				defer t.mu.Unlock()
 				if call.parent == nil && c.canExecute(call) && r.meter == nil {
 					r.meter = meter
+					if call.clock == nil && meter != nil {
+						if sample, ok := meter(call.ref); ok {
+							c.mu.Lock()
+							c.tightenMeterBudgetLocked(call, sample)
+							c.mu.Unlock()
+						}
+					}
 				}
 			},
 			Lookup: func(taskID string) (driver.Selection, bool) {
@@ -135,6 +141,10 @@ func (c *Core) turnOptions(call *scheduledCall) driver.TurnOptions {
 			},
 		},
 	}
+	if c.bindInteractions != nil {
+		c.bindInteractions(call, &opts)
+	}
+	return opts
 }
 
 func (c *Core) markRunning(call *scheduledCall) error {
@@ -161,6 +171,9 @@ func (c *Core) emit(call *scheduledCall, event driver.Event) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.state.calls[ref.TaskID].selection.Driver == driver.NativeID && privateQuestionEvent(event) {
+		record.Event.Text = ""
+	}
 	if t.state.checkTaskOutput(record) == nil {
 		_ = c.commitRunning(call, driverOutput, record)
 	}
@@ -193,7 +206,7 @@ func (c *Core) commitRunning(call *scheduledCall, typ string, record any) error 
 		return t.problem
 	}
 	err := c.commitWithConfirmation(call.ctx, call.cleanup, t, typ, record)
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if err == nil || callAppendCanceled(call.ctx, err) {
 		return err
 	}
 	if !errors.Is(err, errStorage) {
@@ -385,7 +398,7 @@ func (c *Core) dormantChildren(r *turn, parent *scheduledCall) []*scheduledCall 
 
 // An expired child can no longer start a write. A live ancestor can still
 // record its cancellation and actual retirement as part of scheduling the
-// rest of the tree. Only a deadline before AppendEvent permits this handoff.
+// rest of the tree. This handoff requires a known uncommitted append.
 func (c *Core) commitCleanup(call *scheduledCall, typ string, row any) (expired bool, err error) {
 	for owner := call; owner != nil; owner = owner.parent {
 		err = c.commitWithConfirmation(owner.cleanup, owner.cleanup, call.run.tree, typ, row)

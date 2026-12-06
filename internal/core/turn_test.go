@@ -91,7 +91,7 @@ func TestTurnReceiptLeaseCancelAndLateCallbacks(t *testing.T) {
 		}
 		first := <-calls
 		_ = a.Close()
-		b := connectTest(t, l)
+		b := versionedPeer(t, l, 4, "tree", localipc.HumanInteractions)
 		start := resultWire[localipc.StartTurnResult](t, callWire(t, b, "same", "start_turn", newParams), "same")
 		if first.request.SessionID != start.TreeID || !idPattern.MatchString(start.RunID) || start.RunID == start.TreeID || len(calls) != 0 {
 			t.Fatalf("first receipt %+v, Driver called with %+v, extra calls %d", start, first.request, len(calls))
@@ -118,7 +118,7 @@ func TestTurnReceiptLeaseCancelAndLateCallbacks(t *testing.T) {
 			{"answer_approval", localipc.ApprovalParams{TreeID: start.TreeID}},
 			{"answer_question", localipc.QuestionParams{TreeID: start.TreeID}},
 		} {
-			if got := callWire(t, b, cmd.name, cmd.name, cmd.params); got != (localipc.Error{RequestID: cmd.name, Code: "unsupported_command"}) {
+			if got := callWire(t, b, cmd.name, cmd.name, cmd.params); got != (localipc.Error{RequestID: cmd.name, Code: string(errInteractionNotPending)}) {
 				t.Fatalf("%s = %#v", cmd.name, got)
 			}
 		}

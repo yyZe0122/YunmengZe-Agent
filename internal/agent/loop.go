@@ -40,6 +40,9 @@ func (e *Engine) Run(ctx context.Context, id, input string, options RunOptions) 
 			return budget.sample(options.Tasks.Parent, call)
 		})
 	}
+	if options.Tasks.BindInteractionClock != nil {
+		options.Tasks.BindInteractionClock(budget.interactionClock(options.Tasks.Parent))
+	}
 	text, err := e.run(ctx, id, input, options, budget)
 	if options.Tasks.Cancel != nil {
 		budget.expire()

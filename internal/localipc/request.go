@@ -27,8 +27,8 @@ var tokenPattern = regexp.MustCompile("^[a-z][a-z0-9_.-]*$")
 // When encoding a Request, implemented methods require their corresponding
 // parameter struct or a non-nil pointer to it. Reserved and unknown methods
 // require a JSON object as json.RawMessage or a non-nil *json.RawMessage.
-// Decoding returns typed parameters, except for turn_rules (validated after
-// capability negotiation) and reserved or unknown methods (json.RawMessage).
+// Decoding returns typed parameters, except for queries validated after
+// capability negotiation and reserved or unknown methods (json.RawMessage).
 type Request struct {
 	InstanceID string `json:"instance_id"`
 	RequestID  string `json:"request_id"`
@@ -37,7 +37,7 @@ type Request struct {
 }
 
 // For encoding, Result.Value accepts Empty, StatusResult, StartTurnResult,
-// SubscribeResult, TurnRulesResult or non-nil pointers to those types.
+// SubscribeResult, TurnRulesResult, InteractionResult or non-nil pointers.
 type Result struct {
 	RequestID string `json:"request_id"`
 	Value     any    `json:"value"`
@@ -153,7 +153,7 @@ type DetailedError interface {
 	CommandDetail() string
 }
 
-func decodeRequest(o object) (Frame, error) {
+func decodeRequest(o object, deferInteractionParams bool) (Frame, error) {
 	var req Request
 	var raw json.RawMessage
 	if err := o.decode(map[string]any{
@@ -171,6 +171,10 @@ func decodeRequest(o object) (Frame, error) {
 	params, err := parseObject(raw)
 	if err != nil {
 		return nil, err
+	}
+	if deferInteractionParams && interactionMethod(req.Method) {
+		req.Params = params
+		return req, nil
 	}
 	req.Params, err = decodeParams(req.Method, params, raw)
 	if err != nil {
@@ -190,7 +194,7 @@ func decodeParams(method string, o object, raw json.RawMessage) (any, error) {
 			return nil, err
 		}
 		return p, checkTreeID(p.TreeID)
-	case TurnRules:
+	case TurnRules, GetInteraction:
 		return o, nil
 	case methodStartTurn:
 		var p StartTurnParams
@@ -215,7 +219,7 @@ func decodeParams(method string, o object, raw json.RawMessage) (any, error) {
 	case methodQuestion:
 		var p QuestionParams
 		err := o.decode(map[string]any{
-			"tree_id": &p.TreeID, "task_id": &p.TaskID, "question_id": &p.QuestionID, "answer": &p.Answer,
+			"tree_id": &p.TreeID, "task_id": &p.TaskID, "question_id": &p.QuestionID, "answer": (*answerText)(&p.Answer),
 		}, nil)
 		if err != nil {
 			return nil, err
@@ -297,6 +301,10 @@ func decodeResult(o object) (Frame, error) {
 	switch {
 	case len(value) == 0:
 		result.Value = Empty{}
+	case value["interaction"] != nil:
+		var detail InteractionResult
+		err = value.decode(map[string]any{"interaction": &detail.Interaction}, nil)
+		result.Value = detail
 	case value["state"] != nil:
 		var status StatusResult
 		err = value.decode(map[string]any{"state": &status.State}, nil)

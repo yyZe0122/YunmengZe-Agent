@@ -21,7 +21,16 @@ func NewTurnRunner(engine *agent.Engine) (driver.TurnRunner, error) {
 }
 
 func (r turnRunner) RunTurn(ctx context.Context, req driver.TurnRequest, opts driver.TurnOptions) (string, error) {
-	return r.run(ctx, req.SessionID, req.Input, agent.RunOptions{Emit: opts.Emit})
+	return r.run(ctx, req.SessionID, req.Input, agent.RunOptions{Emit: opts.Emit, Ask: nativeAsk(opts.Ask)})
+}
+
+func nativeAsk(ask func(context.Context, driver.Question) (string, error)) func(context.Context, agent.Question) (string, error) {
+	if ask == nil {
+		return nil
+	}
+	return func(ctx context.Context, q agent.Question) (string, error) {
+		return ask(ctx, driver.Question{Question: q.Question, Options: q.Options, Multiple: q.Multiple})
+	}
 }
 
 // Engine is the workspace-owned Native session and turn API.
@@ -72,7 +81,7 @@ func (h turnHandle) Ref() string { return h.selection.BackendRef }
 
 func (h turnHandle) RunTurn(ctx context.Context, input string, opts driver.TurnOptions) (string, error) {
 	return h.engine.Run(ctx, h.Ref(), input, agent.RunOptions{
-		Emit: opts.Emit, Selection: &h.selection, Tasks: opts.Tasks, Rules: &h.rules, RulesApplied: opts.RulesApplied,
+		Emit: opts.Emit, Ask: nativeAsk(opts.Ask), Selection: &h.selection, Tasks: opts.Tasks, Rules: &h.rules, RulesApplied: opts.RulesApplied,
 	})
 }
 

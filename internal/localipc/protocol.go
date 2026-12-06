@@ -11,10 +11,11 @@ import (
 
 const (
 	ProtocolMajor     = 1
-	ProtocolMinor     = 3
+	ProtocolMinor     = 4
 	TurnSelection     = "turn_selection"
 	TurnRules         = "turn_rules"
 	TurnDeadline      = "turn_deadline"
+	HumanInteractions = "human_interactions"
 	frameTimeout      = 5 * time.Second
 	maxControlReplies = 32
 )
@@ -44,6 +45,10 @@ func (h HelloAck) supportsTurnRules() bool {
 
 func (h HelloAck) supportsTurnDeadline() bool {
 	return h.Minor >= 3 && slices.Contains(h.Capabilities, TurnDeadline)
+}
+
+func (h HelloAck) supportsHumanInteractions() bool {
+	return h.Minor >= 4 && slices.Contains(h.Capabilities, HumanInteractions)
 }
 
 func (Hello) frameKind() string    { return "hello" }
@@ -134,6 +139,7 @@ type Server struct {
 	capabilities []string
 	host         Host
 	rules        turnRulesHost
+	interactions interactionHost
 	now          func() time.Time
 
 	writeMu sync.Mutex
@@ -156,6 +162,10 @@ func NewServer(instanceID string, capabilities []string, host Host) (*Server, er
 	if slices.Contains(capabilities, TurnRules) && !hasRules {
 		return nil, errors.New("localipc: turn_rules requires a rules query host")
 	}
+	interactions, hasInteractions := host.(interactionHost)
+	if slices.Contains(capabilities, HumanInteractions) && !hasInteractions {
+		return nil, errors.New("localipc: human_interactions requires an interaction query host")
+	}
 	// The host's advertised set must fit even when the peer offers all of it.
 	if _, err := EncodeFrame(HelloAck{
 		Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: capabilities, InstanceID: instanceID,
@@ -163,7 +173,7 @@ func NewServer(instanceID string, capabilities []string, host Host) (*Server, er
 		return nil, err
 	}
 	return &Server{
-		instanceID: instanceID, capabilities: capabilities, host: host, rules: rules, now: time.Now,
+		instanceID: instanceID, capabilities: capabilities, host: host, rules: rules, interactions: interactions, now: time.Now,
 		writes: make(map[string]*receipt),
 	}, nil
 }
@@ -180,7 +190,7 @@ func (c frameConn) readHandshake(deadline time.Time) (Frame, error) {
 	return ReadFrame(c.Conn)
 }
 
-func (c frameConn) readReady() (Frame, error) {
+func (c frameConn) readReady(decode func([]byte) (Frame, error)) (Frame, error) {
 	if err := c.SetReadDeadline(time.Time{}); err != nil {
 		return nil, err
 	}
@@ -194,7 +204,7 @@ func (c frameConn) readReady() (Frame, error) {
 	if _, err := io.ReadFull(c.Conn, header[1:]); err != nil {
 		return nil, partialFrameError(err)
 	}
-	return readBody(c.Conn, header)
+	return readBody(c.Conn, header, decode)
 }
 
 func (c frameConn) write(raw []byte, handshakeDeadline time.Time) error {
@@ -219,7 +229,7 @@ func (s *Server) Serve(conn net.Conn) error {
 	}
 	c := &serverConn{
 		server: s, wire: wire, selection: ack.supportsTurnSelection(), rules: ack.supportsTurnRules(),
-		deadline:      ack.supportsTurnDeadline(),
+		deadline: ack.supportsTurnDeadline(), interactions: ack.supportsHumanInteractions(),
 		subscriptions: make(map[string]*tree), requests: make(map[string]localReceipt),
 		wake: make(chan struct{}, 1), done: make(chan struct{}),
 	}
@@ -247,7 +257,7 @@ func (s *Server) handshake(wire frameConn) (HelloAck, error) {
 		}
 		ack.Capabilities = slices.DeleteFunc(ack.Capabilities, func(name string) bool {
 			return name == TurnSelection && ack.Minor < 1 || name == TurnRules && ack.Minor < 2 ||
-				name == TurnDeadline && ack.Minor < 3
+				name == TurnDeadline && ack.Minor < 3 || name == HumanInteractions && ack.Minor < 4
 		})
 		return ack, wire.write(fixedFrame(ack), deadline)
 	}
@@ -274,11 +284,12 @@ type outbound struct {
 }
 
 type serverConn struct {
-	server    *Server
-	wire      frameConn
-	selection bool
-	rules     bool
-	deadline  bool
+	server       *Server
+	wire         frameConn
+	selection    bool
+	rules        bool
+	deadline     bool
+	interactions bool
 
 	// Only the reader changes the connection's subscription and request maps.
 	subscriptions map[string]*tree
@@ -310,7 +321,7 @@ func (c *serverConn) serveReady() error {
 		c.writeLoop()
 	}()
 	for {
-		frame, err := c.wire.readReady()
+		frame, err := c.wire.readReady(decodeServerFrame)
 		if err != nil {
 			c.stop(err)
 			break
@@ -350,6 +361,10 @@ func (c *serverConn) dispatch(req Request) error {
 		c.reply(errorReply(req.RequestID, "instance_changed"))
 		return nil
 	}
+	if interactionMethod(req.Method) && !c.interactions {
+		c.reply(errorReply(req.RequestID, "unsupported_command"))
+		return nil
+	}
 	switch req.Method {
 	case methodPing:
 		c.reply(fixedFrame(Result{RequestID: req.RequestID, Value: Empty{}}))
@@ -361,10 +376,23 @@ func (c *serverConn) dispatch(req Request) error {
 			return nil
 		}
 		c.readCommand(req.RequestID, func() (any, error) { return c.server.rules.TurnRules(req.Params.(TurnRulesParams)) })
+	case GetInteraction:
+		params, err := decodeInteractionParams(req.Params.(object))
+		if err != nil {
+			return err
+		}
+		c.readCommand(req.RequestID, func() (any, error) { return c.server.interactions.GetInteraction(params) })
 	case methodStartTurn, methodCancelRun, methodApproval, methodQuestion:
 		if p, ok := req.Params.(StartTurnParams); ok && (p.hasSelection() && !c.selection || p.TimeoutMS != nil && !c.deadline) {
 			c.reply(errorReply(req.RequestID, "unsupported_command"))
 			return nil
+		}
+		if interactionMethod(req.Method) {
+			params, err := decodeParams(req.Method, req.Params.(object), nil)
+			if err != nil {
+				return err
+			}
+			req.Params = params
 		}
 		r, code := c.server.registerWrite(req)
 		if code != "" {
@@ -653,6 +681,9 @@ func (c *Client) Send(id, method string, params any) error {
 	if method == TurnRules && !c.ack.supportsTurnRules() {
 		return Error{RequestID: id, Code: "unsupported_command"}
 	}
+	if interactionMethod(method) && !c.ack.supportsHumanInteractions() {
+		return Error{RequestID: id, Code: "unsupported_command"}
+	}
 	if method == methodStartTurn {
 		if err := checkTypedRequestParams(params, func(p StartTurnParams) error {
 			if p.hasSelection() && !c.ack.supportsTurnSelection() || p.TimeoutMS != nil && !c.ack.supportsTurnDeadline() {
@@ -688,7 +719,7 @@ func (c *Client) Subscribe(id, treeID string, afterSeq int64) (*Cursor, error) {
 }
 
 func (c *Client) Read() (Frame, error) {
-	frame, err := c.wire.readReady()
+	frame, err := c.wire.readReady(decodeFrame)
 	if err == nil {
 		switch f := frame.(type) {
 		case Result, Snapshot, Event:

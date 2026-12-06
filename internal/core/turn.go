@@ -16,17 +16,15 @@ import (
 )
 
 type turn struct {
-	id              string
-	tree            *turnTree
-	workspace       string
-	workspaceID     string
-	engine          *workspace
-	startedAt       time.Time
-	meter           driver.BudgetMeter       // protected by turnTree.mu
-	timeAtAdmission map[string]time.Duration // protected by turnTree.mu
-	root            *scheduledCall           // protected by Core.mu
-	calls           map[string]*scheduledCall
-	cancellations   []*scheduledCall
+	id            string
+	tree          *turnTree
+	workspace     string
+	workspaceID   string
+	engine        *workspace
+	meter         driver.BudgetMeter // protected by turnTree.mu
+	root          *scheduledCall     // protected by Core.mu
+	calls         map[string]*scheduledCall
+	cancellations []*scheduledCall
 }
 
 func (c *Core) StartTurn(params localipc.StartTurnParams) (localipc.StartTurnResult, error) {
@@ -233,7 +231,7 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (localipc.StartTurnRes
 	started := startRecord{
 		RunID: r.id, InstanceID: c.instance, Workspace: r.workspace, WorkspaceID: r.workspaceID,
 		Selection: selectionRecord(selection), Rules: &rules, Limits: &limits, Budget: &budget, SchedulerVersion: schedulerVersion,
-		WorktreeVersion: worktreeVersion,
+		WorktreeVersion: worktreeVersion, InteractionVersion: interactionVersion,
 	}
 	at := time.Now()
 	appendCtx := c.life
@@ -257,10 +255,9 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (localipc.StartTurnRes
 		}
 		return noRun, commandError(errStorage, err)
 	}
-	r.timeAtAdmission = make(map[string]time.Duration)
 	r.engine = w
 	accepted = true
-	c.startScheduled(r, t.state.view.Seq, at, budget.Deadline, handle, params.Input, selection.Driver)
+	c.startScheduled(r, t.state.view.Seq, at, budget, handle, params.Input, selection.Driver)
 	handle = nil
 	return localipc.StartTurnResult{TreeID: treeID, RunID: r.id}, nil
 }
@@ -383,12 +380,4 @@ func (c *Core) lookupRun(params localipc.RunParams, cancel bool) (string, error)
 		}
 	}
 	return current, nil
-}
-
-func (c *Core) AnswerApproval(localipc.ApprovalParams) error {
-	return localipc.CommandError("unsupported_command")
-}
-
-func (c *Core) AnswerQuestion(localipc.QuestionParams) error {
-	return localipc.CommandError("unsupported_command")
 }

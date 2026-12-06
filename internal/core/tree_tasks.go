@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/session"
@@ -79,6 +80,7 @@ type taskCall struct {
 	started      bool
 	children     []int64
 	cancelReason cancelReason
+	interaction  localipc.Pending
 }
 
 func (s *treeState) checkTreeFit(limits treeLimits) error {
@@ -356,7 +358,7 @@ func (c *Core) admitLocked(t *turnTree, r *turn, parent ParentRef, req NodeSpec,
 			}
 		}
 	}
-	at, duration, remaining := r.sampleBudget(s, path)
+	at, remaining := c.sampleBudget(r, s, path)
 	if !deadline.IsZero() {
 		callLimit := remaining
 		callLimit.Deadline = deadline.UTC()
@@ -391,18 +393,17 @@ func (c *Core) admitLocked(t *turnTree, r *turn, parent ParentRef, req NodeSpec,
 		row.FirstDeadline = utcTime(budget.Deadline)
 	}
 	if err := c.commitWithConfirmation(owner.ctx, owner.cleanup, t, taskAdmitted, row); err != nil {
-		switch err {
-		case context.DeadlineExceeded, errAppendDeadline:
-			return none, selectionFailure(driver.TaskBudgetExceeded)
-		case context.Canceled:
+		if errors.Is(err, errStorage) {
 			return none, err
 		}
-		if errors.Is(err, errStorage) {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, driver.TaskBudgetExceeded) {
+			return none, selectionFailure(driver.TaskBudgetExceeded)
+		}
+		if callAppendCanceled(owner.ctx, err) {
 			return none, err
 		}
 		return none, commandError(errStorage, err)
 	}
-	r.timeAtAdmission[id] = duration
 	node := AdmittedNode{
 		ParentRef:    ParentRef{TreeID: t.id, RunID: r.id, TaskID: id, Seq: s.view.Seq},
 		ParentTaskID: parent.TaskID, Depth: depth, Lineage: append(path, id), Selection: selected, Budget: driver.TaskBudget(budget),
@@ -410,40 +411,41 @@ func (c *Core) admitLocked(t *turnTree, r *turn, parent ParentRef, req NodeSpec,
 		CreateMissingSession: op == "resume" && retained.retained.AdmissionSeq != 0 && !first.started,
 	}
 	c.mu.Lock()
-	c.newCallLocked(r, node.ParentRef, owner, budget.Deadline)
+	c.newCallLocked(r, node.ParentRef, owner, at, budget)
 	c.mu.Unlock()
 	return node, nil
 }
 
-func (r *turn) sampleBudget(s *treeState, path []string) (time.Time, time.Duration, budgetRecord) {
+func (c *Core) sampleBudget(r *turn, s *treeState, path []string) (time.Time, budgetRecord) {
 	rootID := path[0]
-	root := s.calls[rootID].budget
-	actual := root
 	at := time.Now()
-	actual.Duration = max(0, root.Duration-at.Sub(r.startedAt))
-	if r.meter != nil {
-		if sample, ok := r.meter(ParentRef{TreeID: rootID, RunID: r.id, TaskID: rootID, Seq: s.calls[rootID].seq}); ok {
-			at, actual = sample.At, root.intersect(budgetRecord(sample.Remaining))
-		}
-	}
-	duration := actual.Duration
-	for _, id := range path[1:] {
-		call := s.calls[id]
-		limit := call.budget
+	actual := s.calls[rootID].budget
+	for _, id := range path {
+		projected := s.calls[id]
+		limit := projected.budget
+		var sample driver.BudgetSample
+		var metered bool
 		if r.meter != nil {
-			if sample, ok := r.meter(ParentRef{TreeID: rootID, RunID: r.id, TaskID: id, Seq: call.seq}); ok {
-				if sample.At.After(at) {
-					at = sample.At
-				}
-				actual = actual.intersect(limit).intersect(budgetRecord(sample.Remaining))
-				continue
-			}
+			sample, metered = r.meter(ParentRef{TreeID: rootID, RunID: r.id, TaskID: id, Seq: projected.seq})
 		}
-		// For calls without their own meter, use the shared active clock.
-		limit.Duration = max(0, limit.Duration-max(0, r.timeAtAdmission[id]-duration))
+		if metered && sample.At.After(at) {
+			at = sample.At
+		}
+		c.mu.Lock()
+		call := r.calls[id]
+		if !metered {
+			limit.Duration = call.remainingDuration(at)
+		} else {
+			if call.clock == nil {
+				c.tightenMeterBudgetLocked(call, sample)
+				sample.Remaining.Duration = call.remainingDuration(at)
+			}
+			limit = limit.intersect(budgetRecord(sample.Remaining))
+		}
+		c.mu.Unlock()
 		actual = actual.intersect(limit)
 	}
-	return at, duration, actual
+	return at, actual
 }
 
 func (c *Core) chooseChild(req NodeSpec, parent driver.Selection, first taskNode, id string, atLimit, isolated bool) (driver.Selection, error) {
@@ -509,6 +511,6 @@ func (c *Core) chooseChild(req NodeSpec, parent driver.Selection, first taskNode
 	}
 	selected.BackendRef = id
 	return selected.Admit(adapter.capabilities, driver.Admission{
-		Ancestor: ancestor, Requested: requested, Resume: req.TaskID != "",
+		Ancestor: ancestor, Requested: requested, Resume: req.TaskID != "", ApprovalBridge: c.bindInteractions != nil,
 	})
 }

@@ -161,6 +161,9 @@ func (e *Engine) runHostedTask(ctx, parentCtx context.Context, parent session.Se
 	defer finish()
 	defer observeTaskCancellation(ctx, turn.Tasks)()
 	defer func() { err = runContextError(ctx, err) }()
+	if turn.Tasks.BindInteractionClock != nil {
+		turn.Tasks.BindInteractionClock(budget.interactionClock(node.ParentRef))
+	}
 	if err := runExpiry(ctx); err != nil {
 		return "", err
 	}
@@ -205,7 +208,11 @@ func (e *Engine) runHostedTask(ctx, parentCtx context.Context, parent session.Se
 		taskWorkspace: workspace, worktree: root,
 		taskStart: func() (driver.RuleReceipt, error) { return turn.TaskStarted(rules.Summary()) },
 	}
-	if parentOptions.Ask != nil {
+	if turn.Ask != nil {
+		options.Ask = func(ctx context.Context, q Question) (string, error) {
+			return turn.Ask(ctx, driver.Question{Question: q.Question, Options: q.Options, Multiple: q.Multiple})
+		}
+	} else if parentOptions.Ask != nil {
 		options.Ask = func(ctx context.Context, q Question) (string, error) {
 			if q.TaskID == "" {
 				q.TaskID = node.TaskID

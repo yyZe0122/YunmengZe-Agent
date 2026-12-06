@@ -423,6 +423,7 @@ func TestDriverCapabilityRejectionsBeforeBackendLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = c.Close() })
+	c.bindInteractions = nil
 	for _, tc := range []struct {
 		p    localipc.StartTurnParams
 		code localipc.CommandError

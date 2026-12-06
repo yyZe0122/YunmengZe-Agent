@@ -22,13 +22,20 @@ type scheduledCall struct {
 	deadline *time.Timer
 	done     chan struct{}
 	settle   func(driver.TaskResult) // protected by turnTree.mu
+	wait     *interactionWait        // writes hold both locks; either lock allows reads
+	clock    driver.InteractionClock // protected by turnTree.mu
 
-	resume   chan struct{}
-	held     bool
-	launched bool
-	sealed   bool
-	retired  bool
-	reason   cancelReason
+	resume            chan struct{}
+	grantedAt         time.Time
+	meterDeadline     time.Time
+	effectiveDeadline time.Time
+	pausedDuration    time.Duration
+	pausedForHuman    bool
+	held              bool
+	launched          bool
+	sealed            bool
+	retired           bool
+	reason            cancelReason
 }
 
 type slotGrant struct {
@@ -92,34 +99,100 @@ func (ctx *callCleanup) tightenLocked(deadline time.Time) {
 	}
 }
 
-func (c *Core) newCallLocked(r *turn, ref driver.ParentRef, parent *scheduledCall, deadline time.Time) *scheduledCall {
+func (c *Core) newCallLocked(r *turn, ref driver.ParentRef, parent *scheduledCall, at time.Time, budget budgetRecord) *scheduledCall {
 	base, cancel := context.WithCancelCause(context.Background())
 	call := &scheduledCall{
-		run: r, ref: ref, parent: parent, ctx: &workContext{Context: base, deadline: deadline}, cancel: cancel,
+		run: r, ref: ref, parent: parent, ctx: &workContext{Context: base, deadline: budget.Deadline}, cancel: cancel,
 		cleanup: &callCleanup{core: c, done: make(chan struct{})}, done: make(chan struct{}),
+		effectiveDeadline: at.Add(budget.Duration),
 	}
 	r.calls[ref.TaskID] = call
 	if parent != nil && parent.reason != "" {
 		call.reason = cancelSubtree
 		call.cleanup.tightenLocked(parent.cleanup.deadline)
 		cancel(context.Cause(parent.ctx))
-	} else if !deadline.IsZero() {
-		call.deadline = time.AfterFunc(time.Until(deadline), func() {
+	} else {
+		c.armCallDeadlineLocked(call)
+	}
+	return call
+}
+
+func (call *scheduledCall) wallDeadline() time.Time {
+	wall := call.ctx.deadline
+	if !call.meterDeadline.IsZero() && (wall.IsZero() || call.meterDeadline.Before(wall)) {
+		wall = call.meterDeadline
+	}
+	if w := call.wait; w != nil && !w.deadline.IsZero() && (wall.IsZero() || w.deadline.Before(wall)) {
+		wall = w.deadline
+	}
+	return wall
+}
+
+func (call *scheduledCall) nextDeadline() time.Time {
+	wall, effective := call.wallDeadline(), call.effectiveDeadline
+	if !effective.IsZero() && (wall.IsZero() || effective.Before(wall)) {
+		return effective
+	}
+	return wall
+}
+
+func (call *scheduledCall) remainingDuration(at time.Time) time.Duration {
+	if call.effectiveDeadline.IsZero() {
+		return call.pausedDuration
+	}
+	return max(0, call.effectiveDeadline.Sub(at))
+}
+
+// A legacy meter can narrow the active clock before the first human wait and
+// always constrains the call's absolute wall deadline.
+func (c *Core) tightenMeterBudgetLocked(call *scheduledCall, sample driver.BudgetSample) {
+	changed := false
+	if !sample.Remaining.Deadline.IsZero() && (call.meterDeadline.IsZero() || sample.Remaining.Deadline.Before(call.meterDeadline)) {
+		call.meterDeadline = sample.Remaining.Deadline
+		changed = true
+	}
+	if !call.pausedForHuman {
+		at := sample.At
+		if at.IsZero() {
+			at = time.Now()
+		}
+		if deadline := at.Add(sample.Remaining.Duration); call.effectiveDeadline.IsZero() || deadline.Before(call.effectiveDeadline) {
+			call.effectiveDeadline = deadline
+			changed = true
+		}
+	}
+	if changed {
+		c.armCallDeadlineLocked(call)
+	}
+}
+
+func (c *Core) armCallDeadlineLocked(call *scheduledCall) {
+	if at := call.nextDeadline(); at.IsZero() {
+		if call.deadline != nil {
+			call.deadline.Stop()
+		}
+	} else if call.deadline != nil {
+		call.deadline.Reset(time.Until(at))
+	} else {
+		call.deadline = time.AfterFunc(time.Until(at), func() {
 			c.mu.Lock()
 			defer c.mu.Unlock()
 			c.expireCallLocked(call, time.Now())
 			c.grantSlotsLocked()
 		})
 	}
-	return call
 }
 
 func (c *Core) expireCallLocked(call *scheduledCall, now time.Time) {
 	if call.parent != nil {
 		c.expireCallLocked(call.parent, now)
 	}
-	if deadline := call.ctx.deadline; !call.retired && call.reason == "" && !deadline.IsZero() && !deadline.After(now) {
-		c.cancelCallLocked(call, cancelDeadline, driver.Cancellation{At: deadline, Cause: context.DeadlineExceeded})
+	if deadline := call.nextDeadline(); !call.retired && call.reason == "" && !deadline.IsZero() && !deadline.After(now) {
+		if deadline.Equal(call.wallDeadline()) {
+			c.cancelCallLocked(call, cancelDeadline, driver.Cancellation{At: deadline, Cause: context.DeadlineExceeded})
+		} else {
+			c.cancelCallLocked(call, cancelFailure, driver.Cancellation{At: deadline, Cause: driver.TaskBudgetExceeded})
+		}
 	}
 }
 
@@ -142,8 +215,11 @@ func (c *Core) cancelCallLocked(call *scheduledCall, reason cancelReason, signal
 			continue
 		}
 		local := signal
-		if deadline := member.ctx.deadline; !deadline.IsZero() && deadline.Before(signal.At) {
-			local = driver.Cancellation{At: deadline, Cause: context.DeadlineExceeded}
+		if deadline := member.nextDeadline(); !deadline.IsZero() && deadline.Before(signal.At) {
+			local = driver.Cancellation{At: deadline, Cause: driver.TaskBudgetExceeded}
+			if deadline.Equal(member.wallDeadline()) {
+				local.Cause = context.DeadlineExceeded
+			}
 		}
 		member.cleanup.tightenLocked(local.At.Add(closeGrace))
 		if !member.sealed && member.reason == "" {
@@ -171,10 +247,14 @@ func (c *Core) cancelCallLocked(call *scheduledCall, reason cancelReason, signal
 }
 
 func (c *Core) allowedLocked(call *scheduledCall) bool {
-	if c.closing || call.sealed || call.reason != "" {
+	return c.allowedAtLocked(call, time.Now())
+}
+
+func (c *Core) allowedAtLocked(call *scheduledCall, at time.Time) bool {
+	if c.closing || call.retired || call.sealed || call.reason != "" {
 		return false
 	}
-	c.expireCallLocked(call, time.Now())
+	c.expireCallLocked(call, at)
 	return call.reason == ""
 }
 
@@ -183,8 +263,16 @@ func (c *Core) grantSlotsLocked() {
 		entry := c.ready[0]
 		c.ready[0] = slotGrant{}
 		c.ready = c.ready[1:]
-		if c.allowedLocked(entry.call) {
-			entry.call.held = true
+		call := entry.call
+		at := time.Now()
+		if c.allowedAtLocked(call, at) {
+			call.held, call.grantedAt = true, at
+			if call.wait != nil {
+				// Cover the running append while the driver's own clock is paused.
+				call.effectiveDeadline = at.Add(call.pausedDuration)
+				call.pausedDuration = 0
+				c.armCallDeadlineLocked(call)
+			}
 			c.slots++
 			close(entry.ready)
 		}
@@ -269,16 +357,17 @@ func (c *Core) CancelSubtree(ref driver.ParentRef) error {
 const errTeardownDeadline = localipc.CommandError("deadline_exceeded")
 
 func (c *Core) runningCommand(t *turnTree, id string, cancel bool) (bool, error) {
-	r := t.lease.Load()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	r := t.lease.Load()
 	if r == nil || r.id != id || r.root == nil || r.root.retired {
 		return false, nil
 	}
 	if cancel {
-		if r.root.sealed {
-			return false, nil
+		if r.root.sealed && r.root.reason == "" {
+			return false, nil // A natural terminal write still determines the result.
 		}
+		// A sealed cancellation still owns teardown until the lease is released.
 		now := time.Now()
 		c.expireCallLocked(r.root, now)
 		c.cancelCallLocked(r.root, cancelRun, driver.Cancellation{At: now, Cause: context.Canceled})

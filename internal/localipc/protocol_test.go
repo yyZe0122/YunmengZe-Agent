@@ -51,6 +51,15 @@ func (h *fakeHost) AnswerQuestion(QuestionParams) error {
 	return nil
 }
 
+func (h *fakeHost) GetInteraction(p InteractionParams) (InteractionResult, error) {
+	h.calls.Add(1)
+	return InteractionResult{Interaction: InteractionDetail{
+		InteractionParams: p, RunID: testInstance,
+		Lineage:  []LineageEntry{{TaskID: p.TreeID, AdmissionSeq: 1}},
+		Question: strings.Repeat("题<\t", 350), Multiple: new(false),
+	}}, nil
+}
+
 func testServer(t *testing.T, host Host, caps ...string) *Server {
 	t.Helper()
 	s, err := NewServer(testInstance, caps, host)
@@ -311,9 +320,12 @@ func (c *byteCountingConn) Write(data []byte) (int, error) {
 
 func TestClientSendRejectsInvalidUTF8WithoutReachingHost(t *testing.T) {
 	host := &fakeHost{}
-	peer, _ := startPeer(t, testServer(t, host), nil)
+	peer, _ := startPeer(t, testServer(t, host, HumanInteractions), nil)
 	wire := &byteCountingConn{Conn: peer}
-	client := connectClient(t, wire)
+	client, err := NewClient(wire, Hello{Major: 1, Minor: 4, Capabilities: []string{HumanInteractions}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	baseline := wire.written
 	for _, tc := range []struct {
 		method string

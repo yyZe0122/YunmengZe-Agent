@@ -44,6 +44,10 @@ type BudgetSample struct {
 // BudgetMeter samples an active call. A false result means it has no separate meter.
 type BudgetMeter func(ParentRef) (BudgetSample, bool)
 
+// InteractionClock freezes or resumes one admission's effective duration at
+// the time the host yields or grants its slot. Absolute deadlines still apply.
+type InteractionClock func(call ParentRef, at time.Time, pause bool) error
+
 type AdmittedNode struct {
 	ParentRef
 	ParentTaskID         string

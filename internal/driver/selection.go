@@ -96,11 +96,12 @@ const (
 )
 
 type Admission struct {
-	Ancestor     Permission
-	Requested    Permission
-	NodeLimit    *Permission
-	ExplicitMode bool
-	Resume       bool
+	Ancestor       Permission
+	Requested      Permission
+	NodeLimit      *Permission
+	ExplicitMode   bool
+	Resume         bool
+	ApprovalBridge bool
 }
 
 // Admit applies the same mode and permission rules to a root or a leaf.
@@ -130,7 +131,7 @@ func (s Selection) Admit(c Capabilities, a Admission) (Selection, error) {
 	if s.Permission != ancestor&wanted || !slices.Contains(c.Modes, s.Mode) {
 		return Selection{}, PermissionUnsupported
 	}
-	if c.NeedsApprovalBridge {
+	if c.NeedsApprovalBridge && !a.ApprovalBridge {
 		return Selection{}, ApprovalUnavailable
 	}
 	if a.Resume && !c.NativeResume {

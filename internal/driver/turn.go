@@ -22,10 +22,32 @@ type TurnRequest struct {
 }
 
 type TurnOptions struct {
-	Emit         func(Event)
+	Emit func(Event)
+	// Approve returns the decision for the operation that made this request.
+	Approve func(context.Context, ApprovalRequest) (ApprovalDecision, error)
+	// Ask returns the response to this invocation's question.
+	Ask          func(context.Context, Question) (string, error)
 	Tasks        TaskHooks
 	RulesApplied RuleReceipt
 	TaskStarted  func(RuleSummary) (RuleReceipt, error)
+}
+
+type ApprovalRequest struct {
+	Effects Permission
+	Summary string
+}
+
+type ApprovalDecision string
+
+const (
+	Allow ApprovalDecision = "allow"
+	Deny  ApprovalDecision = "deny"
+)
+
+type Question struct {
+	Question string
+	Options  []string
+	Multiple bool
 }
 
 type TurnRunner interface {
@@ -55,8 +77,9 @@ type Handle interface {
 
 // TaskHooks are bound to one invocation, including each resumed child.
 type TaskHooks struct {
-	Parent    ParentRef
-	BindMeter func(BudgetMeter)
+	Parent               ParentRef
+	BindMeter            func(BudgetMeter)
+	BindInteractionClock func(InteractionClock)
 	// Lookup verifies ownership for the active parent. An owned legacy Native
 	// child may have a zero Selection if its history predates selections.
 	Lookup   func(taskID string) (Selection, bool)

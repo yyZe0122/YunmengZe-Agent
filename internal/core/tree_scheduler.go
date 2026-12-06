@@ -145,7 +145,7 @@ func (s *treeState) projectRunFinish(view localipc.TreeView, state string) (loca
 }
 
 func (s *treeState) validTaskTerminal(id, state string) bool {
-	if s.liveChildren(id) {
+	if s.liveChildren(id) || s.calls[id].interaction.ID != "" {
 		return false
 	}
 	switch s.calls[id].cancelReason {
@@ -189,6 +189,9 @@ func (s *treeState) checkScheduledOutput(row outputRecord) error {
 	}
 	if call.state != running || row.Selection != (selectionRecord{}) {
 		return errors.New("output requires a running call")
+	}
+	if s.interactionVersion != 0 && call.selection.Driver == driver.NativeID && privateQuestionEvent(event) && event.Text != "" {
+		return errors.New("question tool event contains private text")
 	}
 	return nil
 }

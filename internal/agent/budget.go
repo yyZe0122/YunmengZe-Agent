@@ -24,6 +24,7 @@ type runBudget struct {
 	timeLeft      time.Duration
 	deadline      time.Time
 	waiters       int
+	rootPaused    bool
 	stopCause     error
 	timer         *time.Timer
 	cancel        context.CancelCauseFunc
@@ -133,10 +134,61 @@ func (q *taskQuota) pathExpiry(at time.Time) error {
 }
 
 func (b *runBudget) remainingTime(at time.Time) time.Duration {
-	if b.waiters > 0 {
+	if b.waiters > 0 || b.rootPaused {
 		return b.timeLeft
 	}
 	return max(0, b.deadline.Sub(at))
+}
+
+// The host's synchronous wait freezes just this invocation's clock. Both
+// path checks and clock updates run under the same lock as step claims.
+func (b *runBudget) interactionClock(bound driver.ParentRef) driver.InteractionClock {
+	return func(call driver.ParentRef, at time.Time, pause bool) error {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if call != bound {
+			return driver.TaskParentMismatch
+		}
+		now := time.Now()
+		b.expireIfDue(now)
+		if b.stopCause != nil {
+			return b.stopCause
+		}
+		if call.TaskID == call.TreeID {
+			if pause {
+				b.pauseRoot(at)
+			} else {
+				b.resumeRoot(at)
+				b.expireIfDue(now)
+			}
+			return b.stopCause
+		}
+		q, found := b.tasks[call]
+		if !found {
+			return driver.TaskParentMismatch
+		}
+		if err := q.pathExpiry(now); err != nil {
+			return err
+		}
+		if pause {
+			q.pause(at)
+		} else {
+			q.resume(at)
+		}
+		return q.pathExpiry(now)
+	}
+}
+
+func (b *runBudget) pauseRoot(at time.Time) {
+	b.timeLeft = b.remainingTime(at)
+	b.rootPaused = true
+	b.timer.Stop()
+}
+
+func (b *runBudget) resumeRoot(at time.Time) {
+	b.rootPaused = false
+	b.deadline = at.Add(b.timeLeft)
+	b.timer.Reset(time.Until(b.deadline))
 }
 
 func (b *runBudget) remaining() driver.BudgetSample {
@@ -245,8 +297,7 @@ func (b *runBudget) pause(ctx context.Context) error {
 		return err
 	}
 	if b.waiters == 0 {
-		b.timeLeft = b.deadline.Sub(now)
-		b.timer.Stop()
+		b.pauseRoot(now)
 		for _, quota := range b.tasks {
 			quota.pause(now)
 		}
@@ -261,8 +312,7 @@ func (b *runBudget) resume() {
 	b.waiters--
 	if b.waiters == 0 && b.stopCause == nil {
 		now := time.Now()
-		b.deadline = now.Add(b.timeLeft)
-		b.timer.Reset(b.timeLeft)
+		b.resumeRoot(now)
 		for _, quota := range b.tasks {
 			quota.resume(now)
 		}
@@ -277,7 +327,7 @@ func (b *runBudget) expire() {
 
 // A callback from before a pause can arrive after resume. Check the current deadline.
 func (b *runBudget) expireIfDue(now time.Time) {
-	if b.stopCause != nil || b.waiters > 0 || now.Before(b.deadline) {
+	if b.stopCause != nil || b.waiters > 0 || b.rootPaused || now.Before(b.deadline) {
 		return
 	}
 	b.timer.Stop()

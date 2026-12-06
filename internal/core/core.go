@@ -25,17 +25,18 @@ const errClosing = localipc.CommandError("core_closing")
 
 // Core owns one listening generation. The caller closes it on process shutdown.
 type Core struct {
-	endpoint endpoint.Endpoint
-	listener net.Listener
-	instance string
-	server   *localipc.Server
-	log      treeLog
-	factory  engineFactory
-	drivers  map[string]registeredDriver
-	idleFor  time.Duration
-	life     context.Context
-	cancel   context.CancelFunc
-	cutoff   *shutdownCutoff
+	endpoint         endpoint.Endpoint
+	listener         net.Listener
+	instance         string
+	server           *localipc.Server
+	log              treeLog
+	factory          engineFactory
+	drivers          map[string]registeredDriver
+	idleFor          time.Duration
+	life             context.Context
+	cancel           context.CancelFunc
+	cutoff           *shutdownCutoff
+	bindInteractions func(*scheduledCall, *driver.TurnOptions)
 
 	mu          sync.Mutex
 	closing     bool
@@ -135,7 +136,8 @@ func start(ctx context.Context, configDir string, options startOptions) (*Core, 
 		turns:         make(map[*turn]struct{}),
 		worktreeTests: options.worktreeTests,
 	}
-	c.server, err = localipc.NewServer(c.instance, []string{"tree", localipc.TurnSelection, localipc.TurnRules, localipc.TurnDeadline}, c)
+	c.bindInteractions = c.interactionOptions
+	c.server, err = localipc.NewServer(c.instance, []string{"tree", localipc.TurnSelection, localipc.TurnRules, localipc.TurnDeadline, localipc.HumanInteractions}, c)
 	if err != nil {
 		_ = listener.Close()
 		return nil, err

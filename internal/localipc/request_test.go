@@ -259,9 +259,9 @@ func TestRequestIdentifiersAndReservedMethods(t *testing.T) {
 		}
 	}
 	host := &fakeHost{}
-	server := testServer(t, host, "spawn_task")
+	server := testServer(t, host, "spawn_task", HumanInteractions)
 	peer, _ := startPeer(t, server, nil)
-	client, err := NewClient(peer, Hello{Major: 1, Capabilities: []string{"spawn_task"}})
+	client, err := NewClient(peer, Hello{Major: 1, Minor: 4, Capabilities: []string{"spawn_task", HumanInteractions}})
 	if err != nil {
 		t.Fatal(err)
 	}
