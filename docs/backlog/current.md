@@ -6,10 +6,10 @@
 
 | 范围 | 待实现 |
 | --- | --- |
-| Core 客户端接入 | 将 CLI、TUI 与桌面端接入本机线协议，支持按需启动 Core、订阅并接管活动轮次和处理审批。 |
+| Core 客户端接入 | 将 CLI、TUI 与桌面端接入本机线协议，支持按需启动 Core、订阅并接管活动轮次，通过已实现的 [IPC 1.4 人工交互能力](../wiki/architecture.md#本机-ipc-线协议) 查看和应答待项。 |
 | 运行规则与实例 | 按实例隔离官方 Agent 的认证目录和环境变量，并通过各官方 Agent 支持的入口投递本轮规则。 |
-| 官方 Agent Driver | 接入 Codex、Claude 和 ACP，透传原生审批，并验证各 Driver 声明的严格 `plan` 能力。 |
-| Windows 桌面端 | 用 Tauri 2 提供桌面薄壳，通过本机 IPC 查看活动轮次并处理审批。桌面端与 TUI 可接管同一轮次。 |
+| 官方 Agent Driver | 接入 Codex、Claude 和 ACP，将原生审批映射到 Core 账本，并验证各 Driver 声明的严格 `plan` 能力。 |
+| Windows 桌面端 | 用 Tauri 2 提供桌面薄壳，通过本机 IPC 查看活动轮次并应答人工待项。桌面端与 TUI 可接管同一轮次。 |
 
 迁移到 Core 时沿用现有 CLI 输出与会话交互契约。CLI 拆分、超时与退出码及 TUI 会话分页可独立评估，暂缓项的行为变更仍需逐项确认。
 

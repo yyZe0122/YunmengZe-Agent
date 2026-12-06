@@ -102,7 +102,7 @@ StarsCode applies up to eight levels of `AGENTS.md` rules, first under `<config>
 
 The model gets a bounded list of skill IDs and descriptions and can load skill bodies on demand. Runtime rules and `chat.commands` templates remain available when file skills are off. See [rules, skills and templates](docs/wiki/skills.md).
 
-Each submission shares a budget of 32 model requests and 30 minutes of active time with its child tasks. Waiting for TUI answers pauses the time budget. The run also stops after three identical tool batches or three repetitions of an alternating pair. Configure these limits under [chat](docs/wiki/configuration.md#chat).
+Each submission shares a budget of 32 model requests and 30 minutes of active time with its child tasks. The in-process TUI pauses its shared time budget while a question is pending. The run also stops after three identical tool batches or three repetitions of an alternating pair. Configure these limits under [chat](docs/wiki/configuration.md#chat).
 
 The first root turn with recorded limits fixes `chat.task.max_depth` (default `5`, `0` for root only) and `chat.task.max_tree_nodes` (default `128` distinct nodes across turns, including the root) for the Core tree. Core checks these limits, ancestor permissions, remaining steps and active time, and inherited deadlines in one atomic admission. [Core task tree admission](docs/wiki/architecture.md#core-任务树准入)
 
@@ -132,7 +132,7 @@ Declare custom task roles such as `reviewer` in the optional top-level `roles` a
 
 | Mode | Behavior |
 | --- | --- |
-| `agent` — default | Executes tools with your current OS account's access, including file changes and shell commands, without approval prompts. |
+| `agent` — default | Runs Native tools directly with your current OS account's access, including file changes and shell commands. |
 | `plan` | Allows inspection, search and discussion. The tool registry blocks file changes, shell and MCP. |
 
 `read` streams UTF-8 pages with a 16 KiB JSON cap. A default read scans files up to 8 MiB to record a full SHA-256. Use `page_only: true` for a fast page or start with `offset_bytes: 0` and follow `next_offset_bytes` to page through large files.
@@ -156,7 +156,9 @@ Double-click `docs/wiki/index.html` to read the wiki offline, or run `start-wiki
 
 The internal `session.History` reads v1 sessions and lets the caller resume a legacy root by creating one v2 branch at a verified log boundary. `session.TreeLog` stores v2 events on disk or in memory with sequence-checked appends and paged snapshots. The CLI and TUI still use the v1 Store. [Session storage](docs/wiki/database.md#v1-历史与续写分支)
 
-Local IPC 1.3 uses bounded JSON frames, version negotiation, idempotent commands and resumable tree subscriptions. A connection that negotiates `turn_deadline` can set a server-side wall-clock deadline with the optional `start_turn.timeout_ms` (1–86,400,000 ms). `turn_rules` allows paged queries of committed rule summaries and delivery states. [Local IPC protocol](docs/wiki/architecture.md#本机-ipc-线协议)
+Local IPC 1.4 uses bounded JSON frames, version negotiation, idempotent commands and resumable tree subscriptions. A connection that negotiates `turn_deadline` can set a server-side wall-clock deadline with the optional `start_turn.timeout_ms` (1–86,400,000 ms). `turn_rules` allows paged queries of committed rule summaries and delivery states. [Local IPC protocol](docs/wiki/architecture.md#本机-ipc-线协议)
+
+Core keeps pending approvals (`approval`) and Native `ask_user` questions (`question`) in one ledger with the full `lineage` from the root to the requesting call. Clients that negotiate `human_interactions` can take over a pending item by fetching it with `get_interaction` and replying with `answer_approval` or `answer_question`. Core consumes each item atomically at most once. Once Core confirms the request, the calling task yields its slot and pauses its own active-time budget until it regains a slot to receive the reply. Running siblings keep counting active time, and server-side deadlines continue to run on wall time. [Core human interactions](docs/wiki/architecture.md#core-人工交互)
 
 `internal/core` hosts Native turns over local IPC. Core resolves the turn selection and checks the effective tool permissions against the Driver's capabilities before opening or resuming a backend session. It opens one Engine per workspace directory on demand and holds one run lease per tree. Committed tree events advance the subscription cursor, while Native conversation history lives under `platform/v2/native-sessions/`. Core withdraws its endpoint after 60 seconds without activity and uses one three-second deadline for shutdown. [Core lifecycle](docs/wiki/architecture.md#core-生命周期)
 

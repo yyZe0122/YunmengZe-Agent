@@ -2,7 +2,7 @@
 
 `Registry.Definitions` 和 `Registry.Execute` 共用同一权限判定。有效掩码的 `FileWrite` 控制 `write` 和 `edit`，`Shell` 控制 `shell`，`MCP` 控制 `mcp_*` 的列举和调用，`Task` 控制 `task`。缺少对应位的工具从列表中滤除，直接调用也会在处理器执行前被拒绝，包括 MCP 建连和连接复用。`plan` 禁用前三类效果。[工具注册表](../../internal/tools/registry.go)
 
-工具调用的外层超时为 10 分钟，`ask_user` 直接继承调用的取消与截止时间。文本结果最多 64000 字节，普通 JSON 超限时保留首尾并包裹 `truncated: true`。必填、未知字段和 null 在执行前校验。
+一般工具调用的外层超时为 10 分钟。`ask_user` 直接继承调用的取消与截止时间。文本结果最多 64000 字节，普通 JSON 超限时保留首尾并包裹 `truncated: true`。必填、未知字段和 null 在执行前校验。
 
 可选能力按[配置开关](configuration.md)注册，禁用后执行入口也无法找到对应工具。标记 `RootOnly` 的工具只向根会话列出并允许调用。
 
@@ -68,14 +68,18 @@ HTTP 读取超限会返回明确错误，搜索响应必须完整。web_extract 
 | --- | --- | --- | --- |
 | `skills_list` | 无 | 两者；skills 启用 | 列出技能 ID、描述和来源 |
 | `skill_view` | `id`；（`file_path`） | 两者；skills 启用 | 读取[技能正文或目录内文件](skills.md) |
-| `ask_user` | `question`；（`options`、`multiple`） | 两者；仅 TUI | 非空问题，最多 12 选项，同步等待回答，多个子任务问题在 TUI 排队 |
+| `ask_user` | `question`（`options`、`multiple`） | 两者，Native 调用提供 `Ask` | 同步向用户提问，最多 12 个选项 |
 | `task` | `prompt`（`kind`、`model`、`task_id`、`independent`、`worktree`） | 两者，需启用 task 且当前节点有 `Task` 权限 | 新建或续接子会话，默认 `kind=general` |
+
+`ask_user` 是经 `Registry.Execute` 执行的只读工具。Core 为 Native 根轮和每次宿主子任务分别绑定该次调用的 `Ask`。问题用发起节点及其完整 `lineage` 登记到人工交互账本，发起调用让槽后等待应答。[Core 人工交互](architecture.md#core-人工交互) · [Native 问答装配](../../internal/agent/features.go) · [子任务绑定](../../internal/agent/feature_task.go)
+
+Core 路径的 `question` 须含非空白正文，最多 4 KiB。`options` 可省略，接受至多 12 个非 `null` 字符串，每项最多 512 字节。`multiple` 默认 `false`。有选项时也可输入自由文本。单选提交选项标签，多选按原选项顺序用 `"; "` 拼接。Core 将非空且最多 8 KiB 的 UTF-8 `answer` 原样交给发起调用。[题面与答复校验](../../internal/core/interaction.go)
+
+直连 TUI 按队列显示子任务问题及其来源。方向键选择，空输入时可按 Space 勾选多选项，Enter 提交且手输正文优先。开始等待时暂停共享的有效耗时，最后一个问题结束后恢复。根问题可等待超过 10 分钟，子问题受外层 `task` 的 10 分钟截止约束。Esc、Ctrl+C 和 Engine 关闭会取消等待。[TUI 问答](../../internal/tui/tui.go)
 
 Core 路径由宿主调度器派发和等待 `task` 批次。已绑定宿主回调、有效权限含 `Task` 且当前深度小于 `max_depth` 的 Native 子任务可继续委派。新子任务先提交准入，获槽并确认工作区绑定后，用获准 ID、实际父 ID 和工作目录创建私有会话，取得会话租约后记录启动。直连 CLI 和 TUI 没有宿主回调，`task` 使用 `RootOnly`，同步执行叶子子会话。[Core 任务树准入](architecture.md#core-任务树准入) · [Native 子会话](../../internal/agent/feature_task.go)
 
 `worktree` 是可选布尔值。新建时省略或传 `false` 继承父任务的实际目录，传 `true` 向持久化 Core 申请同级 worktree。首次分配要求父任务有 `Task` 且子节点的有效权限含 `FileWrite`。`plan` 模式和 `explore` 角色可共享已有目录。`--ephemeral` 和无宿主回调的直连调用对 `true` 返回 `worktree_requires_persistent_host`。续接时省略 `worktree` 沿用已绑定工作区，显式改变模式返回 `worktree_binding_mismatch`。`independent` 只控制批次调度。[Core 同级 worktree](architecture.md#core-同级-worktree)
-
-`ask_user` 开始等待时暂停共享的有效耗时计时，最后一个问题结束后恢复计时。根问题可等待超过 10 分钟，子问题受外层 `task` 的 10 分钟截止时间约束。Esc、Ctrl+C 和 Engine 关闭会取消等待。
 
 新子会话的 `kind` 可选 `general`、`explore` 或 `roles` 配置的自定义角色，`model` 可指定完整 `provider/model` 引用。子任务权限受父轮和角色约束，`explore` 始终只读。启用 web 时，工具参数也提供 `web` 角色，其创建和续接均受该开关控制。[模型默认值与任务角色](configuration.md#模型角色)
 

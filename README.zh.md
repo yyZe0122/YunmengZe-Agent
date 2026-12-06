@@ -102,7 +102,7 @@ starscode run --json "总结当前工作区的修改"
 
 模型提示词中的技能目录只列有限数量的 ID 和描述，正文按需加载。关闭文件技能后，运行规则和 `chat.commands` 模板仍可用。见[规则、技能与模板](docs/wiki/skills.md)。
 
-每次提交与子任务共享 32 次模型请求和 30 分钟有效运行时间。TUI 等待回答期间暂停计时。工具批次连续重复三次，或两个不同批次交替出现三对时，本轮也会停止。可在 [chat 配置](docs/wiki/configuration.md#chat)中调整这些限制。
+每次提交与子任务共享 32 次模型请求和 30 分钟有效运行时间。直连 TUI 等待回答期间暂停共享的有效耗时计时。工具批次连续重复三次，或两个不同批次交替出现三对时，本轮也会停止。可在 [chat 配置](docs/wiki/configuration.md#chat)中调整这些限制。
 
 Core 在首个新格式根轮为整棵树冻结 `chat.task.max_depth`（默认 `5`，`0` 只允许根节点）及 `chat.task.max_tree_nodes`（默认 `128`，跨轮去重且包含根节点）。子节点在同一次原子准入中受这两个上限、祖先权限、剩余步数和有效耗时，以及继承的绝对截止约束。[Core 任务树准入](docs/wiki/architecture.md#core-任务树准入)
 
@@ -132,7 +132,7 @@ Core 取消可从根任务或指定子树级联到活动后代。受影响的调
 
 | 模式 | 行为 |
 | --- | --- |
-| `agent`，默认 | 使用当前操作系统账户的权限执行工具，包括修改文件和运行 shell，不弹出审批请求。 |
+| `agent`，默认 | 使用当前操作系统账户的权限直接运行 Native 工具，包括修改文件和运行 shell。 |
 | `plan` | 允许阅读、搜索与讨论。工具注册表阻止文件修改、shell 和 MCP。 |
 
 `read` 流式返回 UTF-8 文本，每页 JSON 最多 16 KiB。默认扫描至多 8 MiB 的文件并记录完整 SHA-256。用 `page_only: true` 快速取页，或用 `offset_bytes: 0` 开始，按 `next_offset_bytes` 翻阅大文件。
@@ -156,7 +156,9 @@ TUI 要求输入和输出都连接到终端。脚本调用使用 `starscode run`
 
 内部 `session.History` 只读访问 v1 会话，首次续写旧根会话时在校验过的日志末端建立唯一的 v2 分支。`session.TreeLog` 支持在磁盘或内存中按预期序号追加 v2 事件，并提供快照分页。CLI 和 TUI 仍使用 v1 Store。[会话存储](docs/wiki/database.md#v1-历史与续写分支)
 
-本机 IPC 1.3 支持有界 JSON 帧、版本协商、幂等命令以及可恢复的树订阅。协商 `turn_deadline` 后可用可选的 `start_turn.timeout_ms`（1–86400000 毫秒）设置服务端墙钟截止。`turn_rules` 支持分页查询已提交的规则摘要和投递状态。[本机 IPC 线协议](docs/wiki/architecture.md#本机-ipc-线协议)
+本机 IPC 1.4 支持有界 JSON 帧、版本协商、幂等命令以及可恢复的树订阅。协商 `turn_deadline` 后可用可选的 `start_turn.timeout_ms`（1–86400000 毫秒）设置服务端墙钟截止。`turn_rules` 支持分页查询已提交的规则摘要和投递状态。[本机 IPC 线协议](docs/wiki/architecture.md#本机-ipc-线协议)
+
+Core 用同一本账本记录待批的 `approval` 和 Native `ask_user` 的待答 `question`，附上从根到发起调用的完整 `lineage`。协商 `human_interactions` 的客户端可用 `get_interaction` 获取待项详情，再用 `answer_approval` 或 `answer_question` 应答，实现跨端接管。Core 对每个待项最多原子消费一次。确认请求后，发起调用让槽并暂停自身的有效耗时，重新获槽时恢复计时，随后接收应答。仍在运行的兄弟调用继续计时，服务端绝对截止继续按墙钟计算。[Core 人工交互](docs/wiki/architecture.md#core-人工交互)
 
 `internal/core` 通过本机 IPC 执行 Native 轮次。打开或续接后端会话前，Core 确定轮次选择，并校验 Driver 能否落实本轮的有效工具权限。Core 按实际工作区目录装配 Engine，每棵树同时保有一份运行租约。已提交的树事件推进订阅游标，Native 对话保存在 `platform/v2/native-sessions/`。Core 连续空闲 60 秒后撤下端点，关停过程共用一次 3 秒截止时间。[Core 生命周期](docs/wiki/architecture.md#core-生命周期)
 

@@ -85,13 +85,23 @@ Core 在树锁内核验活动运行租约和父节点当次调用，校验归属
 
 父节点须具有 `Task` 权限，子节点的权限沿父链收窄，续接时还受首次获准权限约束。有 `Task` 权限的只读父节点可派生只读子节点。节点达到 `max_depth` 时清除 `Task` 位，`max_depth=0` 时根也适用。绑定宿主派发回调、有效权限含 `Task` 且深度未达上限时，Native 子任务可再委派。Native 的工具列表、执行入口和委派提示均使用本轮有效的 `Task` 位。[根轮选择](../../internal/core/selection.go) · [主循环](../../internal/agent/loop.go)
 
-步数、有效耗时和绝对截止沿祖先链收紧。Core 以祖先上限、准入时采样的实际余量及节点自身已记录的上限共同限制本次预算，显式请求可进一步收窄。Native 推理或自动压缩每次领步时，原子核验并扣减当前节点及祖先链上的有限步数。让槽等待计入有效耗时，`ask_user` 等待暂停相关有效耗时计时，绝对截止继续按墙钟计算。[预算校验](../../internal/core/tree_budget.go) · [Native 计量](../../internal/agent/budget.go)
+步数、有效耗时和绝对截止沿祖先链收紧。Core 以祖先上限、准入时采样的实际余量及节点自身已记录的上限共同限制本次预算，显式请求可进一步收窄。Native 推理或自动压缩每次领步时，原子核验并扣减当前节点及祖先链上的有限步数。等待子批次计入有效耗时，人工等待按调用暂停计时。[预算校验](../../internal/core/tree_budget.go) · [Native 计量](../../internal/agent/budget.go)
 
 ### Core 执行槽调度
 
 同一 Core 代次内，新根、获准子任务和恢复运行的父任务共享一个 FIFO 就绪队列，执行槽数量由 `chat.task.max_concurrency` 决定。普通 `task` 形成单项批次，连续的 `independent=true` 调用组成一批。
 
 父任务持槽完成本批准入和拒绝。有子项获准时，Core 在一次调度决定中登记父任务等待的批次、归还父槽并将获准子项送入就绪队列。最后一个子项结算后，仍有效的父任务进入队尾，重新获槽才继续推理或执行后续工具。等待期间父任务保留树和私有会话租约。即使只有一个执行槽，三层 Native 任务 `A → B → C` 也能逐级运行，再按 `C → B → A` 返回。[执行槽与取消](../../internal/core/scheduler.go) · [批次派发与唤醒](../../internal/core/scheduler_turn.go)
+
+### Core 人工交互
+
+Core 为每次根或已准入的子调用绑定同步 `Approve` 和 `Ask` 回调，将审批（`approval`）和问答（`question`）送入同一账本。Driver 的 `NeedsApprovalBridge` 由宿主实际绑定的回调能力满足。审批请求包含所需效果位和操作摘要，所需效果必须在该次调用经祖先、模式、Driver 和 worktree 限制后的有效权限内。`allow` 只批准本次操作。[Driver 回调](../../internal/driver/turn.go) · [交互入口](../../internal/core/interaction.go)
+
+Core 从已提交父边及调用序号生成从根到发起任务的完整 `lineage`。每项为 `(task_id, admission_seq)`，其中序号以十进制字符串编码。根使用 `run.started` 的序号，子任务使用当次 `task.admitted` 的序号。交互 ID 是 `interaction.requested` 提交序号的十进制字符串，在同一棵树跨轮唯一。[归属校验](../../internal/core/tree_interaction.go)
+
+确认 `interaction.requested` 后，Core 将持槽调用投影为人工 `waiting`，登记待项并让槽。等待期间保留调用及其租约。同代客户端可按 `(tree_id, task_id, kind, id)` 应答，Core 在树锁下对待项执行单次比较并交换（CAS）。确认 `interaction.answered` 时移除占位，将仍有效的原调用送入 FIFO 队尾。应答回执可在原调用重新获槽前返回。原调用获槽、确认 `task.state(running)` 且通过取消与截止检查后，才从其回调收到应答。归属不符或已消费时返回 `interaction_not_pending`。[请求与消费](../../internal/core/interaction.go)
+
+从请求确认并让槽到重新获槽，只暂停发起调用的 `max_duration` 计时，包含应答后在 FIFO 中排队的时间。Native 以完整 `driver.ParentRef` 定位根时钟或当次子调用配额。对无 Driver 计量的调用，Core 用相同的余量口径采样和判断到期。仍在运行的兄弟及等待子批次的祖先继续计时，祖先到期可级联取消。`timeout_ms` 固化的 `budget.deadline`、继承的祖先截止及工具绝对截止继续按墙钟推进。[按调用计量](../../internal/agent/budget.go) · [Core 调度时钟](../../internal/core/scheduler.go)
 
 ### Core 同级 worktree
 
@@ -107,15 +117,25 @@ Core 核验检出 OID、工作区与 Git 登记身份并确认 `worktree.allocat
 
 每帧以 4 字节大端整数记录载荷长度，随后是 1 字节至 1 MiB 的 UTF-8 JSON 对象。`kind` 区分握手、请求、回执、快照和事件。固定字段区分大小写，事件 `payload` 保留原始 JSON 值。所有树游标在线上使用十进制字符串。[帧编解码](../../internal/localipc/frame.go)
 
-首帧 `hello` 按连接协商版本和双方支持的能力，`hello_ack` 返回协商结果及实例 ID。当前版本为 1.3。握手及每次写帧限 5 秒，握手后读帧从首字节开始计时，空闲连接可以继续等待。[连接状态机](../../internal/localipc/protocol.go)
+首帧 `hello` 按连接协商版本和双方支持的能力，`hello_ack` 返回协商结果及实例 ID。当前版本为 1.4，可向后协商 1.0–1.3。握手及每次写帧限 5 秒，握手后读帧从首字节开始计时，空闲连接可以继续等待。[连接状态机](../../internal/localipc/protocol.go)
 
 `start_turn` 可带五个可选字符串 `driver`、`provider`、`model`、`mode` 和 `role`。客户端在写帧前、服务端在登记写请求前检查该连接是否协商到至少 1.1 且包含 `turn_selection`。未经协商使用任一新字段会返回 `unsupported_command`，显式填写默认值也适用。1.0 请求格式仍可用，新字段参与类型化参数摘要。[写请求参数](../../internal/localipc/request.go)
 
-协商 1.3 和 `turn_deadline` 后，`start_turn` 可带整数 `timeout_ms`（1–86400000 毫秒）。Core 首次受理根轮时在提交 `run.started` 前取时，将绝对截止写入 `budget.deadline`。根排队、等待子任务和问答等待均计入墙钟。省略该字段时使用既有预算。客户端在写帧前、服务端在登记写请求前核验协商结果，缺少该能力时返回 `unsupported_command`。原始毫秒值参与幂等签名，相同请求重取原回执，计时从首次受理起算。复用请求 ID 并改动该值会返回 `request_id_conflict`。[能力协商](../../internal/localipc/protocol.go) · [写请求和签名](../../internal/localipc/request.go) · [根轮截止](../../internal/core/turn.go)
+版本至少为 1.3 且协商 `turn_deadline` 时，`start_turn` 可带整数 `timeout_ms`（1–86400000 毫秒）。Core 首次受理根轮时在提交 `run.started` 前取时，将绝对截止写入 `budget.deadline`。根排队、等待子任务和人工交互均计入墙钟。省略该字段时使用既有预算。客户端在写帧前、服务端在登记写请求前核验协商结果，缺少该能力时返回 `unsupported_command`。原始毫秒值参与幂等签名，计时从首次受理起算。[能力协商](../../internal/localipc/protocol.go) · [写请求和签名](../../internal/localipc/request.go) · [根轮截止](../../internal/core/turn.go)
 
-请求携带实例 ID 和请求 ID。请求 ID 使用 `[A-Za-z0-9_.:-]` 中的 1 至 64 个字符。启动轮次、取消及问答回执在每代实例内按请求 ID、方法和类型化参数去重，成功与失败回执都可在同代重连后取回。每代留存最多 4096 个写请求 ID，单份留存回执最多 1 KiB（含帧长度头）。连接协商至少 1.2 与 `turn_rules` 后，`start_turn` 的 `rules_error` 回执带有诊断 `detail`，必要时按 UTF-8 字符边界截短，使完整帧符合此上限。[请求分发与回执](../../internal/localipc/request.go)
+请求携带实例 ID 和请求 ID。请求 ID 使用 `[A-Za-z0-9_.:-]` 中的 1 至 64 个字符。启动轮次、取消和应答按 `(instance_id, request_id)` 保留写回执。同代以相同方法和类型化参数重试可取回原回执，复用请求 ID 并改动方法或参数会返回 `request_id_conflict`。使用旧的实例 ID 会返回 `instance_changed`。每代留存最多 4096 个写请求 ID，单份留存回执最多 1 KiB（含帧长度头）。连接协商至少 1.2 与 `turn_rules` 后，`start_turn` 的 `rules_error` 回执带有诊断 `detail`，必要时按 UTF-8 字符边界截短，使完整帧符合此上限。[请求分发与回执](../../internal/localipc/request.go) · [连接请求处理](../../internal/localipc/protocol.go)
 
 协商至少 1.2 与 `turn_rules` 后，可调用同名只读方法查询已提交日志，包括冷树。请求带 `tree_id`、`run_id` 和 `after_seq`。每页返回下一条根或 Native 子任务的起始记录，含 `task_id`、`start_seq`、起始摘要 `rules`（如有记录）和截至本次查询所见树头的投递 `state`。`after_seq` 从 `"0"` 开始，后续用返回的 `start_seq` 续查，两者均为十进制字符串。相同 `task_id` 的多次调用可用 `start_seq` 区分。`[]` 表示已读完，未协商该能力时查询返回 `unsupported_command`。[查询格式](../../internal/localipc/rules.go) · [规则状态投影](../../internal/core/tree_rules.go)
+
+树快照在 `pending` 中给出 `{kind, id, task_id}` 占位。同代任一协商 1.4 与 `human_interactions` 的连接都可凭占位查询和应答，发起端断连后也可接管。
+
+| 方法 | 参数 | 成功返回 |
+| --- | --- | --- |
+| `get_interaction` | `tree_id`、`task_id`、`kind`、`id` | 只读结果 `{interaction: {...}}`，包含 `run_id`、完整 `lineage` 和审批或问答详情 |
+| `answer_approval` | `tree_id`、`task_id`、`approval_id`、`decision`（`allow` 或 `deny`） | `{}` |
+| `answer_question` | `tree_id`、`task_id`、`question_id`、`answer` | `{}` |
+
+1.0–1.3 及未协商该能力的 1.4 连接可启动、取消、查询、续订及解码占位。对这三个方法，客户端在发帧前、服务端在访问宿主或登记写回执前返回 `unsupported_command`。[交互消息](../../internal/localipc/interaction.go) · [能力门控](../../internal/localipc/protocol.go)
 
 宿主提交树事件后提供同树、同序号的投影。订阅回执给出树头，之后按游标补发历史或发送该树头的快照，再发送连续的实时事件。每树保留最多 64 帧、4 MiB 历史，按最长合法订阅 ID 对应的完整帧计费。每连接实时队列最多 32 帧、2 MiB，另外可等待或排队发送最多 32 份控制回执。队列溢出只关闭该连接。接收端按最后完整应用的序号续订，退订回执发出后该订阅结束。[树发布与订阅](../../internal/localipc/subscription.go)
 
@@ -145,7 +165,7 @@ Linux 使用 `SO_PEERCRED` 核对对端有效 UID，macOS 使用 `LOCAL_PEERCRED
 
 串行工具完成后立即保存，再开始下一个。连续独立 task 并行，运行期间按调用顺序保存已完成的结果。保存失败或取消后停止新派发。取消后，在共享宽限内及时保存已完成的真实结果，即使排在前面的任务还在收尾。等待已派发任务退出后，为确定未派发的项补写 `not_executed`。到达运行树的收尾截止时间或失去租约时立即停止补写。下次取得租约后，缺少记录的尾批调用标为 `outcome_unknown`，会话恢复不会重放外部操作。
 
-根运行取锁前建立共享预算。父会话、新建子任务及本轮续接的子任务在每次逻辑模型请求前共同领一步，自动原生压缩、实际请求摘要回退和溢出后的重新推理也分别计步。传输重试只占用时间。有效耗时扣除全部 TUI 问答等待区间的并集，包含排队时间，期间其他子任务仍须领步。根有效耗时到期主动取消整棵运行树，每次用户提交重新计量。[运行预算](../../internal/agent/budget.go)
+根运行取锁前建立共享预算。父会话、新建子任务及本轮续接的子任务在每次逻辑模型请求前共同领一步，自动原生压缩、实际请求摘要回退和溢出后的重新推理也分别计步。传输重试只占用时间。直连 TUI 的共享有效耗时扣除全部问答等待区间的并集，包含排队时间，期间其他子任务仍须领步。根有效耗时到期主动取消整棵运行树，每次用户提交重新计量。[运行预算](../../internal/agent/budget.go)
 
 每次会话运行独立记录最近两倍 `repeat_limit` 个完整保存的工具批次签名。按调用声明顺序比较工具名、规范化参数及结果类别和摘要，结果变化算作进展。忽略调用 ID 和结果中新生成的 `task_id`，参数中的 `task_id` 参与比较。结果截断前识别 Go 错误、shell 非零退出、`task.error` 和 MCP `isError: true`。默认遇到三个相同批次或三对交替批次，即在下次请求前结束运行。已展开且保存的非空纠偏清空本会话的重复记录。子任务检测到重复时通过 `task.error` 返回原因。[重复检测](../../internal/agent/repeat.go)
 
@@ -185,9 +205,9 @@ Responses 模型显式开启 `nativeCompaction` 时优先处理全部未归档�
 
 工具错误作为观察保存，供模型下一轮处理。provider 在未交付任何流事件前可进行有限重试，已输出的部分内容会在中断时保存。[StreamAccumulator](../../pkg/providerapi/provider.go)分别累积正文与思考增量，在完成或中断时读取字符串，使用后不复制累加器。主循环会话读写失败会结束本轮。CLI 输出写入失败会取消本轮并返回原始写入错误。
 
-Core 的 `cancel_run(tree_id, run_id)` 取消整轮。进程内的 `Core.CancelSubtree(driver.ParentRef)` 按树、轮次、节点和准入序号取消当次子树。取消、墙钟到期和 Core 关停会封住对应范围的新派发、移除待派项并通知非终态后代。单支取消或失败时，父任务收到该支的工具错误，健康的兄弟任务继续。取消与自然完成在同一次调用上裁决一次。[级联取消](../../internal/core/scheduler.go)
+Core 的 `cancel_run(tree_id, run_id)` 取消整轮。进程内的 `Core.CancelSubtree(driver.ParentRef)` 按树、轮次、节点和准入序号取消当次子树。取消、到期和 Core 关停会封住对应范围的建项、消费和派发，移除待派项并通知非终态后代。确认 `task.cancel_requested` 后，同一次投影原子关闭该范围的全部人工待项。已消费但尚未交付的应答停止交付，日志保留已确认的消费记录。单支取消或失败时，父任务收到该支的工具错误，健康的兄弟任务继续。取消与自然完成在同一次调用上裁决一次。[级联取消](../../internal/core/scheduler.go) · [取消投影](../../internal/core/tree.go)
 
-取消、预算到期或关停后，收尾使用首次有效触发时刻加 3 秒作为共享截止 `D`。墙钟到期以约定的截止时刻为触发时间。受影响的进程终止、结果和终态补写、提交确认及句柄和租约释放共用 `D` 或已有的更早截止。到期仍有执行者或写者时，Core 报告 `deadline_exceeded`，保留正在使用的资源及已确认的提交边界。Core 关停负责并发关闭共享 Engine。单次工具超时约束当次调用，每次提交重新计量。[Core 关停](../../internal/core/core.go)
+取消、预算到期或关停后，收尾使用首次有效触发时刻加 3 秒作为共享截止 `D`。墙钟到期以约定的截止时刻为触发时间。受影响的进程终止、取消标记、结果和终态补写、提交确认及句柄和租约释放共用 `D` 或已有的更早截止。到期仍有执行者或写者时，Core 报告 `deadline_exceeded`，保留正在使用的资源及已确认的提交边界。Core 关停负责并发关闭共享 Engine。单次工具超时约束当次调用，每次提交重新计量。[Core 关停](../../internal/core/core.go)
 
 文件会话的 `io.lock` 等待遵循调用的取消与截止时间。写者在跨进程等锁期间释放 Store 的内部互斥锁，取得 `io.lock` 后在落盘前再次检查上下文、租约与 Store 状态。即使 `io.lock` 仍被占用，会话操作结束时也会释放自己的 `turn.lock`。主循环与手动压缩都在持有租约时恢复未归档的尾批结果。[会话存储](database.md)
 
