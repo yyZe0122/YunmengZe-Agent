@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/platform/pathsecurity"
@@ -54,45 +55,71 @@ func (c *Core) runWorktreeGit(ctx context.Context, checkout *scheduledCall, dir 
 	if c.worktreeTests.command != nil {
 		c.worktreeTests.command(cmd)
 	}
-	start := proctree.Start
+	var owner context.Context = c.cutoff
 	if checkout != nil {
-		start = proctree.StartTracked
+		owner = checkout.cleanup
 	}
-	p, err := start(cmd)
+	var cutoff time.Time
+	cleanup := sync.OnceValues(func() (context.Context, context.CancelFunc) {
+		cutoff = time.Now().Add(closeGrace)
+		work := proctree.WithTeardownContextSource(ctx, func() context.Context { return owner })
+		return proctree.TeardownContext(work, cutoff)
+	})
+	p, err := proctree.StartTrackedWithCleanup(cmd, func() context.Context {
+		limit, _ := cleanup()
+		return limit
+	})
 	if err != nil {
 		return nil, err
 	}
 	defer p.Release()
+	terminateProbe := sync.OnceValue(func() proctree.Termination { return terminateCanceledGit(ctx, p) })
+	if checkout == nil {
+		// A probe may be in a running call. Take its live cutoff when that
+		// call is canceled, including during confirmation of a natural exit.
+		stopOnCancel := context.AfterFunc(ctx, func() { terminateProbe() })
+		defer stopOnCancel()
+	}
 	select {
 	case <-p.Done():
 	case <-ctx.Done():
 	}
-	waitCtx := ctx
+	waitCtx, cancel := cleanup()
+	defer cancel()
+	if checkout != nil {
+		// A failed checkout and its rollback share the first cleanup cutoff.
+		// Successful preparation leaves the running call's budget untouched.
+		defer func() {
+			if err != nil {
+				c.mu.Lock()
+				checkout.cleanup.tightenLocked(cutoff)
+				c.mu.Unlock()
+			}
+		}()
+	}
 	var termination proctree.Termination
-	terminate := checkout != nil || ctx.Err() != nil
-	if terminate {
-		var cancel context.CancelFunc
-		if checkout != nil {
-			// Inspecting the root exit can start teardown before cancellation.
-			// A failed checkout and rollback share that cutoff. Success leaves
-			// the running child free to start its own later cleanup window.
-			cutoff := time.Now().Add(closeGrace)
-			waitCtx, cancel = context.WithDeadline(checkout.cleanup, cutoff)
-			defer func() {
-				if err != nil {
-					c.mu.Lock()
-					checkout.cleanup.tightenLocked(cutoff)
-					c.mu.Unlock()
-				}
-			}()
-		} else {
-			waitCtx, cancel = proctree.TeardownContext(ctx, proctree.TeardownDeadline(ctx))
-		}
-		defer cancel()
+	if checkout == nil && ctx.Err() != nil {
+		termination = terminateProbe()
+	} else {
 		termination = p.TerminateContext(waitCtx)
 	}
+	if termination.Scope != proctree.Tree {
+		return nil, errors.Join(errGitWritersUnconfirmed, context.Cause(ctx), termination.Err)
+	}
+	if checkout == nil {
+		// With the tree confirmed, a canceled probe has no remaining writes
+		// to settle. Only a checkout must obtain the Git exit status here.
+		wait, stop := context.WithCancel(waitCtx)
+		defer stop()
+		stopOnCancel := context.AfterFunc(ctx, stop)
+		defer stopOnCancel()
+		waitCtx = wait
+	}
 	state, waitErr := p.WaitContext(waitCtx)
-	if terminate && termination.Scope != proctree.Tree || state == nil || errors.Is(waitErr, exec.ErrWaitDelay) {
+	if cause := context.Cause(ctx); checkout == nil && cause != nil {
+		return nil, cause
+	}
+	if state == nil || errors.Is(waitErr, exec.ErrWaitDelay) {
 		return nil, errors.Join(errGitWritersUnconfirmed, context.Cause(ctx), termination.Err, waitErr)
 	}
 	if cause := context.Cause(ctx); cause != nil {
@@ -103,6 +130,12 @@ func (c *Core) runWorktreeGit(ctx context.Context, checkout *scheduledCall, dir 
 		return nil, fmt.Errorf("git: %w: %s", waitErr, detail[:min(len(detail), 512)])
 	}
 	return stdout.Bytes(), nil
+}
+
+func terminateCanceledGit(work context.Context, p *proctree.Process) proctree.Termination {
+	cleanup, cancel := proctree.TeardownContext(work, proctree.TeardownDeadline(work))
+	defer cancel()
+	return p.TerminateContext(cleanup)
 }
 
 func (c *Core) inspectGitCheckout(ctx context.Context, root string) (gitCheckout, error) {

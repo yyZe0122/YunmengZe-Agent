@@ -50,12 +50,31 @@ func TeardownDeadline(ctx context.Context) time.Time {
 
 // TeardownContext bounds cleanup by deadline and any live teardown cancellation.
 func TeardownContext(ctx context.Context, deadline time.Time) (context.Context, context.CancelFunc) {
-	if source, ok := ctx.Value(deadlineKey{}).(teardownContextSource); ok {
-		if cleanup := source(); cleanup != nil {
-			return context.WithDeadline(cleanup, deadline)
-		}
+	if cleanup := liveTeardownContext(ctx); cleanup != nil {
+		bounded, cancel := context.WithDeadline(cleanup, deadline)
+		return boundedTeardownContext{Context: bounded, live: cleanup}, cancel
 	}
 	return context.WithDeadline(context.WithoutCancel(ctx), deadline)
+}
+
+type boundedTeardownContext struct {
+	context.Context
+	live context.Context
+}
+
+func (ctx boundedTeardownContext) Deadline() (time.Time, bool) {
+	bound, _ := ctx.Context.Deadline()
+	if deadline, ok := ctx.live.Deadline(); ok && deadline.Before(bound) {
+		return deadline, true
+	}
+	return bound, true
+}
+
+func liveTeardownContext(ctx context.Context) context.Context {
+	if source, ok := ctx.Value(deadlineKey{}).(teardownContextSource); ok {
+		return source()
+	}
+	return nil
 }
 
 const (
@@ -72,11 +91,13 @@ type Termination struct {
 
 // Process owns the wait for one successfully started command.
 type Process struct {
-	root    *os.Process
-	exited  chan struct{}
-	waited  chan struct{}
-	state   *os.ProcessState
-	waitErr error
+	root     *os.Process
+	exited   chan struct{}
+	exitedAt time.Time // published by closing exited for a managed process
+	waited   chan struct{}
+	state    *os.ProcessState
+	waitErr  error
+	managed  *managedProcess
 	platformProcess
 }
 
@@ -90,18 +111,24 @@ func (p *Process) wait(cmd *exec.Cmd) {
 	close(p.waited)
 }
 
-// Done signals root exit. On Linux and Darwin the group can still be signaled
-// until Wait, Release, or automatic reaping gives up its identity.
+func (p *Process) recordManagedExit() {
+	p.exitedAt = time.Now()
+	close(p.exited)
+}
+
+// Done signals root exit independently of managed tree cleanup.
 func (p *Process) Done() <-chan struct{} { return p.exited }
 
 func (p *Process) Wait() (*os.ProcessState, error) {
 	return p.WaitContext(context.Background())
 }
 
-// WaitContext requests the final reap and waits for the command's exit status.
-// Reaping continues if ctx expires first.
+// WaitContext waits for the command's exit status. Managed commands retain
+// their Unix group identity until teardown has sent its last signal.
 func (p *Process) WaitContext(ctx context.Context) (*os.ProcessState, error) {
-	p.allowWait()
+	if p.managed == nil {
+		p.allowWait()
+	}
 	if !await(ctx, p.waited) {
 		return nil, context.Cause(ctx)
 	}
@@ -126,6 +153,22 @@ func (p *Process) Terminate(deadline time.Time) Termination {
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
 	return p.TerminateContext(ctx)
+}
+
+func (p *Process) TerminateContext(cleanup context.Context) Termination {
+	if p.managed == nil {
+		return p.terminateUntracked(cleanup)
+	}
+	return p.closeManaged(cleanup, true)
+}
+
+// Release drops ownership. Managed cleanup continues even without a caller waiting.
+func (p *Process) Release() {
+	if p.managed == nil {
+		p.releaseUntracked()
+		return
+	}
+	p.beginManagedCleanup(nil, false)
 }
 
 func InputPipe() (parent, child *os.File, err error)  { return newPipe(false) }

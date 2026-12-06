@@ -8,6 +8,7 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
 )
 
 // The scheduler and cancellation decisions use Core.mu. The committed tree
@@ -100,10 +101,12 @@ func (ctx *callCleanup) tightenLocked(deadline time.Time) {
 }
 
 func (c *Core) newCallLocked(r *turn, ref driver.ParentRef, parent *scheduledCall, at time.Time, budget budgetRecord) *scheduledCall {
-	base, cancel := context.WithCancelCause(context.Background())
+	cleanup := &callCleanup{core: c, done: make(chan struct{})}
+	base := proctree.WithTeardownContextSource(context.Background(), func() context.Context { return cleanup })
+	work, cancel := context.WithCancelCause(base)
 	call := &scheduledCall{
-		run: r, ref: ref, parent: parent, ctx: &workContext{Context: base, deadline: budget.Deadline}, cancel: cancel,
-		cleanup: &callCleanup{core: c, done: make(chan struct{})}, done: make(chan struct{}),
+		run: r, ref: ref, parent: parent, ctx: &workContext{Context: work, deadline: budget.Deadline}, cancel: cancel,
+		cleanup: cleanup, done: make(chan struct{}),
 		effectiveDeadline: at.Add(budget.Duration),
 	}
 	r.calls[ref.TaskID] = call

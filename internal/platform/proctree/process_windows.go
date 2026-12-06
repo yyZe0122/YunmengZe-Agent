@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -21,7 +22,10 @@ const taskkillBudget = 1500 * time.Millisecond
 type platformProcess struct {
 	identity    *os.Process
 	identityErr error
+	releaseOnce sync.Once
 	job         windows.Handle
+	jobMembers  []windows.Handle
+	memberErr   error
 }
 
 func Prepare(cmd *exec.Cmd) {
@@ -49,20 +53,15 @@ func Reap(cmd *exec.Cmd) *Process {
 
 func (p *Process) allowWait() {} // Wait does not release the Windows identity.
 
-// Release frees the handles retained for tree termination.
-func (p *Process) Release() {
-	if p.job != 0 {
-		_ = windows.CloseHandle(p.job)
-	}
-	if p.identity != nil {
-		_ = p.identity.Release()
-	}
+func (p *Process) releaseUntracked() {
+	p.releaseOnce.Do(func() {
+		if p.identity != nil {
+			_ = p.identity.Release()
+		}
+	})
 }
 
-func (p *Process) TerminateContext(ctx context.Context) Termination {
-	if p.job != 0 {
-		return terminateJob(ctx, p.job)
-	}
+func (p *Process) terminateUntracked(ctx context.Context) Termination {
 	return p.terminate(ctx, taskkillCommand)
 }
 

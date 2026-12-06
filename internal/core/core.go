@@ -12,6 +12,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/localipc/endpoint"
+	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 )
@@ -142,8 +143,9 @@ func start(ctx context.Context, configDir string, options startOptions) (*Core, 
 		_ = listener.Close()
 		return nil, err
 	}
-	c.life, c.cancel = context.WithCancel(context.Background())
 	c.cutoff = &shutdownCutoff{core: c, done: make(chan struct{})}
+	life := proctree.WithTeardownContextSource(context.Background(), func() context.Context { return c.cutoff })
+	c.life, c.cancel = context.WithCancel(life)
 	c.workers.Add(1)
 	c.mu.Lock()
 	c.armIdleLocked()

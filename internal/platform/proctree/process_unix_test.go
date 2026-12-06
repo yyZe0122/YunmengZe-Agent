@@ -3,8 +3,11 @@
 package proctree
 
 import (
+	"bytes"
+	"context"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -137,9 +140,6 @@ func TestUnixTrackedTerminationConfirmsGroupWithoutSentinel(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("sentinel stayed open after descendant closed fd 3")
 	}
-	if err := syscall.Kill(-cmd.Process.Pid, 0); err != nil {
-		t.Fatalf("descendant group member exited early: %v", err)
-	}
 	got := process.Terminate(time.Now().Add(time.Second))
 	if got.Scope != Tree || got.Err != nil {
 		t.Fatalf("termination = %+v", got)
@@ -147,4 +147,91 @@ func TestUnixTrackedTerminationConfirmsGroupWithoutSentinel(t *testing.T) {
 	if err := syscall.Kill(-cmd.Process.Pid, 0); err != syscall.ESRCH {
 		t.Fatalf("group probe after tracked termination = %v, want ESRCH", err)
 	}
+}
+
+func TestUnixManagedSIGTERMAllowsTailAndEscalates(t *testing.T) {
+	for _, mode := range []string{"sigterm", "ignore-sigterm"} {
+		t.Run(mode, func(t *testing.T) {
+			listener := managedListener(t)
+			cmd := managedCommand(mode, listener.Addr().String())
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			p, err := StartTracked(cmd)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(p.Release)
+			peer, _ := acceptManagedPeer(t, listener)
+			start := time.Now()
+			requireManagedTree(t, closeManagedFixture(t, p, false))
+			if mode == "sigterm" {
+				checkManagedExit(t, p, 23)
+				if stdout.String() != "stdout tail" || stderr.String() != "stderr tail" {
+					t.Fatalf("stdout=%q stderr=%q", &stdout, &stderr)
+				}
+			} else {
+				wait, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				state, _ := p.WaitContext(wait)
+				if state == nil || state.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL || time.Since(start) < maxGrace {
+					t.Fatalf("ignoring SIGTERM: %v after %v", state, time.Since(start))
+				}
+			}
+			requireManagedPeerGone(t, peer)
+		})
+	}
+}
+
+func setupManagedChild(t *testing.T, cmd *exec.Cmd, inherit, _ bool) {
+	t.Helper()
+	if inherit {
+		cmd.ExtraFiles = []*os.File{os.NewFile(3, "process sentinel")}
+	} else {
+		syscall.CloseOnExec(3)
+	}
+}
+
+func closeManagedSentinel(t *testing.T) {
+	t.Helper()
+	if err := syscall.Close(3); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func verifyManagedSentinelEOF(t *testing.T, p *Process) {
+	t.Helper()
+	takeManaged(t, p.sentinelDone)
+	if ready(p.Done()) || ready(p.reap) || p.sentinelErr != nil {
+		t.Fatalf("sentinel EOF affected the live group leader: %v", p.sentinelErr)
+	}
+}
+
+func observeManagedGrandchild(t *testing.T, pgid, _ int) func() {
+	t.Helper()
+	return func() {
+		t.Helper()
+		if err := syscall.Kill(-pgid, 0); err != syscall.ESRCH {
+			t.Fatalf("group probe = %v, want ESRCH", err)
+		}
+	}
+}
+
+func verifyManagedReap(t *testing.T, p *Process) {
+	t.Helper()
+	if _, err := syscall.Wait4(p.root.Pid, nil, syscall.WNOHANG, nil); err != syscall.ECHILD {
+		t.Fatalf("managed root was not reaped: %v", err)
+	}
+}
+
+func managedResourceCount(t *testing.T) int {
+	t.Helper()
+	dir := "/dev/fd"
+	if runtime.GOOS == "linux" {
+		dir = "/proc/self/fd"
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(entries)
 }

@@ -11,17 +11,16 @@ import (
 	"os/exec"
 	"sync"
 	"syscall"
-	"time"
 )
 
 type platformProcess struct {
 	mu          sync.Mutex
-	retainGroup bool
 	waitStarted bool
 	autoReaped  bool
 	watchErr    error
 	reapOnce    sync.Once
 	reap        chan struct{}
+	releaseOnce sync.Once
 
 	sentinel     *os.File
 	sentinelDone chan struct{}
@@ -34,15 +33,14 @@ func Prepare(cmd *exec.Cmd) {
 
 // Start starts a managed command with a pipe to observe inherited handles.
 func Start(cmd *exec.Cmd) (*Process, error) {
-	return start(cmd, false)
+	return start(cmd, false, nil, nil)
 }
 
-// StartTracked keeps the group identity until the caller completes teardown.
-func StartTracked(cmd *exec.Cmd) (*Process, error) {
-	return start(cmd, true)
+func startManagedCommand(cmd *exec.Cmd, pipes *interactivePipes, cleanup func() context.Context) (*Process, error) {
+	return start(cmd, true, pipes, cleanup)
 }
 
-func start(cmd *exec.Cmd, retainGroup bool) (*Process, error) {
+func start(cmd *exec.Cmd, tracked bool, pipes *interactivePipes, cleanup func() context.Context) (*Process, error) {
 	reader, writer, err := os.Pipe()
 	if err != nil {
 		return nil, err
@@ -57,16 +55,26 @@ func start(cmd *exec.Cmd, retainGroup bool) (*Process, error) {
 		_ = reader.Close()
 		return nil, err
 	}
-	return reap(cmd, reader, retainGroup), nil
+	p := newUnixProcess(cmd, reader)
+	if tracked {
+		p.managed = newManaged(p, pipes, cleanup)
+		go p.watchTracked(cmd)
+	} else {
+		go p.watch(cmd)
+	}
+	return p, nil
 }
 
 // Reap takes ownership of cmd.Wait for an already started command. Call Release
 // after the last tree operation.
-func Reap(cmd *exec.Cmd) *Process { return reap(cmd, nil, false) }
+func Reap(cmd *exec.Cmd) *Process {
+	p := newUnixProcess(cmd, nil)
+	go p.watch(cmd)
+	return p
+}
 
-func reap(cmd *exec.Cmd, sentinel *os.File, retainGroup bool) *Process {
+func newUnixProcess(cmd *exec.Cmd, sentinel *os.File) *Process {
 	p := newProcess(cmd)
-	p.retainGroup = retainGroup
 	p.exited = make(chan struct{})
 	p.reap = make(chan struct{})
 	p.sentinel = sentinel
@@ -77,27 +85,22 @@ func reap(cmd *exec.Cmd, sentinel *os.File, retainGroup bool) *Process {
 			close(p.sentinelDone)
 		}()
 	}
-	go p.watch(cmd, retainGroup)
 	return p
 }
 
-func (p *Process) watch(cmd *exec.Cmd, retainGroup bool) {
+func (p *Process) watch(cmd *exec.Cmd) {
 	err := watchExit(p.root.Pid)
 	autoReaped := false
 	if err == nil {
 		close(p.exited)
-		if retainGroup {
-			<-p.reap
-		} else {
+		select {
+		case <-p.reap:
+		case <-p.sentinelDone:
+			// An explicit wait may already have released the group identity.
 			select {
 			case <-p.reap:
-			case <-p.sentinelDone:
-				// An explicit wait may already have released the group identity.
-				select {
-				case <-p.reap:
-				default:
-					autoReaped = p.sentinelErr == nil
-				}
+			default:
+				autoReaped = p.sentinelErr == nil
 			}
 		}
 	}
@@ -114,12 +117,9 @@ func (p *Process) watch(cmd *exec.Cmd, retainGroup bool) {
 
 func (p *Process) allowWait() { p.reapOnce.Do(func() { close(p.reap) }) }
 
-// Release drops the sentinel and arranges to reap the command on exit.
-func (p *Process) Release() {
+func (p *Process) releaseUntracked() {
 	p.allowWait()
-	if p.sentinel != nil {
-		_ = p.sentinel.Close()
-	}
+	p.releaseOnce.Do(p.closeTarget)
 }
 
 func (p *Process) signalGroup() error {
@@ -144,16 +144,16 @@ func (p *Process) signalGroup() error {
 	return nil
 }
 
-// TerminateContext attempts group termination and checks that the root and the
-// inherited sentinel closed within ctx.
-func (p *Process) TerminateContext(ctx context.Context) Termination {
+// The ordinary Shell/MCP path uses the inherited sentinel for its existing
+// process cleanup behavior.
+func (p *Process) terminateUntracked(ctx context.Context) Termination {
 	groupErr := p.signalGroup()
 	p.allowWait()
 	if !await(ctx, p.exited) {
 		return Termination{Scope: Unconfirmed, Err: errors.Join(groupErr, fmt.Errorf("wait for root exit: %w", context.Cause(ctx)))}
 	}
 	p.mu.Lock()
-	watchErr, autoReaped, retainGroup := p.watchErr, p.autoReaped, p.retainGroup
+	watchErr := p.watchErr
 	p.mu.Unlock()
 	if watchErr != nil && p.state == nil {
 		return Termination{Scope: Unconfirmed, Err: errors.Join(groupErr, p.waitErr)}
@@ -169,33 +169,64 @@ func (p *Process) TerminateContext(ctx context.Context) Termination {
 			return Termination{Scope: RootOnly, Err: fmt.Errorf("read process sentinel: %w", p.sentinelErr)}
 		}
 	}
-	if retainGroup && !autoReaped {
-		if !await(ctx, p.waited) {
-			return Termination{Scope: Unconfirmed, Err: fmt.Errorf("wait for root reap: %w", context.Cause(ctx))}
-		}
-		if err := waitGroupGone(ctx, p.root.Pid); err != nil {
-			return Termination{Scope: RootOnly, Err: err}
-		}
-	}
 	return Termination{Scope: Tree}
 }
 
-func waitGroupGone(ctx context.Context, pgid int) error {
-	poll := time.NewTicker(10 * time.Millisecond)
-	defer poll.Stop()
-	for {
-		err := syscall.Kill(-pgid, 0)
-		if errors.Is(err, syscall.ESRCH) {
-			return nil
+func (p *Process) watchTracked(cmd *exec.Cmd) {
+	err := watchExit(p.root.Pid)
+	if err == nil {
+		p.recordManagedExit()
+	}
+	// A natural exit or an unavailable watcher both require the final group
+	// signal. Only the cleanup worker can grant permission to reap.
+	p.cleanupAfterRootExit()
+	<-p.reap
+	p.wait(cmd)
+	if err != nil && p.state != nil {
+		p.recordManagedExit()
+	}
+}
+
+func (p *Process) softStop() (bool, error) {
+	err := p.signalTrackedGroup(syscall.SIGTERM)
+	return err == nil, err
+}
+
+func (p *Process) forceStop() error {
+	err := p.signalTrackedGroup(syscall.SIGKILL)
+	if err != nil {
+		if killErr := p.root.Kill(); killErr != nil && !errors.Is(killErr, os.ErrProcessDone) {
+			err = errors.Join(err, fmt.Errorf("kill root process: %w", killErr))
 		}
-		if err != nil {
-			return fmt.Errorf("check process group exit: %w", err)
-		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("wait for process group exit: %w", context.Cause(ctx))
-		case <-poll.C:
-		}
+	}
+	p.allowWait()
+	return err
+}
+
+func (p *Process) signalTrackedGroup(signal syscall.Signal) error {
+	if err := syscall.Kill(-p.root.Pid, signal); err != nil && !errors.Is(err, syscall.ESRCH) {
+		return fmt.Errorf("signal process group with %v: %w", signal, err)
+	}
+	return nil
+}
+
+func (p *Process) treeGone() (bool, error) {
+	if !ready(p.waited) {
+		return false, nil
+	}
+	err := syscall.Kill(-p.root.Pid, 0)
+	if errors.Is(err, syscall.ESRCH) {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("check process group exit: %w", err)
+	}
+	return false, nil
+}
+
+func (p *Process) closeTarget() {
+	if p.sentinel != nil {
+		_ = p.sentinel.Close()
 	}
 }
 
