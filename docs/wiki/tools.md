@@ -20,7 +20,9 @@
 | `web_search` | `query`；（`limit`） | 两者；web 启用 | DDG / SearxNG / Tavily 搜索，默认 8 条、最多 20 条 |
 | `web_extract` | `url` | 两者；web 启用 | HTTP(S) 获取网页并提取文字，不执行页面脚本 |
 
-`read`、`write`、`edit` 的相对路径基于会话工作区，绝对路径可在工作区外，由 OS 权限决定。文件证明按规范化的目标目录项记录，父目录符号链接的别名共用证明。读取跟随末级符号链接，替换发布到链接所在的目录项，因此链接名和目标名各自取证。
+普通工作区中的 `read`、`write`、`edit` 以会话工作区解析相对路径，绝对路径可在工作区外，由 OS 权限决定。文件证明按规范化的目标目录项记录，父目录符号链接的别名共用证明。读取跟随末级符号链接，替换发布到链接所在的目录项，因此链接名和目标名各自取证。
+
+对独立 worktree 节点和共享该目录的后代，`read`、`write`、`edit`、`glob`、`grep` 仅可访问该目录内的用户文件。这些工具要求工作区相对路径，拒绝绝对路径、`..`、`.git` 以及链接指向的仓外或受保护目标。隔离调用的有效权限清除 `Shell` 和 `MCP`，注册表过滤对应工具并拒绝直接调用。宿主准入请求显式要求这些权限会返回 `permission_unsupported`。[路径检查](../../internal/tools/worktree.go) · [工具权限](../../internal/tools/registry.go)
 
 修改已有文件需要同一会话中默认 `read` 完整扫描或成功 `write`、`edit` 留下的 SHA-256，或者显式提供 `expected_sha256`。提供 `expected_sha256` 时须使用 64 位十六进制字符，大小写均可，空串会报错。两种证明同时存在时，都必须与锁内重读的原始字节匹配。进程重启或证明被淘汰后，重新完整读取或显式传入哈希。
 
@@ -44,7 +46,7 @@
 
 `respect_gitignore` 默认 `true`，设为 `false` 即关闭规则加载。规则从工作区根开始逐层生效，目录进入后才加载该层 `.gitignore`。模式区分大小写，带首部或中部 `/` 时相对规则目录锚定，其余按文件名匹配，尾部 `/` 仅匹配目录。支持 `*`、`?`、`**`、字符类、`[!x]`、`\` 转义和 `!` 否定。同层最后匹配的规则生效，子层可覆盖祖先规则，被剪枝目录内的文件无法通过否定规则恢复。超 1 MiB、非 UTF-8、含 NUL、链接或不可读的规则文件整份跳过，畸形模式逐行跳过。每份坏规则文件计一次 `ignore_errors`。规则只读取 `.gitignore`，Git 索引、全局规则和 `.git/info/exclude` 不参与。
 
-glob 的模式相对搜索起点匹配，单文件起点的相对名为 `.`。grep 对最多 1 MiB 的 UTF-8 文本按行匹配，含 NUL 的文件会跳过，每条正文预览最多保留 1000 字节的完整 UTF-8 前缀。`matches` 分别返回绝对路径或 `绝对路径:行号:正文`，行号从 1 开始，零命中返回 `null`。
+glob 的模式相对搜索起点匹配，单文件起点的相对名为 `.`。grep 对最多 1 MiB 的 UTF-8 文本按行匹配，含 NUL 的文件会跳过，每条正文预览最多保留 1000 字节的完整 UTF-8 前缀。`matches` 中普通工作区使用绝对路径，隔离 worktree 使用工作区相对路径。grep 在路径后附上行号与正文，格式为 `路径:行号:正文`，行号从 1 开始。零命中返回 `null`。
 
 报告始终返回所有计数。`scanned_files` 统计通过过滤的普通文件，`skipped_ignored` 将每个剪枝目录计为一条，`skipped_non_regular` 统计链接和特殊文件，`skipped_unreadable` 统计取元数据、列目录或读正文失败的条目。`skipped_oversized` 和 `skipped_non_text` 分别统计 grep 跳过的超大文件与非文本文件。
 
@@ -67,9 +69,11 @@ HTTP 读取超限会返回明确错误，搜索响应必须完整。web_extract 
 | `skills_list` | 无 | 两者；skills 启用 | 列出技能 ID、描述和来源 |
 | `skill_view` | `id`；（`file_path`） | 两者；skills 启用 | 读取[技能正文或目录内文件](skills.md) |
 | `ask_user` | `question`；（`options`、`multiple`） | 两者；仅 TUI | 非空问题，最多 12 选项，同步等待回答，多个子任务问题在 TUI 排队 |
-| `task` | `prompt`（`kind`、`model`、`task_id`、`independent`） | 两者，需启用 task 且当前节点有 `Task` 权限 | 新建或续接子会话，默认 `kind=general` |
+| `task` | `prompt`（`kind`、`model`、`task_id`、`independent`、`worktree`） | 两者，需启用 task 且当前节点有 `Task` 权限 | 新建或续接子会话，默认 `kind=general` |
 
-Core 路径由宿主调度器派发和等待 `task` 批次。已绑定宿主回调、有效权限含 `Task` 且当前深度小于 `max_depth` 的 Native 子任务可继续委派。新子任务先提交准入，获槽后用获准 ID 和实际父 ID 创建私有会话，取得会话租约后记录启动。直连 CLI 和 TUI 没有宿主回调，`task` 使用 `RootOnly`，同步执行叶子子会话。[Core 任务树准入](architecture.md#core-任务树准入) · [Native 子会话](../../internal/agent/feature_task.go)
+Core 路径由宿主调度器派发和等待 `task` 批次。已绑定宿主回调、有效权限含 `Task` 且当前深度小于 `max_depth` 的 Native 子任务可继续委派。新子任务先提交准入，获槽并确认工作区绑定后，用获准 ID、实际父 ID 和工作目录创建私有会话，取得会话租约后记录启动。直连 CLI 和 TUI 没有宿主回调，`task` 使用 `RootOnly`，同步执行叶子子会话。[Core 任务树准入](architecture.md#core-任务树准入) · [Native 子会话](../../internal/agent/feature_task.go)
+
+`worktree` 是可选布尔值。新建时省略或传 `false` 继承父任务的实际目录，传 `true` 向持久化 Core 申请同级 worktree。首次分配要求父任务有 `Task` 且子节点的有效权限含 `FileWrite`。`plan` 模式和 `explore` 角色可共享已有目录。`--ephemeral` 和无宿主回调的直连调用对 `true` 返回 `worktree_requires_persistent_host`。续接时省略 `worktree` 沿用已绑定工作区，显式改变模式返回 `worktree_binding_mismatch`。`independent` 只控制批次调度。[Core 同级 worktree](architecture.md#core-同级-worktree)
 
 `ask_user` 开始等待时暂停共享的有效耗时计时，最后一个问题结束后恢复计时。根问题可等待超过 10 分钟，子问题受外层 `task` 的 10 分钟截止时间约束。Esc、Ctrl+C 和 Engine 关闭会取消等待。
 
@@ -79,7 +83,7 @@ Core 路径由宿主调度器派发和等待 `task` 批次。已绑定宿主回�
 
 子任务共享根轮的预算。Core 下每次调用还受本节点及祖先链的有效预算约束。Core 若已为节点记录首次显式绝对截止，续接也须遵守该截止。`task` 的外层超时只约束当次调用。[预算计量](../../internal/agent/budget.go) · [截止记录](../../internal/core/tree_tasks.go)
 
-子任务同步返回 `task_id`、`result` 和可选 `error`，子会话消息独立保存。目标独立且修改文件不重叠的任务可设 `independent=true`。连续的独立任务组成一批，Core 通过全局 FIFO 执行槽调度，直连 CLI / TUI 的独立批次最多使用两个 worker。结果按声明顺序保存，整批结算后才继续后续工具。取消后优先保存已完成的真实结果，再为确定未执行的项补写 `not_executed`。收尾补写和文件会话 `io.lock` 等待使用运行树的截止时间。子结果文字最多 10000 字节。[宿主调度](architecture.md#core-执行槽调度) · [工具执行与保存](../../internal/agent/execution.go)
+子任务同步返回 `task_id`、`result` 和可选 `error`，子会话消息独立保存。绑定已确认 worktree 的调用还返回 `worktree_key` 和 `base_commit`，可在 `<config>/platform/v2/worktrees/<worktree_key>` 找到成果。目标独立且修改文件不重叠的任务可设 `independent=true`。连续的独立任务组成一批，Core 通过全局 FIFO 执行槽调度，直连 CLI / TUI 的独立批次最多使用两个 worker。结果按声明顺序保存，整批结算后才继续后续工具。取消后优先保存已完成的真实结果，再为确定未执行的项补写 `not_executed`。收尾补写和文件会话 `io.lock` 等待使用运行树的截止时间。子结果文字最多 10000 字节。[宿主调度](architecture.md#core-执行槽调度) · [工具执行与保存](../../internal/agent/execution.go)
 
 源码见[装配入口](../../internal/agent/features.go)、[技能](../../internal/agent/feature_skills.go)和[子会话](../../internal/agent/feature_task.go)。
 

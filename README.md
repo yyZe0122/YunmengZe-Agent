@@ -108,6 +108,8 @@ The first root turn with recorded limits fixes `chat.task.max_depth` (default `5
 
 `chat.task.max_concurrency` sets the number of execution slots shared by all workspaces and trees in a Core instance (default `2`, range `1`–`16`). A parent waiting for a child batch yields its slot and rejoins the FIFO queue when the batch settles. The in-process CLI and TUI run up to two independent leaf tasks concurrently. [Core task scheduling](docs/wiki/architecture.md#core-执行槽调度)
 
+In persistent Core, `task` accepts `worktree: true` to request a sibling checkout. Core pins the parent workspace's Git repository and current commit at admission and creates a detached checkout at `<config>/platform/v2/worktrees/<tree_id>-<task_id>`. It registers the checkout only with the verified repository, including when repositories are nested, and rejects new allocations from managed worktrees. The isolated task and descendants sharing its directory use file tools within the checkout, excluding `.git`, with Shell and MCP disabled. Confirmed checkouts survive task completion, failure, cancellation and Core restarts. [Core worktrees](docs/wiki/architecture.md#core-同级-worktree)
+
 Core cancellation cascades from a root or selected subtree to its active descendants. The affected calls share a three-second cleanup window from the first effective trigger for process termination, final writes and lease release. Session I/O lock waits respect that deadline. Healthy MCP connections can be reused when resuming a child task and close concurrently on shutdown. [Execution and cancellation](docs/wiki/architecture.md#错误与取消)
 
 The following switches default to `true`, including when omitted. Set a switch to `false` to disable that capability. Existing sessions remain stored.

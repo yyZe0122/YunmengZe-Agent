@@ -85,6 +85,14 @@ M1.3 的历史起始记录可同时缺少 `selection` 和 `rules`，M2.1 的历�
 
 M1.3–M2.3 的已提交历史按原格式冷重放，包括仅有 `task.admitted` 的旧节点。原父节点可通过宿主续接旧 `native_sync` 子任务，沿用节点 ID、绑定、首轮权限和已记录的预算上限，权限继续排除 `Task`。缺少选择记录的旧叶子在实际续接时核验私有会话，首次按新格式准入时建立预算上限。旧树首次绑定结构上限时，历史深度或节点数超限会分别返回 `tree_depth_limit` 或 `tree_node_limit`，旧树头仍可查询。缺少 `run.finished` 的旧轮查询返回 `run_unresolved`，冷查询直接读取日志。[历史投影](../../internal/core/tree.go) · [续接准入](../../internal/core/tree_tasks.go) · [旧树查询](../../internal/core/turn.go)
 
+### Worktree 绑定与分配
+
+新根轮的 `run.started` 记录 `worktree_version=1`。`task.admitted` 的 `worktree_mode` 为 `inherit` 或 `isolated`。首次独立准入的 `worktree` 对象固定目录键 `key`、目标仓顶层 `repo_root` 及其身份 `repo_id`、规范化的 `common_dir` 及其身份 `common_id` 和完整基线 `base_commit`。共享节点通过已提交的父边继承工作区，续接沿用首次绑定。[根轮记录](../../internal/core/turn.go) · [准入记录](../../internal/core/tree_tasks.go) · [Worktree 元数据](../../internal/core/tree_worktree.go)
+
+`worktree.allocated` 用 `run_id`、`task_id` 和 `admission_seq` 指向当次准入，记录目录键 `key`、实测 `oid`、`directory_id` 和 `registration_id`。确认提交后，Core 才在内部节点状态中记为已保留（`retained`），供后续调用及重放使用。IPC 1.3 沿用既有 `TreeNode` 结构，分配元数据由树事件承载。[分配记录校验](../../internal/core/tree_worktree.go) · [事件投影](../../internal/core/tree.go)
+
+热提交与冷重放共验版本、父链、键的由来、完整 OID、分配唯一性及续接绑定。字段缺失或为 `null`、嵌套或重复分配、准入序号错配及续接改绑均返回 `storage_error`，只发布合法且已确认的日志前缀。M1.3–M2.4 的合法历史按共享工作区解释，当时的节点续接沿用原归属。历史只读查询只用已提交日志，即使工作区已删除也不会调用 Git 或重新创建目录。实际续接时才复核磁盘上的目录和 Git 登记。[提交与重放](../../internal/core/tree.go) · [续接核验](../../internal/core/worktree.go)
+
 ## v1 历史与续写分支
 
 内部 `session.History` 在打开时只解析路径。`ListV1` 按工作区列出最多 200 条根会话，按更新时间倒序排列，同一时间按原 ID 升序。`ReadV1` 从权威日志还原会话、摘要、回放和全部消息，也可浏览子会话或按锚点读取冻结前缀。`NewMemoryHistory` 复制调用方提供的 v1 文件字节，并在内存中读历史和追加 v2 事件。源码见[历史读取](../../internal/session/v1_history.go)。

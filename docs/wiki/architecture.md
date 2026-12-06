@@ -93,6 +93,16 @@ Core 在树锁内核验活动运行租约和父节点当次调用，校验归属
 
 父任务持槽完成本批准入和拒绝。有子项获准时，Core 在一次调度决定中登记父任务等待的批次、归还父槽并将获准子项送入就绪队列。最后一个子项结算后，仍有效的父任务进入队尾，重新获槽才继续推理或执行后续工具。等待期间父任务保留树和私有会话租约。即使只有一个执行槽，三层 Native 任务 `A → B → C` 也能逐级运行，再按 `C → B → A` 返回。[执行槽与取消](../../internal/core/scheduler.go) · [批次派发与唤醒](../../internal/core/scheduler_turn.go)
 
+### Core 同级 worktree
+
+独立 worktree 准入要求父调用的实际工作区是 Git 顶层。Core 检查目录自身的 `.git`、Git 报告的顶层和 common-dir，以及已有 linked worktree 的反向登记，再固定 `HEAD^{commit}` 的完整 OID。相互嵌套的独立仓库各用自己的 Git 管理目录，Core 只更新已核验的目标仓登记。子任务获槽后，Core 按固定 OID 执行 `git worktree add --detach`，源仓后续移动 HEAD 或修改工作区均不改变检出基线。宿主 Git 使用固定工作目录、明确的参数和最小进程环境，屏蔽继承的 Git 定位变量和凭据，禁用系统及全局配置、hooks 和网络补取，拒绝需要外部检出过滤器的提交。[仓库核验与 Git 环境](../../internal/core/worktree_git.go) · [基线与分配](../../internal/core/worktree.go)
+
+分配目录是 `<config>/platform/v2/worktrees/` 的直接子目录，名称 `<tree_id>-<task_id>` 由宿主生成。根目录按需创建，须位于 Git 工作树、Git 管理目录、系统桌面和临时目录之外。已有 worktree 的节点及共享该目录的后代再申请独立目录时，Core 返回 `worktree_nested_forbidden`。从受管目录、子目录或其路径别名另开树申请时也会被拒绝，切换配置目录后仍可用真实路径、目录身份和 Git 双向登记识别受管检出。[目录和归属核验](../../internal/core/worktree_paths.go) · [子节点准入](../../internal/core/tree_tasks.go)
+
+Core 核验检出 OID、工作区与 Git 登记身份并确认 `worktree.allocated` 提交后，才将目录交给 Native。子会话、文件工具、项目规则和技能使用该目录，共享后代沿用目录和权限上限。已确认的目录跨任务完成、失败、取消、空闲退出和 Core 重启保留。按原父节点续接时，Core 核验目录、目标仓及登记。目录可有未提交的改动，detached HEAD 可停留在固定基线或指向其后代提交。绑定失效时在启动子任务前报错。保存成果后，可从目标仓用 `git worktree remove` 显式清理。[分配与续接](../../internal/core/worktree.go) · [Native 子会话](../../internal/agent/feature_task.go)
+
+分配确认前失败或取消时，Core 通过 `proctree` 跟踪和回收 Git 检出进程树，并定点回滚本次分配的目录及 Git 登记。提交结果不明时先用 `ConfirmEvent` 核实。取消、到期或关停时，进程回收、回滚和日志确认共用首次有效触发起 3 秒的截止 `D`。若仍有写者、回滚失败或无法确认提交归属，Core 封住受影响的执行入口，报告目录键及未决状态，保留可能已交付的成果。[Git 进程回收](../../internal/core/worktree_git.go) · [日志确认与回滚](../../internal/core/worktree.go)
+
 ## 本机 IPC 线协议
 
 每帧以 4 字节大端整数记录载荷长度，随后是 1 字节至 1 MiB 的 UTF-8 JSON 对象。`kind` 区分握手、请求、回执、快照和事件。固定字段区分大小写，事件 `payload` 保留原始 JSON 值。所有树游标在线上使用十进制字符串。[帧编解码](../../internal/localipc/frame.go)
@@ -145,7 +155,7 @@ Engine 在各轮重建的工具注册表之间共享一份文件证明缓存。�
 
 `read` 使用固定缓冲逐块扫描，只保留当前页。默认模式同时校验 UTF-8、计算原始字节哈希和统计行数。快页读取到页满即停止，字节游标直接定位。初始大小超过 8 MiB 或默认扫描越过上限时使用快页，已有证明保持原值。返回前按完整序列化 JSON 校验页大小，保留可继续的行号或原始字节位置。源码见[文件读取](../../internal/tools/read.go)。
 
-[子会话](../../internal/agent/feature_task.go)通过 `task` 执行，共享 Engine 和工作目录。子会话独立保存消息，父会话接收子任务结果。`task_id` 续接保留角色、模型及节点权限上限。Core 通过执行槽调度子任务。直连 CLI 和 TUI 同步执行叶子子会话，连续的 `independent=true` 调用最多使用两个 worker。调用模型根据目标和修改文件是否重叠判断独立性。内置文件修改串行执行并检查哈希冲突，共享目录中的外部 shell 和编辑器可并行修改文件。模型回退规则见[配置](configuration.md)。
+Native 子会话通过 `task` 执行并复用 Engine。工作目录默认继承自父会话，Core 也可分配独立 worktree。子会话独立保存消息，父会话接收子任务结果。`task_id` 续接保留角色、模型及节点权限上限。Core 通过执行槽调度子任务。直连 CLI 和 TUI 同步执行叶子子会话，连续的 `independent=true` 调用最多使用两个 worker。调用模型根据目标和修改文件是否重叠判断独立性。内置文件修改串行执行并检查哈希冲突，共享目录中的外部 shell 和编辑器可并行修改文件。[Core 同级 worktree](#core-同级-worktree) · [模型回退规则](configuration.md)
 
 ## 上下文与压缩
 

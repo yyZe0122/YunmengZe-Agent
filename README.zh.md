@@ -108,6 +108,8 @@ Core 在首个新格式根轮为整棵树冻结 `chat.task.max_depth`（默认 `
 
 `chat.task.max_concurrency` 设置同一 Core 内所有工作区和任务树共用的执行槽数量，默认 `2`，范围 `1`–`16`。父任务等待子批次时归还执行槽，批次结算后进入 FIFO 队尾。直连 CLI 和 TUI 最多并行执行两个独立叶子任务。[Core 执行槽调度](docs/wiki/architecture.md#core-执行槽调度)
 
+持久化 Core 支持通过 `task` 的 `worktree: true` 申请同级 worktree。Core 在准入时固定父工作区的 Git 仓库与当前提交，在 `<config>/platform/v2/worktrees/<tree_id>-<task_id>` 以 detached HEAD 检出。内外仓各自管理 Git 登记，Core 只向已核验的目标仓登记，并拒绝从受管 worktree 再申请独立目录。隔离任务和共享该目录的后代只能用文件工具访问目录内的用户文件，`.git` 受保护，Shell 和 MCP 均禁用。分配确认后，目录在任务完成、失败、取消及 Core 重启后保留。[Core 同级 worktree](docs/wiki/architecture.md#core-同级-worktree)
+
 Core 取消可从根任务或指定子树级联到活动后代。受影响的调用从首次有效触发起共用 3 秒收尾宽限，用于终止进程、补写记录和释放租约。会话 `io.lock` 按该截止时间等待。健康的 MCP 连接可在子任务续接时复用，Engine 关闭时并发释放。[执行与取消](docs/wiki/architecture.md#错误与取消)
 
 以下开关默认均为 `true`，省略时也保持启用。设为 `false` 可关闭对应能力，已有会话继续保留。
