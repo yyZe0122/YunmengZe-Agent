@@ -37,7 +37,11 @@ func Path(workspace, p string) (string, error) {
 }
 func digest(b []byte) string { sum := sha256.Sum256(b); return hex.EncodeToString(sum[:]) }
 func ReadFile(path string, maxBytes int64) ([]byte, error) {
-	f, _, e := openRegularReadFile(path)
+	return (Env{}).readUserFile(path, maxBytes)
+}
+
+func (env Env) readUserFile(path string, maxBytes int64) ([]byte, error) {
+	f, _, e := env.openRegularUserFile(path)
 	if e != nil {
 		return nil, e
 	}
@@ -49,8 +53,8 @@ func ReadFile(path string, maxBytes int64) ([]byte, error) {
 	return b, e
 }
 
-func openRegularReadFile(path string) (*os.File, int64, error) {
-	f, err := openReadFile(path)
+func (env Env) openRegularUserFile(path string) (*os.File, int64, error) {
+	f, err := env.openUserFile(path)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -154,7 +158,7 @@ func (r *Registry) files(versions *FileVersions) {
 				}
 				expected = strings.ToLower(*a.Expected)
 			}
-			p, err := Path(e.Workspace, a.Path)
+			p, err := e.FilePath(a.Path)
 			if err != nil {
 				return nil, err
 			}
@@ -180,7 +184,7 @@ func (r *Registry) files(versions *FileVersions) {
 				if cached == "" && expected == "" {
 					return nil, errors.New("file already exists. Read it fully or provide expected_sha256")
 				}
-				b, err = ReadFile(targetPath, fileSizeLimit)
+				b, err = e.readUserFile(targetPath, fileSizeLimit)
 				if err != nil {
 					return nil, err
 				}
@@ -255,7 +259,7 @@ func (r *Registry) files(versions *FileVersions) {
 				return nil, err
 			}
 			content := []byte(a.Content)
-			published, err := atomicWrite(ctx, targetPath, content, exists)
+			published, err := e.publishUserFile(ctx, targetPath, content, exists)
 			var hash string
 			if published {
 				hash = digest(content)
@@ -265,7 +269,7 @@ func (r *Registry) files(versions *FileVersions) {
 			if err != nil {
 				return nil, err
 			}
-			return map[string]any{"path": p, "sha256": hash, "diff": changePreview(string(b), a.Content)}, nil
+			return map[string]any{"path": e.displayFilePath(p), "sha256": hash, "diff": changePreview(string(b), a.Content)}, nil
 		}})
 	}
 }

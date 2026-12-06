@@ -112,7 +112,11 @@ func (c *Core) turnOptions(call *scheduledCall) driver.TurnOptions {
 				t.mu.Lock()
 				defer t.mu.Unlock()
 				node := t.state.nodes[taskID]
-				return node.selection, c.canExecute(call) && node.parent == ref.TaskID && node.selection.Driver != ""
+				if node.parent != ref.TaskID || t.lease.Load() != r || t.problem != nil || !c.canExecute(call) ||
+					t.state.calls[ref.TaskID].selection.Permission&driver.Task == 0 {
+					return driver.Selection{}, false
+				}
+				return node.selection, true
 			},
 			Admit: func(ctx context.Context, req driver.NodeSpec) (AdmittedNode, error) {
 				return c.admitChild(ctx, ref, req)
@@ -241,7 +245,9 @@ func (c *Core) dispatchBatch(ctx context.Context, parent *scheduledCall, batch [
 		call := r.calls[node.TaskID]
 		c.mu.Unlock()
 		call.settle = func(out driver.TaskResult) {
-			out.Node = node
+			if out.Node.TaskID == "" {
+				out.Node = node
+			}
 			settled <- childCompletion{i, out}
 		}
 		children = append(children, childDispatch{i, call, node, make(chan struct{})})
@@ -292,14 +298,15 @@ func (c *Core) dispatchBatch(ctx context.Context, parent *scheduledCall, batch [
 
 func (c *Core) runScheduledChild(child childDispatch, run func(context.Context, AdmittedNode, driver.TurnOptions) (string, error), batchErr error) {
 	call := child.call
-	out := driver.TaskResult{Err: batchErr}
+	out := driver.TaskResult{Node: child.node, Err: batchErr}
 	if out.Err == nil && c.waitSlot(call, child.ready) {
-		if child.node.Selection.Driver != driver.NativeID {
+		out.Err = c.bindTaskWorkspace(call, &out.Node)
+		if out.Err == nil && out.Node.Selection.Driver != driver.NativeID {
 			out.Err = c.markRunning(call)
 		}
 		if out.Err == nil && c.canExecute(call) {
 			out.Executed = true
-			out.Text, out.Err = run(call.ctx, child.node, c.turnOptions(call))
+			out.Text, out.Err = run(call.ctx, out.Node, c.turnOptions(call))
 		}
 	}
 	t := call.run.tree

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -23,6 +24,7 @@ type Env struct {
 	ReadOnly   bool
 	Child      bool
 	Permission *driver.Permission
+	Worktree   *os.Root
 	Progress   func(string)
 }
 
@@ -109,6 +111,9 @@ func (r *Registry) Definitions(env Env) []providerapi.ToolDefinition {
 }
 
 func (t Tool) denied(env Env) string {
+	if env.Worktree != nil && t.Effects&driver.WorktreeForbiddenEffects != 0 {
+		return " is unavailable in an isolated worktree"
+	}
 	if env.ReadOnly && !t.ReadOnly {
 		return " is unavailable in plan mode"
 	}

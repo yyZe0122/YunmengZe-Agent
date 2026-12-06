@@ -18,6 +18,7 @@ type NodeSpec struct {
 	Selection  Selection
 	Permission *Permission
 	Budget     BudgetRequest
+	Worktree   *bool
 }
 
 type BudgetRequest struct {
@@ -45,11 +46,15 @@ type BudgetMeter func(ParentRef) (BudgetSample, bool)
 
 type AdmittedNode struct {
 	ParentRef
-	ParentTaskID string
-	Depth        int
-	Lineage      []string
-	Selection    Selection
-	Budget       TaskBudget
+	ParentTaskID         string
+	Depth                int
+	Lineage              []string
+	Selection            Selection
+	Budget               TaskBudget
+	Workspace            string // actual workspace at dispatch
+	WorktreeKey          string // present only for a retained worktree
+	BaseCommit           string
+	CreateMissingSession bool // a retained binding resumed before its first task_start
 }
 
 // TaskWork has passed tool validation. Run is called after the host grants a slot.
@@ -91,8 +96,14 @@ func (c Cancellation) Error() string { return c.Cause.Error() }
 func (c Cancellation) Unwrap() error { return c.Cause }
 
 const (
-	TaskParentMismatch SelectionError = "task_parent_mismatch"
-	TreeDepthLimit     SelectionError = "tree_depth_limit"
-	TreeNodeLimit      SelectionError = "tree_node_limit"
-	TaskBudgetExceeded SelectionError = "task_budget_exceeded"
+	TaskParentMismatch      SelectionError = "task_parent_mismatch"
+	TreeDepthLimit          SelectionError = "tree_depth_limit"
+	TreeNodeLimit           SelectionError = "tree_node_limit"
+	TaskBudgetExceeded      SelectionError = "task_budget_exceeded"
+	WorktreeRequiresHost    SelectionError = "worktree_requires_persistent_host"
+	WorktreeNested          SelectionError = "worktree_nested_forbidden"
+	WorktreeBindingMismatch SelectionError = "worktree_binding_mismatch"
+	WorktreeUnresolved      SelectionError = "worktree_unresolved"
 )
+
+const WorktreeForbiddenEffects = Shell | MCP

@@ -11,10 +11,12 @@ import (
 	"os/exec"
 	"sync"
 	"syscall"
+	"time"
 )
 
 type platformProcess struct {
 	mu          sync.Mutex
+	retainGroup bool
 	waitStarted bool
 	autoReaped  bool
 	watchErr    error
@@ -32,6 +34,15 @@ func Prepare(cmd *exec.Cmd) {
 
 // Start starts a managed command with a pipe to observe inherited handles.
 func Start(cmd *exec.Cmd) (*Process, error) {
+	return start(cmd, false)
+}
+
+// StartTracked keeps the group identity until the caller completes teardown.
+func StartTracked(cmd *exec.Cmd) (*Process, error) {
+	return start(cmd, true)
+}
+
+func start(cmd *exec.Cmd, retainGroup bool) (*Process, error) {
 	reader, writer, err := os.Pipe()
 	if err != nil {
 		return nil, err
@@ -46,15 +57,16 @@ func Start(cmd *exec.Cmd) (*Process, error) {
 		_ = reader.Close()
 		return nil, err
 	}
-	return reap(cmd, reader), nil
+	return reap(cmd, reader, retainGroup), nil
 }
 
 // Reap takes ownership of cmd.Wait for an already started command. Call Release
 // after the last tree operation.
-func Reap(cmd *exec.Cmd) *Process { return reap(cmd, nil) }
+func Reap(cmd *exec.Cmd) *Process { return reap(cmd, nil, false) }
 
-func reap(cmd *exec.Cmd, sentinel *os.File) *Process {
+func reap(cmd *exec.Cmd, sentinel *os.File, retainGroup bool) *Process {
 	p := newProcess(cmd)
+	p.retainGroup = retainGroup
 	p.exited = make(chan struct{})
 	p.reap = make(chan struct{})
 	p.sentinel = sentinel
@@ -65,23 +77,27 @@ func reap(cmd *exec.Cmd, sentinel *os.File) *Process {
 			close(p.sentinelDone)
 		}()
 	}
-	go p.watch(cmd)
+	go p.watch(cmd, retainGroup)
 	return p
 }
 
-func (p *Process) watch(cmd *exec.Cmd) {
+func (p *Process) watch(cmd *exec.Cmd, retainGroup bool) {
 	err := watchExit(p.root.Pid)
 	autoReaped := false
 	if err == nil {
 		close(p.exited)
-		select {
-		case <-p.reap:
-		case <-p.sentinelDone:
-			// An explicit wait may already have released the group identity.
+		if retainGroup {
+			<-p.reap
+		} else {
 			select {
 			case <-p.reap:
-			default:
-				autoReaped = p.sentinelErr == nil
+			case <-p.sentinelDone:
+				// An explicit wait may already have released the group identity.
+				select {
+				case <-p.reap:
+				default:
+					autoReaped = p.sentinelErr == nil
+				}
 			}
 		}
 	}
@@ -137,7 +153,7 @@ func (p *Process) TerminateContext(ctx context.Context) Termination {
 		return Termination{Scope: Unconfirmed, Err: errors.Join(groupErr, fmt.Errorf("wait for root exit: %w", context.Cause(ctx)))}
 	}
 	p.mu.Lock()
-	watchErr := p.watchErr
+	watchErr, autoReaped, retainGroup := p.watchErr, p.autoReaped, p.retainGroup
 	p.mu.Unlock()
 	if watchErr != nil && p.state == nil {
 		return Termination{Scope: Unconfirmed, Err: errors.Join(groupErr, p.waitErr)}
@@ -153,7 +169,34 @@ func (p *Process) TerminateContext(ctx context.Context) Termination {
 			return Termination{Scope: RootOnly, Err: fmt.Errorf("read process sentinel: %w", p.sentinelErr)}
 		}
 	}
+	if retainGroup && !autoReaped {
+		if !await(ctx, p.waited) {
+			return Termination{Scope: Unconfirmed, Err: fmt.Errorf("wait for root reap: %w", context.Cause(ctx))}
+		}
+		if err := waitGroupGone(ctx, p.root.Pid); err != nil {
+			return Termination{Scope: RootOnly, Err: err}
+		}
+	}
 	return Termination{Scope: Tree}
+}
+
+func waitGroupGone(ctx context.Context, pgid int) error {
+	poll := time.NewTicker(10 * time.Millisecond)
+	defer poll.Stop()
+	for {
+		err := syscall.Kill(-pgid, 0)
+		if errors.Is(err, syscall.ESRCH) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("check process group exit: %w", err)
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("wait for process group exit: %w", context.Cause(ctx))
+		case <-poll.C:
+		}
+	}
 }
 
 func newPipe(parentReads bool) (parent, child *os.File, err error) {

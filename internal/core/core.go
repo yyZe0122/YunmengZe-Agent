@@ -57,6 +57,8 @@ type Core struct {
 
 	configMu sync.Mutex
 	snapshot *providerconfig.Snapshot
+
+	worktreeTests worktreeTestHooks
 }
 
 // shutdownCutoff keeps terminal writes independent of run cancellation and
@@ -85,11 +87,12 @@ func (ctx *shutdownCutoff) Err() error {
 }
 
 type startOptions struct {
-	listen  func(context.Context, endpoint.Endpoint) (net.Listener, error)
-	log     treeLog
-	factory engineFactory
-	drivers []driverRegistration
-	idleFor time.Duration
+	listen        func(context.Context, endpoint.Endpoint) (net.Listener, error)
+	log           treeLog
+	factory       engineFactory
+	drivers       []driverRegistration
+	idleFor       time.Duration
+	worktreeTests worktreeTestHooks
 }
 
 // Start takes ownership of the endpoint. ctx applies only to startup.
@@ -129,7 +132,8 @@ func start(ctx context.Context, configDir string, options startOptions) (*Core, 
 		endpoint: ep, listener: listener, instance: session.NewID(), log: options.log,
 		factory: options.factory, drivers: drivers, idleFor: options.idleFor, done: make(chan struct{}),
 		conns: make(map[net.Conn]struct{}), trees: make(map[string]*turnTree),
-		turns: make(map[*turn]struct{}),
+		turns:         make(map[*turn]struct{}),
+		worktreeTests: options.worktreeTests,
 	}
 	c.server, err = localipc.NewServer(c.instance, []string{"tree", localipc.TurnSelection, localipc.TurnRules, localipc.TurnDeadline}, c)
 	if err != nil {

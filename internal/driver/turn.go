@@ -57,8 +57,10 @@ type Handle interface {
 type TaskHooks struct {
 	Parent    ParentRef
 	BindMeter func(BudgetMeter)
-	Lookup    func(taskID string) (Selection, bool)
-	Admit     func(context.Context, NodeSpec) (AdmittedNode, error)
-	Dispatch  func(context.Context, []TaskWork) []TaskResult
-	Cancel    func(Cancellation)
+	// Lookup verifies ownership for the active parent. An owned legacy Native
+	// child may have a zero Selection if its history predates selections.
+	Lookup   func(taskID string) (Selection, bool)
+	Admit    func(context.Context, NodeSpec) (AdmittedNode, error)
+	Dispatch func(context.Context, []TaskWork) []TaskResult
+	Cancel   func(Cancellation)
 }

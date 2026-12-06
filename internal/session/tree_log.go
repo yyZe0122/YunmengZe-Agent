@@ -86,6 +86,8 @@ func OpenTreeLog(configDir string) (*TreeLog, error) {
 	}, nil
 }
 
+func (l *TreeLog) Persistent() bool { return l.dir != "" }
+
 // Append commits one event if expectedSeq matches the current head. Only an
 // expected sequence of zero can create a tree.
 func (l *TreeLog) Append(ctx context.Context, treeID string, expectedSeq int64, typ string, payload json.RawMessage) (int64, error) {

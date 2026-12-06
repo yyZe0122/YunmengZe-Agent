@@ -9,6 +9,14 @@ import (
 )
 
 func evalExistingPath(path string) (string, error) {
+	return finalPath(path, strings.HasPrefix(path, `\\?\`) || strings.HasPrefix(path, `\\.\`))
+}
+
+// RealPath resolves an existing path with a DOS drive or UNC spelling for
+// consumers such as Git that do not use the endpoint's volume GUID spelling.
+func RealPath(path string) (string, error) { return finalPath(path, false) }
+
+func finalPath(path string, keepPrefix bool) (string, error) {
 	name, err := windows.UTF16PtrFromString(Win32Path(path))
 	if err != nil {
 		return "", err
@@ -28,7 +36,7 @@ func evalExistingPath(path string) (string, error) {
 		}
 		if n < uint32(len(buf)) {
 			resolved := windows.UTF16ToString(buf[:n])
-			if strings.HasPrefix(path, `\\?\`) || strings.HasPrefix(path, `\\.\`) {
+			if keepPrefix {
 				return resolved, nil
 			}
 			if share, ok := strings.CutPrefix(resolved, `\\?\UNC\`); ok {

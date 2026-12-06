@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 
@@ -52,6 +53,9 @@ func (e *Engine) Run(ctx context.Context, id, input string, options RunOptions) 
 func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, budget *runBudget) (_ string, err error) {
 	token, release, err := e.acquireSession(ctx, id)
 	if err != nil {
+		if options.taskParent.ID != "" && errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("private task session %s is missing: %w", id, err)
+		}
 		return "", err
 	}
 	var startedTask bool
@@ -68,7 +72,7 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 		return "", err
 	}
 	if parent := options.taskParent; parent.ID != "" {
-		if s.ParentID != parent.ID || s.Workspace != parent.Workspace {
+		if s.ParentID != parent.ID || s.Workspace != options.taskWorkspace {
 			return "", driver.TaskParentMismatch
 		}
 		selected := options.Selection
@@ -95,6 +99,9 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 	}
 	if s.Mode == session.Plan {
 		permission &^= driver.MutatingEffects
+	}
+	if options.worktree != nil {
+		permission &^= driver.WorktreeForbiddenEffects
 	}
 	if s.ParentID != "" && (options.Tasks.Dispatch == nil || options.taskParent.ID == "") {
 		permission &^= driver.Task
@@ -128,7 +135,7 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 		}
 		startedTask = true
 	}
-	catalog, diagnostics := e.Skills(s.Workspace)
+	catalog, diagnostics := e.skills(s.Workspace, options.worktree)
 	for _, diagnostic := range diagnostics {
 		options.emit(Event{Type: "info", Text: "Skill skipped: " + diagnostic.Error()})
 	}
@@ -146,11 +153,14 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 	if _, err = e.store.AppendWithLease(ctx, id, token, providerapi.Message{Role: providerapi.RoleUser, Content: input}, providerapi.Usage{}); err != nil {
 		return "", err
 	}
-	env := tools.Env{Workspace: s.Workspace, SessionID: id, ReadOnly: s.Mode == session.Plan, Child: s.ParentID != "", Permission: &permission}
+	env := tools.Env{Workspace: s.Workspace, SessionID: id, ReadOnly: s.Mode == session.Plan, Child: s.ParentID != "", Permission: &permission, Worktree: options.worktree}
 	defs := registry.Definitions(env)
 	toolTokens := contextpack.EstimateTools(defs)
 	inputWindow := contextpack.UsableWindow(b.config.ContextWindow, b.config.MaxTokens, 0)
 	system := systemMessages(s, catalog, skillCatalogBudget(inputWindow, toolTokens), rules.Text, permission)
+	if options.worktree != nil {
+		system[1].Content += "\nThis task uses an isolated worktree. Use workspace-relative file paths. Shell and MCP are unavailable."
+	}
 	key := calibrationKey{b.config.ProviderID, b.config.ModelID, requestMain}
 	if env.Child {
 		key.kind = requestChild

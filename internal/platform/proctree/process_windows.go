@@ -21,6 +21,7 @@ const taskkillBudget = 1500 * time.Millisecond
 type platformProcess struct {
 	identity    *os.Process
 	identityErr error
+	job         windows.Handle
 }
 
 func Prepare(cmd *exec.Cmd) {
@@ -48,14 +49,20 @@ func Reap(cmd *exec.Cmd) *Process {
 
 func (p *Process) allowWait() {} // Wait does not release the Windows identity.
 
-// Release frees the extra process handle retained for tree termination.
+// Release frees the handles retained for tree termination.
 func (p *Process) Release() {
+	if p.job != 0 {
+		_ = windows.CloseHandle(p.job)
+	}
 	if p.identity != nil {
 		_ = p.identity.Release()
 	}
 }
 
 func (p *Process) TerminateContext(ctx context.Context) Termination {
+	if p.job != 0 {
+		return terminateJob(ctx, p.job)
+	}
 	return p.terminate(ctx, taskkillCommand)
 }
 

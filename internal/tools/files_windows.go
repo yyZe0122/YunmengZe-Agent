@@ -14,6 +14,8 @@ import (
 
 func openReadFile(path string) (*os.File, error) { return os.Open(path) }
 
+func openWorktreeFile(root *os.Root, path string) (*os.File, error) { return root.Open(path) }
+
 func createStagedFile(dir string) (*os.File, error) {
 	path := filepath.Join(dir, ".starscode-write-"+rand.Text())
 	name, err := windows.UTF16PtrFromString(pathsecurity.Win32Path(path))

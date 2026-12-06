@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -39,10 +40,25 @@ func (e *Engine) registerSkills(r *tools.Registry, catalog *skillcatalog.Catalog
 }
 
 func (e *Engine) Skills(workspace string) (*skillcatalog.Catalog, []skillcatalog.Diagnostic) {
+	return e.skills(workspace, nil)
+}
+
+func (e *Engine) skills(workspace string, worktree *os.Root) (*skillcatalog.Catalog, []skillcatalog.Diagnostic) {
 	if !e.Config.SkillsEnabled() {
 		return &skillcatalog.Catalog{}, nil
 	}
-	return skillcatalog.Discover([]skillcatalog.Root{{Path: filepath.Join(e.ConfigDir, "skills"), Source: skillcatalog.SourceUser}, {Path: filepath.Join(workspace, ".starscode", "skills"), Source: skillcatalog.SourceProject}})
+	roots := []skillcatalog.Root{{Path: filepath.Join(e.ConfigDir, "skills"), Source: skillcatalog.SourceUser}}
+	project := filepath.Join(workspace, ".starscode", "skills")
+	if worktree != nil {
+		env := tools.Env{Workspace: workspace, Worktree: worktree}
+		var err error
+		project, err = env.FilePath(filepath.Join(".starscode", "skills"))
+		if err != nil {
+			catalog, diagnostics := skillcatalog.Discover(roots)
+			return catalog, append(diagnostics, skillcatalog.Diagnostic{Path: ".starscode/skills", Err: err})
+		}
+	}
+	return skillcatalog.Discover(append(roots, skillcatalog.Root{Path: project, Source: skillcatalog.SourceProject}))
 }
 
 func expandSkill(catalog *skillcatalog.Catalog, command, id string) (string, error) {

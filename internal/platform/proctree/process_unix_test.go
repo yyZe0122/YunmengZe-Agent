@@ -120,3 +120,31 @@ func awaitUnixTestExit(t *testing.T, process *Process) {
 		t.Fatal("root did not report exit")
 	}
 }
+
+func TestUnixTrackedTerminationConfirmsGroupWithoutSentinel(t *testing.T) {
+	cmd := exec.Command("sh", "-c", "(exec 3>&-; sleep 10) & exit 7")
+	process, err := StartTracked(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = process.Terminate(time.Now().Add(time.Second))
+		process.Release()
+	})
+	awaitUnixTestExit(t, process)
+	select {
+	case <-process.sentinelDone:
+	case <-time.After(time.Second):
+		t.Fatal("sentinel stayed open after descendant closed fd 3")
+	}
+	if err := syscall.Kill(-cmd.Process.Pid, 0); err != nil {
+		t.Fatalf("descendant group member exited early: %v", err)
+	}
+	got := process.Terminate(time.Now().Add(time.Second))
+	if got.Scope != Tree || got.Err != nil {
+		t.Fatalf("termination = %+v", got)
+	}
+	if err := syscall.Kill(-cmd.Process.Pid, 0); err != syscall.ESRCH {
+		t.Fatalf("group probe after tracked termination = %v, want ESRCH", err)
+	}
+}

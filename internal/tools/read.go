@@ -133,7 +133,7 @@ func (r *Registry) registerRead(versions *FileVersions) {
 			if err != nil {
 				return nil, err
 			}
-			path, err := Path(env.Workspace, args.path)
+			path, err := env.FilePath(args.path)
 			if err != nil {
 				return nil, err
 			}
@@ -151,7 +151,7 @@ func (r *Registry) registerRead(versions *FileVersions) {
 				defer versions.cancelRead(ticket)
 				source = ticket.target.exactPath
 			}
-			page, err := readFilePage(ctx, source, path, args, budget)
+			page, err := readUserFilePage(ctx, env, source, env.displayFilePath(path), args, budget)
 			if err != nil {
 				return nil, err
 			}
@@ -188,8 +188,8 @@ type readSource interface {
 	io.ReaderAt
 }
 
-func readFilePage(ctx context.Context, source, path string, args readArgs, budget int) (readPage, error) {
-	file, size, err := openRegularReadFile(source)
+func readUserFilePage(ctx context.Context, env Env, source, path string, args readArgs, budget int) (readPage, error) {
+	file, size, err := env.openRegularUserFile(source)
 	if err != nil {
 		return readPage{}, err
 	}

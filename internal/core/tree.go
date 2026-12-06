@@ -22,13 +22,14 @@ import (
 )
 
 const (
-	runStarted   = "run.started"
-	taskAdmitted = "task.admitted"
-	taskState    = "task.state"
-	taskCancel   = "task.cancel_requested"
-	driverOutput = "driver.event"
-	rulesApplied = "rules.applied"
-	runFinished  = "run.finished"
+	runStarted        = "run.started"
+	taskAdmitted      = "task.admitted"
+	worktreeAllocated = "worktree.allocated"
+	taskState         = "task.state"
+	taskCancel        = "task.cancel_requested"
+	driverOutput      = "driver.event"
+	rulesApplied      = "rules.applied"
+	runFinished       = "run.finished"
 
 	running   = "running"
 	queued    = "queued"
@@ -55,6 +56,7 @@ var (
 )
 
 type treeLog interface {
+	Persistent() bool
 	AppendEvent(context.Context, string, int64, string, json.RawMessage) (session.TreeEvent, error)
 	ConfirmEvent(context.Context, string, session.TreeEvent) (session.TreeEvent, error)
 	OpenReplay(context.Context, string, int64) (*session.TreeReplay, error)
@@ -103,6 +105,7 @@ type treeState struct {
 	ruleStarts       map[string][]turnRuleStart // run ID, then committed start sequence
 	recordedRules    bool                       // rules appeared on a root start
 	schedulerVersion int
+	worktreeVersion  int
 }
 
 type startRecord struct {
@@ -115,6 +118,7 @@ type startRecord struct {
 	Limits           *treeLimits     `json:"tree_limits,omitempty"`
 	Budget           *budgetRecord   `json:"budget,omitempty"`
 	SchedulerVersion int             `json:"scheduler_version,omitempty"`
+	WorktreeVersion  int             `json:"worktree_version,omitempty"`
 }
 
 type outputRecord struct {
@@ -162,7 +166,12 @@ func (c *Core) stopTree(t *turnTree, err error) error {
 		t.problem = commandError(errStorage, err)
 		c.mu.Lock()
 		if r := t.lease.Load(); r != nil && r.root != nil {
-			c.cancelCallLocked(r.root, cancelFailure, driver.Cancellation{At: time.Now(), Cause: t.problem})
+			trigger := time.Now()
+			var signal driver.Cancellation
+			if errors.As(err, &signal) {
+				trigger = signal.At
+			}
+			c.cancelCallLocked(r.root, cancelFailure, driver.Cancellation{At: trigger, Cause: t.problem})
 			c.grantSlotsLocked()
 		}
 		c.mu.Unlock()
@@ -283,22 +292,35 @@ func decodeTreeRecord(row session.TreeEvent) (any, error) {
 	switch row.Type {
 	case runStarted:
 		var record startRecord
-		var version *int
+		var version, worktrees *int
 		err := decodeRecordFields(row.Payload, map[string]any{
 			"run_id": &record.RunID, "instance_id": &record.InstanceID,
 			"workspace": &record.Workspace, "workspace_id": &record.WorkspaceID,
 		}, map[string]any{"selection": &record.Selection, "rules": &record.Rules, "tree_limits": &record.Limits,
-			"budget": &record.Budget, "scheduler_version": &version})
+			"budget": &record.Budget, "scheduler_version": &version, "worktree_version": &worktrees})
 		if err == nil && version != nil {
 			record.SchedulerVersion = *version
 			if *version != schedulerVersion {
 				return nil, errors.New("unsupported committed scheduler version")
 			}
 		}
+		if err == nil && worktrees != nil {
+			record.WorktreeVersion = *worktrees
+			if *worktrees != worktreeVersion {
+				return nil, errors.New("unsupported committed worktree version")
+			}
+		}
 		return record, err
 	case taskAdmitted:
 		var record taskAdmissionRecord
 		err := json.Unmarshal(row.Payload, &record)
+		return record, err
+	case worktreeAllocated:
+		var record worktreeAllocationRecord
+		err := decodeRecordFields(row.Payload, map[string]any{
+			"run_id": &record.RunID, "task_id": &record.TaskID, "admission_seq": &record.AdmissionSeq,
+			"key": &record.Key, "oid": &record.OID, "directory_id": &record.DirectoryID, "registration_id": &record.RegistrationID,
+		}, nil)
 		return record, err
 	case driverOutput:
 		var record outputRecord
@@ -349,62 +371,85 @@ func treeAppendContextError(ctx context.Context) error {
 }
 
 func (c *Core) commitWithConfirmation(ctx, confirmation context.Context, t *turnTree, typ string, record any) error {
+	_, err := c.commitTreeRecord(ctx, t, typ, record, func(event session.TreeEvent) (session.TreeEvent, error) {
+		return c.confirmTreeEvent(confirmation, t, event)
+	})
+	return err
+}
+
+func (c *Core) confirmTreeEvent(ctx context.Context, t *turnTree, event session.TreeEvent) (session.TreeEvent, error) {
+	if err := ctx.Err(); err != nil {
+		return session.TreeEvent{}, err
+	}
+	return c.log.ConfirmEvent(ctx, t.id, event)
+}
+
+// preserve is true when the row is committed or its ownership is uncertain.
+// An external allocation must survive either outcome, even if publishing fails.
+func (c *Core) commitTreeRecord(ctx context.Context, t *turnTree, typ string, record any, confirm func(session.TreeEvent) (session.TreeEvent, error)) (preserve bool, err error) {
+	stop := func(err error, preserve bool) error {
+		if allocation, ok := record.(worktreeAllocationRecord); ok {
+			if preserve {
+				err = worktreeProblem{key: allocation.Key, status: "checkout preserved, allocation confirmation or publication incomplete", cause: err}
+			} else {
+				err = fmt.Errorf("worktree %s: %w", allocation.Key, err)
+			}
+		}
+		return c.stopTree(t, err)
+	}
 	if err := treeAppendContextError(ctx); err != nil {
-		return err
+		return false, err
 	}
 	state := t.state
 	seq := state.view.Seq + 1
 	view, err := state.project(seq, record, c.drivers)
 	if err != nil {
-		return err
+		return false, commandError(errStorage, err)
 	}
 	payload, err := json.Marshal(record)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := checkFrames(view, typ, payload); err != nil {
-		return err
+		return false, err
 	}
 	if err := treeAppendContextError(ctx); err != nil {
-		return err
+		return false, err
 	}
 	event, err := c.log.AppendEvent(ctx, t.id, state.view.Seq, typ, payload)
 	if errors.Is(err, session.ErrTreeCommitUnknown) {
-		if err := confirmation.Err(); err != nil {
-			return c.stopTree(t, err)
-		}
-		event, err = c.log.ConfirmEvent(confirmation, t.id, event)
+		event, err = confirm(event)
 		if err != nil {
-			return c.stopTree(t, err)
+			return true, stop(errors.Join(session.ErrTreeCommitUnknown, err), true)
 		}
 	}
 	if err != nil {
 		if errors.Is(err, session.ErrInvalidTreeInput) {
-			return err
+			return false, err
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
 			if ctxErr == context.DeadlineExceeded && event.Seq == 0 {
-				return errAppendDeadline
+				return false, errAppendDeadline
 			}
-			return ctxErr
+			return false, ctxErr
 		}
-		return c.stopTree(t, err)
+		return false, stop(err, false)
 	}
 	if event.Seq != seq || event.Type != typ || !bytes.Equal(event.Payload, payload) {
-		return c.stopTree(t, errors.New("committed event does not match the pending projection"))
+		return true, stop(errors.New("committed event does not match the pending projection"), true)
 	}
 	if !t.seeded {
 		if err := c.server.Seed(t.id, 0, state.view); err != nil {
-			return c.stopTree(t, err)
+			return true, stop(err, true)
 		}
 		t.seeded = true
 		c.retainTree(t)
 	}
 	if err := c.server.Publish(t.id, ipcEvent(t.id, event), view); err != nil {
-		return c.stopTree(t, err)
+		return true, stop(err, true)
 	}
 	state.apply(view, record)
-	return nil
+	return true, nil
 }
 
 func ipcEvent(treeID string, row session.TreeEvent) localipc.TreeEvent {
@@ -468,6 +513,10 @@ func (s *treeState) project(seq int64, record any, drivers map[string]registered
 		} else if s.schedulerVersion != 0 {
 			return bad, errors.New("committed scheduler version disappeared")
 		}
+		if row.WorktreeVersion == 0 && s.worktreeVersion != 0 ||
+			row.WorktreeVersion != 0 && (row.WorktreeVersion != worktreeVersion || row.SchedulerVersion == 0) {
+			return bad, errors.New("invalid committed worktree version")
+		}
 		view.TreeState = []localipc.TreeNode{{TaskID: view.TreeID, State: rootState}}
 		view.PartialText = nil
 	case taskAdmissionRecord:
@@ -481,6 +530,10 @@ func (s *treeState) project(seq int64, record any, drivers map[string]registered
 		return s.projectTaskState(view, row)
 	case taskCancelRecord:
 		if err := s.checkTaskCancel(row); err != nil {
+			return bad, err
+		}
+	case worktreeAllocationRecord:
+		if err := s.checkWorktreeAllocation(row); err != nil {
 			return bad, err
 		}
 	case outputRecord:
@@ -529,6 +582,7 @@ func (s *treeState) apply(view localipc.TreeView, record any) {
 		s.runs[row.RunID] = running
 		s.selection = driver.Selection(row.Selection)
 		s.schedulerVersion = row.SchedulerVersion
+		s.worktreeVersion = row.WorktreeVersion
 		s.recordedRules = row.Rules != nil
 		s.ruleStarts[row.RunID] = []turnRuleStart{{seq: view.Seq, taskID: view.TreeID, rules: row.Rules}}
 		s.nodes[view.TreeID] = taskNode{}
@@ -557,9 +611,20 @@ func (s *treeState) apply(view localipc.TreeView, record any) {
 		if node.budget.Deadline.IsZero() && !row.FirstDeadline.IsZero() {
 			node.budget.Deadline = time.Time(row.FirstDeadline)
 		}
+		if row.Op == "create" {
+			node.worktreeOwner = s.nodes[row.ParentID].worktreeOwner
+			if row.Worktree != nil {
+				node.worktreeOwner = row.TaskID
+				node.worktree = *row.Worktree
+			}
+		}
 		s.nodes[row.TaskID] = node
 		s.calls[row.TaskID] = taskCall{seq: view.Seq, parentSeq: row.ParentSeq, state: admitted,
 			selection: driver.Selection(row.Selection), budget: row.Budget}
+	case worktreeAllocationRecord:
+		node := s.nodes[row.TaskID]
+		node.retained = row
+		s.nodes[row.TaskID] = node
 	case taskStateRecord:
 		call := s.calls[row.TaskID]
 		if row.State == running {
@@ -578,13 +643,12 @@ func (s *treeState) apply(view localipc.TreeView, record any) {
 			call.state = running
 			call.started = true
 			s.calls[event.TaskID] = call
-			if s.limits == (treeLimits{}) {
-				first := s.nodes[event.TaskID]
-				if first.selection.Driver == "" {
-					first = taskNode{parent: view.TreeID, depth: 1, source: nativeTask, selection: driver.Selection(row.Selection)}
-					s.nodes[event.TaskID] = first
-				}
+			node := s.nodes[event.TaskID]
+			if s.limits == (treeLimits{}) && node.selection.Driver == "" {
+				node = taskNode{parent: view.TreeID, depth: 1, source: nativeTask, selection: driver.Selection(row.Selection)}
 			}
+			node.started = true
+			s.nodes[event.TaskID] = node
 			s.ruleStarts[row.RunID] = append(s.ruleStarts[row.RunID], turnRuleStart{seq: view.Seq, taskID: event.TaskID, rules: row.Rules})
 		} else if event.Type == "task_end" && event.TaskID != "" && event.TaskID != view.TreeID {
 			if call, ok := s.calls[event.TaskID]; ok {

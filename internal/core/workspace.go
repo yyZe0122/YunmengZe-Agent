@@ -13,6 +13,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/agent"
 	"github.com/yyZe0122/starscode/v2/internal/driver/native"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/internal/platform/pathsecurity"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 )
@@ -51,7 +52,7 @@ func resolveWorkspace(path string) (string, os.FileInfo, string, error) {
 	if err != nil {
 		return "", nil, "", err
 	}
-	resolved, err := filepath.EvalSymlinks(path)
+	resolved, err := pathsecurity.ResolveExisting(path)
 	if err != nil {
 		return "", nil, "", err
 	}

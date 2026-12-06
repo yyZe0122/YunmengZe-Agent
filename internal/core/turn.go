@@ -233,6 +233,7 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (localipc.StartTurnRes
 	started := startRecord{
 		RunID: r.id, InstanceID: c.instance, Workspace: r.workspace, WorkspaceID: r.workspaceID,
 		Selection: selectionRecord(selection), Rules: &rules, Limits: &limits, Budget: &budget, SchedulerVersion: schedulerVersion,
+		WorktreeVersion: worktreeVersion,
 	}
 	at := time.Now()
 	appendCtx := c.life

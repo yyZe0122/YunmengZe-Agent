@@ -182,7 +182,7 @@ func (s *treeState) checkScheduledOutput(row outputRecord) error {
 	}
 	if event.Type == "task_start" {
 		if root || call.selection.Driver != driver.NativeID || call.state != queued || call.started ||
-			driver.Selection(row.Selection) != call.selection || event.Text != call.selection.Role {
+			driver.Selection(row.Selection) != call.selection || event.Text != call.selection.Role || !s.worktreeReady(id) {
 			return errors.New("native task start does not match a queued admission")
 		}
 		return nil

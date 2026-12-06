@@ -87,6 +87,7 @@ type workspaceSearch struct {
 	base             string
 	pattern          *regexp.Regexp
 	grep             bool
+	isolated         bool
 	respectGitignore bool
 	limit            int
 	report           searchReport
@@ -136,11 +137,19 @@ func runSearch(ctx context.Context, env Env, raw json.RawMessage, grep bool, max
 	if err := ctx.Err(); err != nil {
 		return JSONResult{}, err
 	}
-	root, err := os.OpenRoot(workspace)
-	if err != nil {
-		return JSONResult{}, fmt.Errorf("open search workspace: %w", err)
+	root := env.Worktree
+	if root == nil {
+		root, err = os.OpenRoot(workspace)
+		if err != nil {
+			return JSONResult{}, fmt.Errorf("open search workspace: %w", err)
+		}
+		defer root.Close()
+	} else {
+		if _, err := env.FilePath(orSearchRoot(args.Path)); err != nil {
+			return JSONResult{}, err
+		}
+		workspace = root.Name()
 	}
-	defer root.Close()
 	workspaceInfo, err := root.Stat(".")
 	if err != nil {
 		return JSONResult{}, fmt.Errorf("stat search workspace: %w", err)
@@ -152,10 +161,11 @@ func runSearch(ctx context.Context, env Env, raw json.RawMessage, grep bool, max
 
 	scan := workspaceSearch{
 		root: root, pattern: matcher, grep: grep, limit: limit,
+		isolated:         env.Worktree != nil,
 		respectGitignore: args.RespectGitignore,
 		report:           searchReport{TruncationReasons: []string{}},
 	}
-	if err := scan.start(ctx, start, searchWorkspacePruned(workspace, workspaceInfo, os.ReadDir)); err != nil {
+	if err := scan.start(ctx, start, !scan.isolated && searchWorkspacePruned(workspace, workspaceInfo, os.ReadDir)); err != nil {
 		return JSONResult{}, err
 	}
 	result, err := scan.report.result(maxOutput)
@@ -163,6 +173,13 @@ func runSearch(ctx context.Context, env Env, raw json.RawMessage, grep bool, max
 		return JSONResult{}, ctx.Err()
 	}
 	return result, err
+}
+
+func orSearchRoot(path string) string {
+	if path == "" {
+		return "."
+	}
+	return path
 }
 
 type searchPath struct {
@@ -429,7 +446,7 @@ func (s *workspaceSearch) skip(path string, mode fs.FileMode, rules []ignoreLaye
 		s.report.SkippedNonRegular++
 		return true
 	}
-	if searchIgnored(path, dir, rules) {
+	if s.isolated && worktreeGitEntry(filepath.Base(path)) || searchIgnored(path, dir, rules) {
 		s.report.SkippedIgnored++
 		return true
 	}
@@ -475,14 +492,17 @@ func (s *workspaceSearch) scanFile(ctx context.Context, path string) {
 		return
 	}
 	s.report.ScannedFiles++
-	absolute := filepath.Join(s.root.Name(), path)
+	display := path
+	if !s.isolated {
+		display = filepath.Join(s.root.Name(), path)
+	}
 	if !s.grep {
 		relative := "."
 		if path != s.base {
 			relative = strings.TrimPrefix(filepath.ToSlash(path), searchDirectoryPrefix(s.base))
 		}
 		if s.pattern.MatchString(relative) {
-			s.match(absolute)
+			s.match(display)
 		}
 		return
 	}
@@ -507,7 +527,7 @@ func (s *workspaceSearch) scanFile(ctx context.Context, path string) {
 				for end < len(line) && !utf8.RuneStart(line[end]) {
 					end--
 				}
-				s.match(fmt.Sprintf("%s:%d:%s", absolute, lineNumber, line[:end]))
+				s.match(fmt.Sprintf("%s:%d:%s", display, lineNumber, line[:end]))
 				if s.report.Truncated {
 					return
 				}

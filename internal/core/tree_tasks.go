@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 )
@@ -33,18 +34,20 @@ const (
 )
 
 type taskAdmissionRecord struct {
-	RunID         string          `json:"run_id"`
-	TaskID        string          `json:"task_id"`
-	ParentID      string          `json:"parent_task_id"`
-	ParentSeq     int64           `json:"parent_seq"`
-	Depth         int             `json:"depth"`
-	Op            string          `json:"op"`
-	Source        taskSource      `json:"source"`
-	Selection     selectionRecord `json:"selection"`
-	SampledAt     utcTime         `json:"sampled_at"`
-	Remaining     budgetRecord    `json:"remaining"`
-	Budget        budgetRecord    `json:"budget"`
-	FirstDeadline utcTime         `json:"first_deadline,omitzero"`
+	RunID         string           `json:"run_id"`
+	TaskID        string           `json:"task_id"`
+	ParentID      string           `json:"parent_task_id"`
+	ParentSeq     int64            `json:"parent_seq"`
+	Depth         int              `json:"depth"`
+	Op            string           `json:"op"`
+	Source        taskSource       `json:"source"`
+	Selection     selectionRecord  `json:"selection"`
+	SampledAt     utcTime          `json:"sampled_at"`
+	Remaining     budgetRecord     `json:"remaining"`
+	Budget        budgetRecord     `json:"budget"`
+	FirstDeadline utcTime          `json:"first_deadline,omitzero"`
+	WorktreeMode  string           `json:"worktree_mode,omitempty"`
+	Worktree      *worktreeBinding `json:"worktree,omitempty"`
 }
 
 func (r *taskAdmissionRecord) UnmarshalJSON(raw []byte) error {
@@ -52,15 +55,19 @@ func (r *taskAdmissionRecord) UnmarshalJSON(raw []byte) error {
 		"run_id": &r.RunID, "task_id": &r.TaskID, "parent_task_id": &r.ParentID, "parent_seq": &r.ParentSeq,
 		"depth": &r.Depth, "op": &r.Op, "source": &r.Source, "selection": &r.Selection,
 		"sampled_at": &r.SampledAt, "remaining": &r.Remaining, "budget": &r.Budget,
-	}, map[string]any{"first_deadline": &r.FirstDeadline})
+	}, map[string]any{"first_deadline": &r.FirstDeadline, "worktree_mode": &r.WorktreeMode, "worktree": &r.Worktree})
 }
 
 type taskNode struct {
-	parent    string
-	depth     int
-	source    taskSource
-	selection driver.Selection
-	budget    budgetRecord // first ceiling, with only the first explicit deadline
+	parent        string
+	depth         int
+	source        taskSource
+	selection     driver.Selection
+	budget        budgetRecord // first ceiling, with only the first explicit deadline
+	started       bool         // a Native task_start was committed in some run
+	worktreeOwner string
+	worktree      worktreeBinding
+	retained      worktreeAllocationRecord
 }
 
 type taskCall struct {
@@ -193,6 +200,9 @@ func (s *treeState) checkAdmission(row taskAdmissionRecord, drivers map[string]r
 		(row.Depth == s.limits.MaxDepth && next.Permission&driver.Task != 0) {
 		return errors.New("invalid committed task permissions or backend reference")
 	}
+	if err := s.checkWorktreeAdmission(row, first, next); err != nil {
+		return err
+	}
 	if first.selection.Driver != "" &&
 		(!sameTaskBinding(first.selection, next) || next.Permission&^first.selection.Permission != 0 ||
 			(first.selection.Mode == driver.Plan && next.Mode != driver.Plan)) {
@@ -267,13 +277,24 @@ func (c *Core) admitLocked(t *turnTree, r *turn, parent ParentRef, req NodeSpec,
 	p := s.calls[parent.TaskID]
 	id, op := req.TaskID, "resume"
 	var first taskNode
+	mode := inheritWorktree
+	wantsWorktree := req.Worktree != nil && *req.Worktree
 	if id == "" {
 		op = "create"
+		if wantsWorktree {
+			mode = isolateWorktree
+		}
 	} else {
 		var exists bool
 		first, exists, err = s.childBinding(id, parent.TaskID, hostTask)
 		if err != nil || !exists {
 			return none, selectionFailure(driver.TaskParentMismatch)
+		}
+		if first.worktreeOwner == id {
+			mode = isolateWorktree
+		}
+		if req.Worktree != nil && wantsWorktree != (mode == isolateWorktree) {
+			return none, selectionFailure(driver.WorktreeBindingMismatch)
 		}
 	}
 	depth := len(path)
@@ -294,9 +315,46 @@ func (c *Core) admitLocked(t *turnTree, r *turn, parent ParentRef, req NodeSpec,
 			}
 		}
 	}
-	selected, err := c.chooseChild(req, p.selection, first, id, depth == s.limits.MaxDepth)
+	worktreeOwner := s.nodes[parent.TaskID].worktreeOwner
+	freshWorktree := op == "create" && mode == isolateWorktree
+	if freshWorktree && worktreeOwner != "" {
+		return none, selectionFailure(driver.WorktreeNested)
+	}
+	if freshWorktree && !c.log.Persistent() {
+		return none, selectionFailure(driver.WorktreeRequiresHost)
+	}
+	if mode == isolateWorktree {
+		worktreeOwner = id
+	}
+	selected, err := c.chooseChild(req, p.selection, first, id, depth == s.limits.MaxDepth, worktreeOwner != "")
 	if err != nil {
 		return none, selectionFailure(err)
+	}
+	var binding *worktreeBinding
+	var retained taskNode
+	workspace := r.workspace
+	if worktreeOwner != "" {
+		gitCtx, cancel := context.WithCancelCause(callCtx)
+		stop := context.AfterFunc(owner.ctx, func() { cancel(context.Cause(owner.ctx)) })
+		defer stop()
+		defer cancel(nil)
+		gitCtx = proctree.WithTeardownContextSource(gitCtx, func() context.Context { return owner.cleanup })
+		if freshWorktree {
+			if selected.Permission&driver.FileWrite == 0 {
+				return none, selectionFailure(driver.PermissionUnsupported)
+			}
+			pinned, err := c.pinWorktree(gitCtx, r, id)
+			if err != nil {
+				return none, err
+			}
+			binding, workspace = &pinned, ""
+		} else {
+			retained = s.nodes[worktreeOwner]
+			workspace, err = c.verifyRetainedWorktree(gitCtx, retained)
+			if err != nil {
+				return none, err
+			}
+		}
 	}
 	at, duration, remaining := r.sampleBudget(s, path)
 	if !deadline.IsZero() {
@@ -327,6 +385,7 @@ func (c *Core) admitLocked(t *turnTree, r *turn, parent ParentRef, req NodeSpec,
 	row := taskAdmissionRecord{
 		RunID: r.id, TaskID: id, ParentID: parent.TaskID, ParentSeq: parent.Seq, Depth: depth, Op: op, Source: hostTask,
 		Selection: selectionRecord(selected), SampledAt: utcTime(at.UTC()), Remaining: remaining, Budget: budget,
+		WorktreeMode: mode, Worktree: binding,
 	}
 	if first.budget.Deadline.IsZero() && req.Budget.Deadline != nil {
 		row.FirstDeadline = utcTime(budget.Deadline)
@@ -347,6 +406,8 @@ func (c *Core) admitLocked(t *turnTree, r *turn, parent ParentRef, req NodeSpec,
 	node := AdmittedNode{
 		ParentRef:    ParentRef{TreeID: t.id, RunID: r.id, TaskID: id, Seq: s.view.Seq},
 		ParentTaskID: parent.TaskID, Depth: depth, Lineage: append(path, id), Selection: selected, Budget: driver.TaskBudget(budget),
+		Workspace: workspace, WorktreeKey: retained.worktree.Key, BaseCommit: retained.worktree.BaseCommit,
+		CreateMissingSession: op == "resume" && retained.retained.AdmissionSeq != 0 && !first.started,
 	}
 	c.mu.Lock()
 	c.newCallLocked(r, node.ParentRef, owner, budget.Deadline)
@@ -385,7 +446,7 @@ func (r *turn) sampleBudget(s *treeState, path []string) (time.Time, time.Durati
 	return at, duration, actual
 }
 
-func (c *Core) chooseChild(req NodeSpec, parent driver.Selection, first taskNode, id string, atLimit bool) (driver.Selection, error) {
+func (c *Core) chooseChild(req NodeSpec, parent driver.Selection, first taskNode, id string, atLimit, isolated bool) (driver.Selection, error) {
 	selected := req.Selection
 	provider, _, valid := driver.SplitModelRef(selected.Model)
 	if !valid || provider != selected.Provider || !driver.ValidRole(selected.Role) || !selected.RequestedMode.Valid() {
@@ -417,6 +478,12 @@ func (c *Core) chooseChild(req NodeSpec, parent driver.Selection, first taskNode
 	}
 	selected.Model, selected.Provider = resolved.SelectionRef, resolved.ProviderID
 	ancestor := parent.Permission
+	if isolated {
+		if selected.Driver != driver.NativeID || req.Permission != nil && *req.Permission&driver.WorktreeForbiddenEffects != 0 {
+			return driver.Selection{}, driver.PermissionUnsupported
+		}
+		ancestor &^= driver.WorktreeForbiddenEffects
+	}
 	if first.selection.Driver != "" {
 		ancestor &= first.selection.Permission
 	}

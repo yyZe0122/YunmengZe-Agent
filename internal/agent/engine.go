@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -30,6 +31,7 @@ type Engine struct {
 	closeErr     error
 	mcpClients   map[string]*mcpConnection
 	store        *session.Store
+	ephemeral    bool
 	fileVersions tools.FileVersions
 	Config       providerconfig.ChatConfig
 	ConfigDir    string
@@ -64,13 +66,15 @@ type RunOptions struct {
 	Ask   func(context.Context, Question) (string, error)
 	Inbox <-chan string
 
-	Selection    *driver.Selection
-	Tasks        driver.TaskHooks
-	Rules        *driver.RuleBundle
-	RulesApplied driver.RuleReceipt
-	taskStart    func() (driver.RuleReceipt, error)
-	taskEnd      func(error)
-	taskParent   session.Session
+	Selection     *driver.Selection
+	Tasks         driver.TaskHooks
+	Rules         *driver.RuleBundle
+	RulesApplied  driver.RuleReceipt
+	taskStart     func() (driver.RuleReceipt, error)
+	taskEnd       func(error)
+	taskParent    session.Session
+	taskWorkspace string
+	worktree      *os.Root
 }
 
 type OpenOptions struct {
@@ -120,6 +124,7 @@ func Open(ctx context.Context, configDir, workspace string, options OpenOptions)
 		}
 	}
 	if options.Ephemeral {
+		e.ephemeral = true
 		e.store = session.NewMemory()
 	} else {
 		sessionDir := options.SessionDir

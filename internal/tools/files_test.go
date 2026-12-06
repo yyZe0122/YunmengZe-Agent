@@ -568,6 +568,55 @@ func TestFileLeafAliasesHaveDistinctProofs(t *testing.T) {
 	}
 }
 
+func TestIsolatedWorktreeLeafSymlinkUsesItsOwnReadProof(t *testing.T) {
+	workspace, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, alias := filepath.Join(workspace, "file.txt"), filepath.Join(workspace, "alias.txt")
+	writeFileFixture(t, file, "before")
+	if err := os.Symlink(file, alias); err != nil {
+		t.Skipf("file symlink unavailable: %v", err)
+	}
+	root, err := os.OpenRoot(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	env, r := Env{Workspace: workspace, Worktree: root}, New()
+	callFileTool(t, r, env, "read", `{"path":"file.txt"}`, "")
+	args := fileMutationArgs("edit", "alias.txt", "before", "after")
+	callFileTool(t, r, env, "edit", args, "already exists")
+	read := callFileTool(t, r, env, "read", `{"path":"alias.txt"}`, "")
+	if read.Path != "alias.txt" || read.SHA256 != fileFixtureHash("before") {
+		t.Fatalf("isolated link read = %+v", read)
+	}
+	callFileTool(t, r, env, "edit", args, "")
+	if info, err := os.Lstat(alias); err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("publication did not replace the leaf entry: %v, %v", info, err)
+	}
+	checkFileFixture(t, alias, "after")
+	checkFileFixture(t, file, "before")
+	callFileTool(t, r, env, "edit", fileMutationArgs("edit", "file.txt", "before", "target changed"), "")
+	checkFileFixture(t, alias, "after")
+
+	missing, dangling := filepath.Join(workspace, "missing.txt"), filepath.Join(workspace, "dangling.txt")
+	if err := os.Symlink(missing, dangling); err != nil {
+		t.Fatal(err)
+	}
+	callFileTool(t, r, env, "write", `{"path":"dangling.txt","content":"after"}`, "already exists")
+	args = fileMutationArgs("write", "dangling.txt", "", "after", fileFixtureHash("before"))
+	if _, err := r.Execute(t.Context(), env, "write", json.RawMessage(args)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("write with proof for a dangling leaf = %v", err)
+	}
+	if _, err := os.Readlink(dangling); err != nil {
+		t.Fatalf("dangling leaf was replaced: %v", err)
+	}
+	if _, err := os.Lstat(missing); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dangling target was created: %v", err)
+	}
+}
+
 func TestOlderReadCannotReplaceNewFileProof(t *testing.T) {
 	r := New()
 	env := Env{Workspace: t.TempDir(), SessionID: "one"}

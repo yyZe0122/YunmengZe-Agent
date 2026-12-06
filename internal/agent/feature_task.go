@@ -5,7 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
-	"io/fs"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -30,6 +30,7 @@ type taskRequest struct {
 	Model       *string `json:"model"`
 	ID          string  `json:"task_id"`
 	Independent bool    `json:"independent"`
+	Worktree    *bool   `json:"worktree"`
 }
 
 type hostedTaskPlan struct {
@@ -49,7 +50,7 @@ func (e *Engine) registerTask(r *tools.Registry, s session.Session, options RunO
 	}
 	roles = append(roles, e.taskRoles...)
 	roleEnum, _ := json.Marshal(roles)
-	schema := `{"prompt":{"type":"string"},"kind":{"type":"string","enum":` + string(roleEnum) + `},"model":{"type":"string","description":"Full provider/model reference for a new child"},"task_id":{"type":"string"},"independent":{"type":"boolean"}}`
+	schema := `{"prompt":{"type":"string"},"kind":{"type":"string","enum":` + string(roleEnum) + `},"model":{"type":"string","description":"Full provider/model reference for a new child"},"task_id":{"type":"string"},"independent":{"type":"boolean"},"worktree":{"type":"boolean","description":"Request a retained worktree for a new child in persistent Core. Omit when continuing a child to reuse its binding."}}`
 	hosted := options.Tasks.Dispatch != nil
 	description := "Use a leaf child for substantial separable work. Explore is always read-only. Set independent=true only when there are no dependencies or overlapping write paths with siblings. At most two independent tasks run together. The parent integrates and verifies results. Supply the returned task_id to continue an existing child. Children inherit plan restrictions."
 	if hosted {
@@ -63,13 +64,20 @@ func (e *Engine) registerTask(r *tools.Registry, s session.Session, options RunO
 		if strings.TrimSpace(a.Prompt) == "" {
 			return nil, errors.New("prompt is required")
 		}
+		if a.Worktree != nil && *a.Worktree && (!hosted || e.ephemeral) {
+			return nil, driver.WorktreeRequiresHost
+		}
 		selection, err := e.selectTask(ctx, s, env, options.Tasks, a)
 		if err != nil {
 			return nil, err
 		}
-		rules, err := providerconfig.ResolveRules(e.ConfigDir, s.Workspace, selection)
-		if err != nil {
-			return nil, err
+		var rules *driver.RuleBundle
+		if !hosted || a.ID == "" && options.worktree == nil && (a.Worktree == nil || !*a.Worktree) {
+			resolved, err := providerconfig.ResolveRules(e.ConfigDir, s.Workspace, selection)
+			if err != nil {
+				return nil, err
+			}
+			rules = &resolved
 		}
 		if hosted {
 			plan, ok := ctx.Value(hostedTaskKey{}).(*hostedTaskPlan)
@@ -78,7 +86,7 @@ func (e *Engine) registerTask(r *tools.Registry, s session.Session, options RunO
 			}
 			deadline, _ := ctx.Deadline()
 			plan.work = driver.TaskWork{
-				Spec: driver.NodeSpec{TaskID: a.ID, Selection: selection}, Deadline: deadline,
+				Spec: driver.NodeSpec{TaskID: a.ID, Selection: selection, Worktree: a.Worktree}, Deadline: deadline,
 				Run: func(ctx context.Context, node driver.AdmittedNode, turn driver.TurnOptions) (string, error) {
 					return e.runHostedTask(ctx, plan.parent, s, node, a, rules, options, turn, budget)
 				},
@@ -96,7 +104,7 @@ func (e *Engine) registerTask(r *tools.Registry, s session.Session, options RunO
 		id := selection.BackendRef
 		childOptions := RunOptions{
 			Selection: &selection,
-			Rules:     &rules,
+			Rules:     rules,
 			Emit:      func(event Event) { event.TaskID = id; options.emit(event) },
 			taskStart: func() (driver.RuleReceipt, error) {
 				event := Event{Type: "task_start", TaskID: id, Text: selection.Role}
@@ -120,17 +128,21 @@ func (e *Engine) registerTask(r *tools.Registry, s session.Session, options RunO
 			text, runErr = e.run(ctx, id, a.Prompt, childOptions, budget)
 		}
 		runErr = runContextError(ctx, runErr)
-		return taskResult(id, text, runErr), nil
+		return taskResult(driver.AdmittedNode{ParentRef: driver.ParentRef{TaskID: id}}, text, runErr), nil
 	}})
 }
 
-func taskResult(id, text string, err error) tools.Result {
+func taskResult(node driver.AdmittedNode, text string, err error) tools.Result {
 	result := map[string]string{"result": text}
 	if err != nil {
 		result["error"] = err.Error()
 	}
 	digestInput, _ := json.Marshal(result)
-	result["task_id"] = id
+	result["task_id"] = node.TaskID
+	if node.WorktreeKey != "" {
+		result["worktree_key"] = node.WorktreeKey
+		result["base_commit"] = node.BaseCommit
+	}
 	result["result"] = tools.BoundText(text, 10000)
 	if err != nil {
 		result["error"] = tools.BoundText(err.Error(), 1000)
@@ -139,7 +151,7 @@ func taskResult(id, text string, err error) tools.Result {
 	return tools.Result{Text: string(encoded), Failed: err != nil, Digest: sha256.Sum256(digestInput)}
 }
 
-func (e *Engine) runHostedTask(ctx, parentCtx context.Context, parent session.Session, node driver.AdmittedNode, req taskRequest, rules driver.RuleBundle, parentOptions RunOptions, turn driver.TurnOptions, budget *runBudget) (text string, err error) {
+func (e *Engine) runHostedTask(ctx, parentCtx context.Context, parent session.Session, node driver.AdmittedNode, req taskRequest, rules *driver.RuleBundle, parentOptions RunOptions, turn driver.TurnOptions, budget *runBudget) (text string, err error) {
 	ctx, cancel := budget.taskContext(ctx, parentCtx, node.ParentRef, node.Budget)
 	defer cancel()
 	ctx, finish, err := e.beginRun(ctx)
@@ -153,15 +165,44 @@ func (e *Engine) runHostedTask(ctx, parentCtx context.Context, parent session.Se
 		return "", err
 	}
 	selected := node.Selection
-	if req.ID == "" {
+	workspace := node.Workspace
+	if workspace == "" {
+		workspace = parent.Workspace
+	}
+	var root *os.Root
+	if node.WorktreeKey != "" {
+		root, err = os.OpenRoot(workspace)
+		if err != nil {
+			return "", err
+		}
+		defer root.Close()
+	}
+	if rules == nil {
+		resolved, err := providerconfig.ResolveRules(e.ConfigDir, workspace, selected)
+		if err != nil {
+			return "", err
+		}
+		rules = &resolved
+	}
+	create := req.ID == ""
+	if node.CreateMissingSession {
+		if _, err := e.store.Get(ctx, node.TaskID); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return "", err
+			}
+			create = true
+		}
+	}
+	if create {
 		if _, err := e.store.CreateChild(ctx, node.TaskID, session.Session{
-			ParentID: node.ParentTaskID, Kind: selected.Role, Workspace: parent.Workspace, Mode: session.Mode(selected.Mode), Model: selected.Model,
-		}); err != nil {
+			ParentID: node.ParentTaskID, Kind: selected.Role, Workspace: workspace, Mode: session.Mode(selected.Mode), Model: selected.Model,
+		}); err != nil && !(node.CreateMissingSession && errors.Is(err, os.ErrExist)) {
 			return "", err
 		}
 	}
 	options := RunOptions{
-		Selection: &selected, Rules: &rules, Emit: turn.Emit, Tasks: turn.Tasks, taskParent: parent,
+		Selection: &selected, Rules: rules, Emit: turn.Emit, Tasks: turn.Tasks, taskParent: parent,
+		taskWorkspace: workspace, worktree: root,
 		taskStart: func() (driver.RuleReceipt, error) { return turn.TaskStarted(rules.Summary()) },
 	}
 	if parentOptions.Ask != nil {
@@ -194,6 +235,7 @@ func (e *Engine) selectTask(ctx context.Context, parent session.Session, env too
 		a.Ancestor &^= driver.MutatingEffects
 	}
 	ref := e.role(providerconfig.RoleSubagent, parent.Model)
+	var saved driver.Selection
 	if req.ID == "" {
 		if req.Kind != nil {
 			selection.Role = *req.Kind
@@ -204,18 +246,28 @@ func (e *Engine) selectTask(ctx context.Context, parent session.Session, env too
 		if req.Model != nil {
 			ref = *req.Model
 		}
-	} else {
-		child, err := e.store.Get(ctx, req.ID)
-		if hooks.Dispatch != nil && errors.Is(err, fs.ErrNotExist) {
+	} else if hooks.Dispatch != nil {
+		if hooks.Lookup == nil {
 			return driver.Selection{}, driver.TaskParentMismatch
 		}
+		var ok bool
+		saved, ok = hooks.Lookup(req.ID)
+		if !ok {
+			return driver.Selection{}, driver.TaskParentMismatch
+		}
+	}
+	if saved.Driver != "" {
+		selection.Role, selection.BackendRef, ref = saved.Role, req.ID, saved.Model
+		a.NodeLimit = &saved.Permission
+	} else if req.ID != "" {
+		child, err := e.store.Get(ctx, req.ID)
 		if err != nil {
 			return driver.Selection{}, err
 		}
+		if hooks.Dispatch != nil && (child.ParentID != parent.ID || child.Workspace != parent.Workspace) {
+			return driver.Selection{}, driver.TaskParentMismatch
+		}
 		if child.ParentID != parent.ID {
-			if hooks.Dispatch != nil {
-				return driver.Selection{}, driver.TaskParentMismatch
-			}
 			return driver.Selection{}, errors.New("task_id does not belong to this parent session")
 		}
 		if !driver.Mode(child.Mode).Valid() || !driver.ValidRole(child.Kind) {
@@ -226,15 +278,10 @@ func (e *Engine) selectTask(ctx context.Context, parent session.Session, env too
 		if child.Mode == session.Plan || child.Kind == driver.RoleExplore {
 			limit = 0
 		}
-		if hooks.Lookup != nil {
-			if saved, ok := hooks.Lookup(child.ID); ok {
-				selection.Role, ref, limit = saved.Role, saved.Model, saved.Permission
-			}
-		}
 		a.NodeLimit = &limit
-		if req.Kind != nil && *req.Kind != selection.Role {
-			return driver.Selection{}, driver.BindingMismatch
-		}
+	}
+	if req.ID != "" && req.Kind != nil && *req.Kind != selection.Role {
+		return driver.Selection{}, driver.BindingMismatch
 	}
 	if !driver.SelectionValue(selection.Role) {
 		return driver.Selection{}, driver.InvalidSelection

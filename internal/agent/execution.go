@@ -173,8 +173,9 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 						switch {
 						case outcome.Node.TaskID == "" && outcome.Err != nil:
 							results[index] = failedToolResult(outcome.Err)
-						case outcome.Node.TaskID != "" && (outcome.Executed || !runExpired(ctx)):
-							results[index] = taskResult(outcome.Node.TaskID, outcome.Text, outcome.Err)
+						case outcome.Node.TaskID != "" && (outcome.Executed || !runExpired(ctx) ||
+							outcome.Node.WorktreeKey != "" || errors.Is(outcome.Err, driver.WorktreeUnresolved)):
+							results[index] = taskResult(outcome.Node, outcome.Text, outcome.Err)
 						default:
 							dispatched[index] = false
 						}
