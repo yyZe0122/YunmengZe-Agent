@@ -4,14 +4,17 @@
 
 ## 本机平台演进
 
-M3.1 已交付官方实例声明、认证目录和最小子进程环境装配。M3.2 已交付交互式 stdio 托管和 Core 自有 Git 命令的整树回收。M3.3 已交付 Codex app-server 生命周期、版本与策略核验、官方线程绑定、规则投递和事件投影。生产 Driver 为 `native` 与 `codex`，默认 `native`。[官方实例环境与认证隔离](../wiki/architecture.md#官方实例环境与认证隔离) · [受管子进程启动与回收](../wiki/architecture.md#受管子进程启动与回收) · [Codex app-server 驱动](../wiki/architecture.md#codex-app-server-驱动)
+M3.1–M3.4T 已全部交付。
 
-M3.4A 已交付 Codex 原生审批与提问到 Core 账本和 IPC 1.4 的桥接，以及新建与续接时的完整沙箱策略核验。[Codex 原生审批与提问](../wiki/architecture.md#codex-原生审批与提问) · [Core 人工交互](../wiki/architecture.md#core-人工交互)
+M3.1 增加官方实例声明、认证目录和最小子进程环境装配。M3.2 增加交互式 stdio 托管和 Core 自有 Git 命令的整树回收。M3.3 支持 Codex app-server 生命周期、版本与策略核验、官方线程绑定、规则投递和事件投影。生产 Driver 为 `native` 与 `codex`，默认 `native`。[官方实例环境与认证隔离](../wiki/architecture.md#官方实例环境与认证隔离) · [受管子进程启动与回收](../wiki/architecture.md#受管子进程启动与回收) · [Codex app-server 驱动](../wiki/architecture.md#codex-app-server-驱动)
+
+M3.4A 将 Codex 原生审批和提问接入 Core 账本与 IPC 1.4，并在新建和续接时核验完整沙箱策略。[Codex 原生审批与提问](../wiki/architecture.md#codex-原生审批与提问) · [Core 人工交互](../wiki/architecture.md#core-人工交互)
+
+M3.4T 接入 Codex 宿主子任务和等待让槽，支持原节点续接及单槽 `Native → Codex → Native` 三层混合任务树。[Codex 宿主子任务](../wiki/architecture.md#codex-宿主子任务) · [Core 执行槽调度](../wiki/architecture.md#core-执行槽调度)
 
 | 范围 | 待实现 |
 | --- | --- |
 | Core 客户端接入 | 将 CLI、TUI 与桌面端接入本机线协议，支持按需启动 Core、订阅并接管活动轮次，通过已实现的 [IPC 1.4 人工交互能力](../wiki/architecture.md#本机-ipc-线协议) 查看和应答待项。 |
-| Codex 子任务（M3.4T） | 接入宿主子任务和等待让槽，验收 `Native → Codex → Native` 三层混合任务树。 |
 | 轮次交接（M4.1） | 在轮次边界由用户确认交接摘要后切换后端。 |
 | Claude Code Driver（M4.2） | 接入 Claude Code 官方运行时，使用受支持的规则、审批与权限入口。 |
 | ACP Driver（M4.3） | 接入 ACP 官方运行时并核验具体实现的认证目录映射、规则入口及权限能力。 |

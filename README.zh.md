@@ -100,9 +100,11 @@ starscode run --json "总结当前工作区的修改"
 
 `provider.<id>` 也可声明官方编程 Agent 实例，填写 `driver`（`codex`、`claude` 或 `acp`）、`executable`，以及可选的 `env` 区域设置 `LANG` 和 `LC_ALL`。宿主按实例推导私有认证目录 `<config>/platform/v2/auth/<driver>/<id>/`，按白名单构造最小子进程环境。`<config>/env` 载入私有查找表，宿主进程环境保持原样。官方实例装配拒绝 `--ephemeral`。[官方实例](docs/wiki/configuration.md#官方-agent-实例)
 
-生产 Driver 为 `native`（默认）与 `codex`。Core 为每次 Codex 根轮使用本机官方 `codex-cli 0.171.0` 启动受管 stdio app-server，并绑定官方线程。Codex 要求持久化 `agent` 模式及文件修改、Shell 和 MCP 权限，声明 `StrictPlan=false`。新建和续接时，Driver 核验完整的 `workspaceWrite` 沙箱策略，包括可写范围仅限工作区、`networkAccess=false` 和临时目录排除项，同时核验 `untrusted` 审批策略、`user` 审批人、文件凭据存储、禁用内建多代理以及 MCP 审批和普通提问的功能开关。[Codex app-server 驱动](docs/wiki/architecture.md#codex-app-server-驱动)
+生产 Driver 为 `native`（默认）与 `codex`。Core 为每次 Codex 根轮或子任务调用使用本机官方 `codex-cli 0.171.0` 启动受管 stdio app-server，并绑定官方线程。Codex 要求持久化 `agent` 模式及文件修改、Shell 和 MCP 权限，声明 `StrictPlan=false` 和 `HostTasks=true`。新建和续接时，Driver 核验完整的 `workspaceWrite` 沙箱策略，包括可写范围仅限工作区、`networkAccess=false` 和临时目录排除项，同时核验 `untrusted` 审批策略、`user` 审批人、文件凭据存储、禁用内建多代理以及 MCP 审批和普通提问的功能开关。[Codex app-server 驱动](docs/wiki/architecture.md#codex-app-server-驱动)
 
-`AGENTS.md` 运行规则分八级。先读全局 `<config>`，再读项目 `<workspace>/.starscode`，每个作用域依次应用默认文件、Provider 实例、完整模型引用和任务角色的规则。高优先级的同名块覆盖先前定义。每次根轮或 Native 子任务调用对最终规则文本计算 SHA-256。[运行规则](docs/wiki/skills.md#运行规则)
+新建 Codex 线程有 `Task` 权限时，Driver 通过 `dynamicTools` 注册宿主 `task` 工具，经 `item/tool/call` 受理调用。原父节点用 StarsCode 的 `task_id` 续接子节点。Codex 续接使用已提交的官方线程 UUID，`thread/resume` 省略 `dynamicTools`。曾注册 `task` 的线程若当轮失去 `Task` 权限，Core 拒绝续接。首次未注册的线程续接后仍无该工具。[Codex 宿主子任务](docs/wiki/architecture.md#codex-宿主子任务)
+
+`AGENTS.md` 运行规则分八级。先读全局 `<config>`，再读项目 `<workspace>/.starscode`，每个作用域依次应用默认文件、Provider 实例、完整模型引用和任务角色的规则。高优先级的同名块覆盖先前定义。每次根轮或子任务调用对最终规则文本计算 SHA-256。[运行规则](docs/wiki/skills.md#运行规则)
 
 模型提示词中的技能目录只列有限数量的 ID 和描述，正文按需加载。关闭文件技能后，运行规则和 `chat.commands` 模板仍可用。见[规则、技能与模板](docs/wiki/skills.md)。
 
@@ -110,9 +112,9 @@ starscode run --json "总结当前工作区的修改"
 
 Core 在首个新格式根轮为整棵树冻结 `chat.task.max_depth`（默认 `5`，`0` 只允许根节点）及 `chat.task.max_tree_nodes`（默认 `128`，跨轮去重且包含根节点）。子节点在同一次原子准入中受这两个上限、祖先权限、剩余步数和有效耗时，以及继承的绝对截止约束。[Core 任务树准入](docs/wiki/architecture.md#core-任务树准入)
 
-`chat.task.max_concurrency` 设置同一 Core 内所有工作区和任务树共用的执行槽数量，默认 `2`，范围 `1`–`16`。父任务等待子批次时归还执行槽，批次结算后进入 FIFO 队尾。直连 CLI 和 TUI 最多并行执行两个独立叶子任务。[Core 执行槽调度](docs/wiki/architecture.md#core-执行槽调度)
+`chat.task.max_concurrency` 设置同一 Core 内所有工作区和任务树共用的执行槽数量，默认 `2`，范围 `1`–`16`。父任务等待子任务时归还执行槽，结算后进入 FIFO 队尾。Native 和 Codex 可相互委派，单个执行槽即可运行 `Native → Codex → Native` 三层任务树。直连 CLI 和 TUI 最多并行执行两个独立叶子任务。[Core 执行槽调度](docs/wiki/architecture.md#core-执行槽调度)
 
-持久化 Core 支持通过 `task` 的 `worktree: true` 申请同级 worktree。Core 在准入时固定父工作区的 Git 仓库与当前提交，在 `<config>/platform/v2/worktrees/<tree_id>-<task_id>` 以 detached HEAD 检出。内外仓各自管理 Git 登记，Core 只向已核验的目标仓登记，并拒绝从受管 worktree 再申请独立目录。隔离任务和共享该目录的后代只能用文件工具访问目录内的用户文件，`.git` 受保护，Shell 和 MCP 均禁用。分配确认后，目录在任务完成、失败、取消及 Core 重启后保留。[Core 同级 worktree](docs/wiki/architecture.md#core-同级-worktree)
+持久化 Core 中，Native 和 Codex 父节点均可用 `task` 的 `worktree: true` 为 Native 子节点申请同级 worktree。Core 在准入时固定父工作区的 Git 仓库与当前提交，在 `<config>/platform/v2/worktrees/<tree_id>-<task_id>` 以 detached HEAD 检出。内外仓各自管理 Git 登记，Core 只向已核验的目标仓登记，并拒绝从受管 worktree 再申请独立目录。隔离任务和共享该目录的后代只能用文件工具访问目录内的用户文件，`.git` 受保护，Shell 和 MCP 均禁用。分配确认后，目录在任务完成、失败、取消及 Core 重启后保留。[Core 同级 worktree](docs/wiki/architecture.md#core-同级-worktree)
 
 Core 取消可从根任务或指定子树级联到活动后代。受影响的调用从首次有效触发起共用 3 秒收尾宽限，用于终止进程、补写记录和释放租约。会话 `io.lock` 按该截止时间等待。健康的 MCP 连接可在子任务续接时复用，Engine 关闭时并发释放。[执行与取消](docs/wiki/architecture.md#错误与取消)
 
@@ -164,9 +166,9 @@ TUI 要求输入和输出都连接到终端。脚本调用使用 `starscode run`
 
 本机 IPC 1.4 支持有界 JSON 帧、版本协商、幂等命令以及可恢复的树订阅。协商 `turn_deadline` 后可用可选的 `start_turn.timeout_ms`（1–86400000 毫秒）设置服务端墙钟截止。`turn_rules` 支持分页查询已提交的规则摘要和投递状态。[本机 IPC 线协议](docs/wiki/architecture.md#本机-ipc-线协议)
 
-Core 用 M2.6 统一账本记录 Codex 审批（`approval`）、Codex 普通提问和 Native `ask_user` 问答（`question`），附上从根到发起调用的完整 `lineage`。Codex 审批涵盖命令执行、文件变更及可归属到当前轮的 MCP 工具调用。`allow` 只授权当前操作。通过 IPC 1.4 协商 `human_interactions` 的客户端可用 `get_interaction` 获取待项详情，再用 `answer_approval` 或 `answer_question` 应答，实现跨端接管。Core 对每个待项最多原子消费一次。确认请求后，发起调用让槽并暂停自身的有效耗时，重新获槽时恢复计时，随后接收应答。仍在运行的兄弟调用继续计时，服务端绝对截止继续按墙钟计算。[Core 人工交互](docs/wiki/architecture.md#core-人工交互)
+Core 用 M2.6 统一账本记录 Codex 审批（`approval`）、Codex 普通提问和 Native `ask_user` 问答（`question`），附上从根到发起调用的完整 `lineage`。混合任务树中的孙节点发起交互时，客户端可查到三段 `lineage`。Codex 审批涵盖命令执行、文件变更及可归属到当前轮的 MCP 工具调用。`allow` 只授权当前操作。通过 IPC 1.4 协商 `human_interactions` 的客户端可用 `get_interaction` 获取待项详情，再用 `answer_approval` 或 `answer_question` 应答，实现跨端接管。Core 对每个待项最多原子消费一次。确认请求后，发起调用让槽并暂停自身的有效耗时，重新获槽时恢复计时，随后接收应答。仍在运行的兄弟调用继续计时，服务端绝对截止继续按墙钟计算。[Core 人工交互](docs/wiki/architecture.md#core-人工交互)
 
-`internal/core` 通过本机 IPC 执行 Native 轮次和 Codex 根轮。打开或续接后端会话前，Core 确定轮次选择并校验有效工具权限。每棵树同时保有一份运行租约，由已提交的树事件推进订阅游标。Core 为 Native 轮次按实际工作区目录装配 Engine，对话保存在 `platform/v2/native-sessions/`。Core 连续空闲 60 秒后撤下端点，关停过程共用一次 3 秒截止时间。[Core 生命周期](docs/wiki/architecture.md#core-生命周期)
+`internal/core` 通过本机 IPC 执行 Native 和 Codex 任务树。打开或续接后端会话前，Core 确定轮次选择并校验有效工具权限。每棵树同时保有一份运行租约，由已提交的树事件推进订阅游标。Core 为 Native 调用按需装配工作区 Engine，对话保存在 `platform/v2/native-sessions/`。Core 连续空闲 60 秒后撤下端点，关停过程共用一次 3 秒截止时间。[Core 生命周期](docs/wiki/architecture.md#core-生命周期)
 
 内部 Windows IPC 端点按用户和规范化配置目录提供单实例命名管道。双方在交换协议帧前核对对端的 Windows 进程身份。[Windows 本机 IPC 端点](docs/wiki/architecture.md#windows-本机-ipc-端点)
 

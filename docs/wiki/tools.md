@@ -6,7 +6,7 @@
 
 可选能力按[配置开关](configuration.md)注册，禁用后执行入口也无法找到对应工具。标记 `RootOnly` 的工具只向根会话列出并允许调用。
 
-下表括号内为可选参数，其余为 schema 必填字段。「两者」指 plan 和 agent。
+下表列出 Native 内置工具，括号内为可选参数，其余为 schema 必填字段。「两者」指 plan 和 agent。Codex 经 app-server 调用 Core 的宿主 `task`。[Codex 宿主子任务](architecture.md#codex-宿主子任务)
 
 ## 文件、命令与网页
 
@@ -69,25 +69,27 @@ HTTP 读取超限会返回明确错误，搜索响应必须完整。web_extract 
 | `skills_list` | 无 | 两者；skills 启用 | 列出技能 ID、描述和来源 |
 | `skill_view` | `id`；（`file_path`） | 两者；skills 启用 | 读取[技能正文或目录内文件](skills.md) |
 | `ask_user` | `question`（`options`、`multiple`） | 两者，Native 调用提供 `Ask` | 同步向用户提问，最多 12 个选项 |
-| `task` | `prompt`（`kind`、`model`、`task_id`、`independent`、`worktree`） | 两者，需启用 task 且当前节点有 `Task` 权限 | 新建或续接子会话，默认 `kind=general` |
+| `task` | 非空白 `prompt`（`kind`、`model`、`task_id`、`independent`、`worktree`） | 两者，需启用 task 且当前节点有 `Task` 权限 | 新建或续接子任务，默认 `kind=general` |
 
-`ask_user` 是经 `Registry.Execute` 执行的只读工具。Core 为 Native 根轮和每次宿主子任务分别绑定该次调用的 `Ask`。问题用发起节点及其完整 `lineage` 登记到人工交互账本，发起调用让槽后等待应答。[Core 人工交互](architecture.md#core-人工交互) · [Native 问答装配](../../internal/agent/features.go) · [子任务绑定](../../internal/agent/feature_task.go)
+`ask_user` 是经 `Registry.Execute` 执行的只读工具。Core 为根轮和每次宿主子任务分别绑定当次调用的 `Ask`，Codex 原生提问也用该回调。问题用发起节点及其完整 `lineage` 登记到人工交互账本，发起调用让槽后等待应答。[Core 人工交互](architecture.md#core-人工交互) · [Native 问答装配](../../internal/agent/features.go) · [子任务绑定](../../internal/agent/feature_task.go)
 
 Core 路径的 `question` 须含非空白正文，最多 4 KiB。`options` 可省略，接受至多 12 个非 `null` 字符串，每项最多 512 字节。`multiple` 默认 `false`。有选项时也可输入自由文本。单选提交选项标签，多选按原选项顺序用 `"; "` 拼接。Core 将非空且最多 8 KiB 的 UTF-8 `answer` 原样交给发起调用。[题面与答复校验](../../internal/core/interaction.go)
 
 直连 TUI 按队列显示子任务问题及其来源。方向键选择，空输入时可按 Space 勾选多选项，Enter 提交且手输正文优先。开始等待时暂停共享的有效耗时，最后一个问题结束后恢复。根问题可等待超过 10 分钟，子问题受外层 `task` 的 10 分钟截止约束。Esc、Ctrl+C 和 Engine 关闭会取消等待。[TUI 问答](../../internal/tui/tui.go)
 
-Core 路径由宿主调度器派发和等待 `task` 批次。已绑定宿主回调、有效权限含 `Task` 且当前深度小于 `max_depth` 的 Native 子任务可继续委派。新子任务先提交准入，获槽并确认工作区绑定后，用获准 ID、实际父 ID 和工作目录创建私有会话，取得会话租约后记录启动。直连 CLI 和 TUI 没有宿主回调，`task` 使用 `RootOnly`，同步执行叶子子会话。[Core 任务树准入](architecture.md#core-任务树准入) · [Native 子会话](../../internal/agent/feature_task.go)
+Core 中的 Native 和 Codex 父节点使用同一组 `task` 参数。有效权限含 `Task` 且当前深度小于 `max_depth` 的子节点可继续委派。Core 先提交准入，再在子节点获槽并绑定工作区后打开 Native 私有会话或 Codex 官方线程。直连 CLI 和 TUI 的 `task` 使用 `RootOnly`，同步执行 Native 叶子子会话。[Core 任务树准入](architecture.md#core-任务树准入) · [Native 子会话](../../internal/agent/feature_task.go)
 
-`worktree` 是可选布尔值。新建时省略或传 `false` 继承父任务的实际目录，传 `true` 向持久化 Core 申请同级 worktree。首次分配要求父任务有 `Task` 且子节点的有效权限含 `FileWrite`。`plan` 模式和 `explore` 角色可共享已有目录。`--ephemeral` 和无宿主回调的直连调用对 `true` 返回 `worktree_requires_persistent_host`。续接时省略 `worktree` 沿用已绑定工作区，显式改变模式返回 `worktree_binding_mismatch`。`independent` 只控制批次调度。[Core 同级 worktree](architecture.md#core-同级-worktree)
+`worktree` 是可选布尔值。新建时省略或传 `false` 继承父任务的实际目录。Native 或 Codex 父节点可传 `true`，为 Native 子节点向持久化 Core 申请同级 worktree。首次分配要求父任务有 `Task` 且子节点的有效权限含 `FileWrite`。Native 的 `plan` 模式和 `explore` 角色可共享已有目录。Codex 子节点要求使用非隔离工作区。`--ephemeral` 和无宿主回调的直连调用对 `true` 返回 `worktree_requires_persistent_host`。续接时省略 `worktree` 沿用已绑定工作区，显式改变模式返回 `worktree_binding_mismatch`。[Core 同级 worktree](architecture.md#core-同级-worktree)
 
-新子会话的 `kind` 可选 `general`、`explore` 或 `roles` 配置的自定义角色，`model` 可指定完整 `provider/model` 引用。子任务权限受父轮和角色约束，`explore` 始终只读。启用 web 时，工具参数也提供 `web` 角色，其创建和续接均受该开关控制。[模型默认值与任务角色](configuration.md#模型角色)
+新子任务的 `kind` 可选 `general`、`explore` 或 `roles` 配置的自定义角色。`web` 的创建和续接均要求启用 web。`model` 使用完整 `provider/model` 引用，Core 按首个 `/` 前的实例选择 Driver。子任务权限受父轮和角色约束，`explore` 始终只读。[模型默认值与任务角色](configuration.md#模型角色) · [子节点模型选择](architecture.md#core-任务树准入)
 
-`task_id` 只能续接当前父会话的子会话，保留原角色和模型。显式传入 `kind` 或 `model` 时须与已绑定值一致。Core 以子节点首次提交的有效权限为上限，无选择记录的旧会话及直连 CLI / TUI 从已存模式和角色恢复限制。续接同时受该上限和父轮有效权限约束。[子任务选择](../../internal/agent/feature_task.go)
+Core 分配宿主 `task_id`，仅允许原父节点续接同树中没有活动调用的子节点。显式传入 `kind` 或 `model` 时须与已绑定值一致。续接受子节点首次获准权限及父轮有效权限约束。Codex 恢复已提交 UUID 对应的线程，曾注册工具的线程须继续具备 `Task` 权限。直连 CLI / TUI 的 `task_id` 必须属于当前父会话，并与无选择记录的旧 Native 会话一样从已存模式和角色恢复限制。[续接准入](../../internal/core/tree_tasks.go) · [Codex 线程续接](architecture.md#codex-宿主子任务)
 
 子任务共享根轮的预算。Core 下每次调用还受本节点及祖先链的有效预算约束。Core 若已为节点记录首次显式绝对截止，续接也须遵守该截止。`task` 的外层超时只约束当次调用。[预算计量](../../internal/agent/budget.go) · [截止记录](../../internal/core/tree_tasks.go)
 
-子任务同步返回 `task_id`、`result` 和可选 `error`，子会话消息独立保存。绑定已确认 worktree 的调用还返回 `worktree_key` 和 `base_commit`，可在 `<config>/platform/v2/worktrees/<worktree_key>` 找到成果。目标独立且修改文件不重叠的任务可设 `independent=true`。连续的独立任务组成一批，Core 通过全局 FIFO 执行槽调度，直连 CLI / TUI 的独立批次最多使用两个 worker。结果按声明顺序保存，整批结算后才继续后续工具。取消后优先保存已完成的真实结果，再为确定未执行的项补写 `not_executed`。收尾补写和文件会话 `io.lock` 等待使用运行树的截止时间。子结果文字最多 10000 字节。[宿主调度](architecture.md#core-执行槽调度) · [工具执行与保存](../../internal/agent/execution.go)
+子任务同步返回 `result`、获准后的 `task_id` 和可选 `error`，子会话消息独立保存。子结果文字最多 10000 字节。绑定已确认 worktree 的调用还返回 `worktree_key` 和 `base_commit`，可在 `<config>/platform/v2/worktrees/<worktree_key>` 找到成果。Codex 将这些字段编码为单个 `inputText` JSON 结果，以 `success` 表示工具是否成功。[Codex 工具结果](../../internal/driver/codex/tasks.go)
+
+Native 可为目标独立且修改文件不重叠的任务设置 `independent=true`。连续的独立任务组成一批，Core 通过全局 FIFO 执行槽调度，直连 CLI / TUI 的独立批次最多使用两个 worker。Native 结果按声明顺序保存，整批结算后才继续后续工具。取消后优先保存已完成的真实结果，再为确定未执行的项补写 `not_executed`。收尾补写和文件会话 `io.lock` 等待使用运行树的截止时间。Codex 即使收到 `independent=true` 也按到达顺序逐项派发，每项在父节点重新获槽后回包。[宿主调度](architecture.md#core-执行槽调度) · [Native 工具执行](../../internal/agent/execution.go)
 
 源码见[装配入口](../../internal/agent/features.go)、[技能](../../internal/agent/feature_skills.go)和[子会话](../../internal/agent/feature_task.go)。
 
