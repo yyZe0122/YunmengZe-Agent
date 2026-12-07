@@ -9,6 +9,7 @@ import (
 	"slices"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 )
 
@@ -99,6 +100,9 @@ func (s *treeState) checkRootSelection(next driver.Selection) error {
 		(next.Driver == driver.NativeID && next.BackendRef != s.view.TreeID) ||
 		(s.workspace != "" && previous.Driver == "" && next.Driver != driver.NativeID) {
 		return errors.New("invalid committed root binding")
+	}
+	if next.Driver == codex.ID && (!codex.ValidThreadID(next.BackendRef) || codex.CheckSelection(next) != nil) {
+		return errors.New("invalid committed Codex thread binding or permission")
 	}
 	if previous.Driver != "" && (previous.Driver != next.Driver || previous.Role != next.Role || previous.BackendRef != next.BackendRef ||
 		(previous.Driver != driver.NativeID && previous.Model != next.Model)) {

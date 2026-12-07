@@ -166,7 +166,8 @@ func TestRunAppliesConfiguredIterationLimit(t *testing.T) {
 		wantErr         error
 	}{
 		{name: "explicit zero", iterationsField: `,"max_iterations":0`, requests: 33, wantText: finalText},
-		{name: "omitted", requests: 32, wantErr: errMaxIterations},
+		{name: "omitted", requests: 33, wantText: finalText},
+		{name: "explicit limit", iterationsField: `,"max_iterations":32`, requests: 32, wantErr: errMaxIterations},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dir := t.TempDir()

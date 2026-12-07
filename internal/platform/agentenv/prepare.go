@@ -16,6 +16,7 @@ type Launch struct {
 	ArgsPrefix []string
 	Dir        string
 	Env        []string
+	AuthDir    string
 }
 
 var startupPATH = os.Getenv("PATH")
@@ -40,7 +41,7 @@ func Prepare(instance providerconfig.OfficialInstance, configDir, workspace stri
 	switch instance.Driver() {
 	case providerconfig.CodexDriver:
 		authVariable = "CODEX_HOME"
-		credentialFiles = []string{"auth.json", "config.toml", ".env"}
+		credentialFiles = []string{"auth.json", ".credentials.json", "config.toml", ".env"}
 		args = []string{"-c", `cli_auth_credentials_store="file"`}
 	case providerconfig.ClaudeDriver:
 		authVariable = "CLAUDE_CONFIG_DIR"
@@ -135,7 +136,7 @@ func Prepare(instance providerconfig.OfficialInstance, configDir, workspace stri
 			return Launch{}, launchError(instance, "authentication directory "+filepath.Base(entry.path), err)
 		}
 	}
-	return Launch{Path: executable, ArgsPrefix: args, Dir: dir, Env: append(env, "PATH="+path)}, nil
+	return Launch{Path: executable, ArgsPrefix: args, Dir: dir, Env: append(env, "PATH="+path), AuthDir: root}, nil
 }
 
 type launchDirectory struct {

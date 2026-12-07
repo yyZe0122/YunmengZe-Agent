@@ -38,6 +38,7 @@ type Core struct {
 	cancel           context.CancelFunc
 	cutoff           *shutdownCutoff
 	bindInteractions func(*scheduledCall, *driver.TurnOptions)
+	codexPolicy      func(context.Context) error
 
 	mu          sync.Mutex
 	closing     bool
@@ -95,6 +96,7 @@ type startOptions struct {
 	drivers       []driverRegistration
 	idleFor       time.Duration
 	worktreeTests worktreeTestHooks
+	codexPolicy   func(context.Context) error
 }
 
 // Start takes ownership of the endpoint. ctx applies only to startup.
@@ -135,7 +137,7 @@ func start(ctx context.Context, configDir string, options startOptions) (*Core, 
 		factory: options.factory, drivers: drivers, idleFor: options.idleFor, done: make(chan struct{}),
 		conns: make(map[net.Conn]struct{}), trees: make(map[string]*turnTree),
 		turns:         make(map[*turn]struct{}),
-		worktreeTests: options.worktreeTests,
+		worktreeTests: options.worktreeTests, codexPolicy: options.codexPolicy,
 	}
 	c.bindInteractions = c.interactionOptions
 	c.server, err = localipc.NewServer(c.instance, []string{"tree", localipc.TurnSelection, localipc.TurnRules, localipc.TurnDeadline, localipc.HumanInteractions}, c)

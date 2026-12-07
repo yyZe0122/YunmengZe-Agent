@@ -133,11 +133,17 @@ func (s *treeState) projectTaskState(view localipc.TreeView, row taskStateRecord
 	return view, nil
 }
 
-func (s *treeState) projectRunFinish(view localipc.TreeView, state string) (localipc.TreeView, error) {
+func (s *treeState) projectRunFinish(view localipc.TreeView, row finishRecord) (localipc.TreeView, error) {
 	root := view.TreeID
 	call := s.calls[root]
+	state := row.State
+	valid := s.validTaskTerminal(root, state)
+	if row.BackendInterrupted {
+		valid = state == cancelled && call.state == running && call.cancelReason == "" &&
+			!s.liveChildren(root) && call.interaction.ID == ""
+	}
 	if !driver.TaskTerminal(state).Valid() || !liveTaskState(call.state) ||
-		(state == completed && call.state != running) || !s.validTaskTerminal(root, state) {
+		(state == completed && call.state != running) || !valid {
 		return localipc.TreeView{}, errors.New("invalid root terminal transition")
 	}
 	view.TreeState = setNode(view.TreeState, localipc.TreeNode{TaskID: root, State: state})

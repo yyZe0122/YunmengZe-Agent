@@ -62,10 +62,11 @@ type Driver interface {
 }
 
 type TurnSpec struct {
-	Workspace string
-	Selection Selection
-	ModelID   string // provider wire ID, independent of Selection.Model
-	Rules     RuleBundle
+	Workspace  string
+	Selection  Selection
+	ModelID    string // provider wire ID, independent of Selection.Model
+	Rules      RuleBundle
+	PriorUsage providerapi.Usage // committed usage of the bound thread before a resume
 }
 
 // Handle is owned by the caller. Ref is a non-sensitive continuation ID.

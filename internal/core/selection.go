@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 	"github.com/yyZe0122/starscode/v2/internal/driver/native"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
@@ -28,6 +29,7 @@ func registerDrivers(extra []driverRegistration) (map[string]registeredDriver, e
 			capabilities: (native.Driver{}).Describe(),
 			bind:         func(engine native.Engine) driver.Driver { return native.NewDriver(engine) },
 		},
+		codex.ID: {capabilities: (codex.Driver{}).Describe()},
 	}
 	for _, entry := range extra {
 		if _, exists := registered[entry.id]; exists {
@@ -47,11 +49,15 @@ type rootChoice struct {
 	spec     driver.TurnSpec
 	adapter  registeredDriver
 	resolved *providerconfig.Resolved
+	official driver.Driver
 	limits   treeLimits
 	budget   budgetRecord
 }
 
 func (choice rootChoice) backend(w *workspace) (driver.Driver, error) {
+	if choice.spec.Selection.Driver == codex.ID {
+		return choice.official, nil
+	}
 	if choice.spec.Selection.Driver == driver.NativeID {
 		if err := w.engine.PrepareModel(*choice.resolved); err != nil {
 			return nil, err
@@ -123,12 +129,7 @@ func (c *Core) chooseRoot(params localipc.StartTurnParams, workspace string, pre
 			return rootChoice{}, selectionFailure(driver.InvalidSelection)
 		}
 	}
-	resolved, err := snapshot.Resolve(ref)
-	if err != nil {
-		return rootChoice{}, selectionFailure(err)
-	}
-	selected.Model, selected.Provider = resolved.SelectionRef, resolved.ProviderID
-	if resuming && selected.Driver != driver.NativeID && selected.Model != previous.Model {
+	if resuming && selected.Driver == codex.ID && ref != previous.Model {
 		return rootChoice{}, selectionFailure(driver.BindingMismatch)
 	}
 	if limits == (treeLimits{}) {
@@ -145,16 +146,49 @@ func (c *Core) chooseRoot(params localipc.StartTurnParams, workspace string, pre
 	if err != nil {
 		return rootChoice{}, selectionFailure(err)
 	}
+	choice := rootChoice{adapter: adapter, limits: limits, budget: budgetRecord{
+		Steps: snapshot.Chat.MaxIterations, LimitedSteps: snapshot.Chat.MaxIterations > 0, Duration: snapshot.Chat.MaxDuration,
+	}}
+	var modelID string
+	if selected.Driver == codex.ID {
+		if err := codex.CheckSelection(selected); err != nil {
+			return rootChoice{}, selectionFailure(err)
+		}
+		if choice.budget.LimitedSteps {
+			return rootChoice{}, selectionFailure(codex.LimitedSteps)
+		}
+		provider, model, ok := driver.SplitModelRef(ref)
+		if !ok {
+			return rootChoice{}, selectionFailure(driver.InvalidSelection)
+		}
+		instance, err := snapshot.OfficialInstance(codex.ID, provider)
+		if err != nil {
+			return rootChoice{}, selectionFailure(err)
+		}
+		selected.Model, selected.Provider, modelID = ref, provider, model
+		choice.official = codex.NewDriver(instance, c.endpoint.ConfigDir(), !c.log.Persistent(), c.codexPolicy)
+	} else {
+		resolved, err := snapshot.Resolve(ref)
+		if err != nil {
+			return rootChoice{}, selectionFailure(err)
+		}
+		selected.Model, selected.Provider, modelID = resolved.SelectionRef, resolved.ProviderID, resolved.ModelID
+		if resuming && selected.Driver != driver.NativeID && selected.Model != previous.Model {
+			return rootChoice{}, selectionFailure(driver.BindingMismatch)
+		}
+		choice.resolved = resolved
+	}
 	rules, err := providerconfig.ResolveRules(c.endpoint.ConfigDir(), workspace, selected)
 	if err != nil {
 		return rootChoice{}, selectionFailure(err)
 	}
-	return rootChoice{
-		spec: driver.TurnSpec{Workspace: workspace, Selection: selected, ModelID: resolved.ModelID, Rules: rules}, adapter: adapter, resolved: resolved,
-		limits: limits, budget: budgetRecord{
-			Steps: snapshot.Chat.MaxIterations, LimitedSteps: snapshot.Chat.MaxIterations > 0, Duration: snapshot.Chat.MaxDuration,
-		},
-	}, nil
+	if selected.Driver == codex.ID && rules.Text == "" {
+		summary := rules.Summary()
+		summary.Delivery.State = driver.RulesEmpty
+		rules = driver.NewRuleBundle("", summary)
+	}
+	choice.spec = driver.TurnSpec{Workspace: workspace, Selection: selected, ModelID: modelID, Rules: rules}
+	return choice, nil
 }
 
 func selectionFailure(err error) error {

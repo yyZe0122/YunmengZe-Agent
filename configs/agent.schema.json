@@ -214,8 +214,8 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 256,
-          "default": 32,
-          "description": "Logical model requests per submission, shared with child tasks and automatic compaction. Zero disables the step limit."
+          "default": 0,
+          "description": "Zero disables the step limit. For Native, a positive value limits logical model requests per submission, shared with child tasks and automatic compaction. Codex requires zero."
         },
         "max_duration": {
           "type": "string",

@@ -751,14 +751,14 @@ func TestSnapshotChatRunLimitDefaultsAndBounds(t *testing.T) {
 		duration     time.Duration
 		repeat       int
 	}{
-		{"missing chat", "", 32, 30 * time.Minute, 3},
-		{"empty chat", `,"chat":{}`, 32, 30 * time.Minute, 3},
-		{"null chat", `,"chat":null`, 32, 30 * time.Minute, 3},
-		{"missing iterations", `,"chat":{"max_duration":"1.5s","repeat_limit":2}`, 32, 1500 * time.Millisecond, 2},
+		{"missing chat", "", 0, 30 * time.Minute, 3},
+		{"empty chat", `,"chat":{}`, 0, 30 * time.Minute, 3},
+		{"null chat", `,"chat":null`, 0, 30 * time.Minute, 3},
+		{"missing iterations", `,"chat":{"max_duration":"1.5s","repeat_limit":2}`, 0, 1500 * time.Millisecond, 2},
 		{"missing duration", `,"chat":{"max_iterations":0,"repeat_limit":8}`, 0, 30 * time.Minute, 8},
 		{"missing repeat limit", `,"chat":{"max_iterations":256,"max_duration":"24h"}`, 256, 24 * time.Hour, 3},
-		{"minimum duration", `,"chat":{"max_duration":"1s"}`, 32, time.Second, 3},
-		{"compound duration", `,"chat":{"max_duration":"1m30s"}`, 32, 90 * time.Second, 3},
+		{"minimum duration", `,"chat":{"max_duration":"1s"}`, 0, time.Second, 3},
+		{"compound duration", `,"chat":{"max_duration":"1m30s"}`, 0, 90 * time.Second, 3},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dir := t.TempDir()

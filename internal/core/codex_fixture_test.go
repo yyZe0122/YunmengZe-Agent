@@ -1,0 +1,656 @@
+package core
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/yyZe0122/starscode/v2/internal/version"
+)
+
+const (
+	fakeCodexName       = "codex-m33-fixture"
+	fakeCodexThread     = "019c0000-0000-7000-8000-000000000001"
+	fakeCodexThreadAlt  = "019c0000-0000-7000-8000-000000000002"
+	fakeCodexTurn       = "019c0000-0000-7000-8000-000000000003"
+	fakeCodexTurnNext   = "019c0000-0000-7000-8000-000000000004"
+	fakeCodexStderr     = "FIXTURE_STDERR_MUST_NOT_LEAK"
+	fakeCodexPrivateRPC = "FIXTURE_RAW_RPC_MUST_NOT_LEAK"
+	fakeCodexImagePath  = "C:/FIXTURE_IMAGE_PATH_MUST_NOT_LEAK/image.png"
+	fakeCodexInput      = "test Codex turn"
+	fakeCodexConfig     = ".codex-fixture.json"
+	fakeCodexTrace      = ".codex-fixture-trace"
+)
+
+type fakeCodexScenario struct {
+	Config      string
+	Behavior    string
+	Child       string
+	UsageReplay string
+}
+
+type fakeCodexRecord struct {
+	Method   string
+	Instance string
+	Model    string
+	Thread   string
+	Hash     string
+	Text     string
+}
+
+func TestMain(m *testing.M) {
+	exe, err := os.Executable()
+	if err == nil && strings.TrimSuffix(filepath.Base(exe), ".exe") == fakeCodexName {
+		if err := fakeCodexMain(exe, os.Args[1:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(9)
+		}
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+func fakeCodexMain(exe string, args []string) error {
+	if len(args) == 2 && (args[0] == "--fixture-descendant" || args[0] == "--fixture-grandchild") {
+		if args[0] == "--fixture-descendant" {
+			child := exec.Command(exe, "--fixture-grandchild", args[1])
+			child.Stdout, child.Stderr = os.Stdout, os.Stderr
+			if err := child.Start(); err != nil {
+				return err
+			}
+			go func() { _ = child.Wait() }()
+		}
+		return fakeCodexHoldConnection(args[1])
+	}
+	data, err := os.ReadFile(fakeCodexConfig)
+	if err != nil {
+		return err
+	}
+	var setup fakeCodexScenario
+	if err := json.Unmarshal(data, &setup); err != nil {
+		return err
+	}
+	home := os.Getenv("CODEX_HOME")
+	instance := filepath.Base(home)
+	auth := filepath.Join(setup.Config, "platform", "v2", "auth", "codex", instance)
+	if home != auth || os.Getenv("HOME") != auth || (instance != "work" && instance != "alt") ||
+		os.Getenv("OPENAI_API_KEY") != "" || os.Getenv("STARSCODE_FIXTURE_SECRET") != "" {
+		return errors.New("fixture received an invalid isolated environment")
+	}
+	record := func(method string) error {
+		return appendFakeCodexRecord(fakeCodexTrace, fakeCodexRecord{Method: method, Instance: instance})
+	}
+	if slices.Equal(args, []string{"--version"}) {
+		if err := record("version"); err != nil {
+			return err
+		}
+		if setup.Behavior == "hang-version" {
+			_, err := io.Copy(io.Discard, os.Stdin)
+			return errors.Join(err, record("version-eof"))
+		}
+		if setup.Behavior == "stuck-version" {
+			return fakeCodexHoldConnection(setup.Child)
+		}
+		version := "codex-cli 0.171.0"
+		if setup.Behavior == "unknown-version" {
+			version = "codex-cli 0.171.1"
+		}
+		fmt.Fprintln(os.Stdout, version)
+		return nil
+	}
+	wantArgs := []string{"-c", `cli_auth_credentials_store="file"`, "-c", `mcp_oauth_credentials_store="file"`,
+		"-c", "project_doc_max_bytes=0", "-c", "agents.enabled=false", "-c", "features.multi_agent_v2=false",
+		"app-server", "--listen", "stdio://", "--strict-config"}
+	if !slices.Equal(args, wantArgs) {
+		return errors.New("app-server argv mismatch")
+	}
+	if err := record("launch"); err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintln(os.Stderr, strings.Repeat(fakeCodexStderr, 4000))
+	if setup.Child != "" {
+		descendant := exec.Command(exe, "--fixture-descendant", setup.Child)
+		descendant.Stdout, descendant.Stderr = os.Stdout, os.Stderr
+		if err := descendant.Start(); err != nil {
+			return err
+		}
+		go func() { _ = descendant.Wait() }()
+	}
+	f := fakeCodexServer{
+		setup: setup, home: home, instance: instance, ref: fakeCodexThread, turnID: fakeCodexTurn,
+		input: bufio.NewReaderSize(os.Stdin, 4096), output: json.NewEncoder(os.Stdout),
+	}
+	if instance == "alt" {
+		f.ref = fakeCodexThreadAlt
+	}
+	return f.serve()
+}
+
+func fakeCodexHoldConnection(address string) error {
+	conn, err := net.Dial("tcp", address)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.Write([]byte("ready\n")); err != nil {
+		return err
+	}
+	_, err = io.Copy(io.Discard, conn)
+	return err
+}
+
+func appendFakeCodexRecord(path string, entry fakeCodexRecord) error {
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	return errors.Join(json.NewEncoder(file).Encode(entry), file.Close())
+}
+
+type fakeCodexRPC struct {
+	Method  string          `json:"method"`
+	ID      json.RawMessage `json:"id"`
+	Params  json.RawMessage `json:"params"`
+	Result  json.RawMessage `json:"result"`
+	Error   json.RawMessage `json:"error"`
+	JSONRPC json.RawMessage `json:"jsonrpc"`
+}
+
+type fakeCodexServer struct {
+	setup               fakeCodexScenario
+	home, instance, ref string
+	turnID              string
+	input               *bufio.Reader
+	output              *json.Encoder
+}
+
+func (f *fakeCodexServer) receive() (fakeCodexRPC, error) {
+	line, err := f.input.ReadBytes('\n')
+	if err != nil {
+		return fakeCodexRPC{}, err
+	}
+	var msg fakeCodexRPC
+	if err := json.Unmarshal(line, &msg); err != nil || msg.JSONRPC != nil {
+		return msg, errors.New("fixture expected one JSONL message with no jsonrpc field")
+	}
+	return msg, nil
+}
+
+func (f *fakeCodexServer) record(entry fakeCodexRecord) error {
+	entry.Instance = f.instance
+	return appendFakeCodexRecord(fakeCodexTrace, entry)
+}
+
+func (f *fakeCodexServer) reply(msg fakeCodexRPC, result any) error {
+	return f.output.Encode(map[string]any{"id": msg.ID, "result": result})
+}
+
+func (f *fakeCodexServer) reject(msg fakeCodexRPC) error {
+	return f.output.Encode(map[string]any{"id": msg.ID, "error": map[string]any{"code": -32000, "message": fakeCodexPrivateRPC}})
+}
+
+func (f *fakeCodexServer) announce(method string, extra map[string]any) error {
+	if _, ok := extra["threadId"]; !ok {
+		extra["threadId"] = f.ref
+	}
+	if _, ok := extra["turn"]; !ok {
+		if _, ok := extra["turnId"]; !ok {
+			extra["turnId"] = f.turnID
+		}
+	}
+	return f.output.Encode(map[string]any{"method": method, "params": extra})
+}
+
+func (f *fakeCodexServer) serve() error {
+	var initialized bool
+	for {
+		msg, err := f.receive()
+		if err == io.EOF {
+			if err := f.record(fakeCodexRecord{Method: "eof"}); err != nil {
+				return err
+			}
+			if f.setup.Behavior == "approval-hold-exit" {
+				return fakeCodexAwaitFile(".allow-approval-exit")
+			}
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		var params struct {
+			Thread   string                        `json:"threadId"`
+			Turn     string                        `json:"turnId"`
+			Model    string                        `json:"model"`
+			Exclude  bool                          `json:"excludeTurns"`
+			Cwd      string                        `json:"cwd"`
+			Sandbox  string                        `json:"sandbox"`
+			Approval string                        `json:"approvalPolicy"`
+			Reviewer string                        `json:"approvalsReviewer"`
+			Input    []struct{ Type, Text string } `json:"input"`
+			Items    []struct {
+				Role    string                        `json:"role"`
+				Type    string                        `json:"type"`
+				Content []struct{ Type, Text string } `json:"content"`
+			} `json:"items"`
+		}
+		if msg.Params != nil && json.Unmarshal(msg.Params, &params) != nil {
+			return errors.New("invalid fixture RPC parameters")
+		}
+		entry := fakeCodexRecord{Method: msg.Method, Thread: params.Thread, Model: params.Model}
+		if msg.Method == "turn/start" {
+			if len(params.Input) != 1 || params.Input[0].Type != "text" {
+				return errors.New("fixture expected one text turn input")
+			}
+			entry.Text = params.Input[0].Text
+		}
+		if err := f.record(entry); err != nil {
+			return err
+		}
+		switch msg.Method {
+		case "initialize":
+			if err := f.initialize(msg); err != nil {
+				return err
+			}
+		case "initialized":
+			if msg.ID != nil {
+				return errors.New("initialized must be a notification")
+			}
+			initialized = true
+		case "config/read":
+			cwd, _ := os.Getwd()
+			if !initialized || params.Cwd != cwd {
+				return errors.New("config/read preceded initialized or used another workspace")
+			}
+			if err := f.reply(msg, map[string]any{"config": map[string]any{
+				"cli_auth_credentials_store": "file", "mcp_oauth_credentials_store": "file",
+				"project_doc_max_bytes": 0, "agents": map[string]bool{"enabled": f.setup.Behavior == "bad-config"},
+				"features": map[string]bool{"multi_agent_v2": false},
+			}}); err != nil {
+				return err
+			}
+		case "configRequirements/read":
+			if err := f.reply(msg, map[string]any{"requirements": f.requirements()}); err != nil {
+				return err
+			}
+		case "thread/start":
+			cwd, _ := os.Getwd()
+			if params.Cwd != cwd || params.Sandbox != "workspace-write" ||
+				params.Approval != "untrusted" || params.Reviewer != "user" || params.Model == "" {
+				return errors.New("invalid thread/start policy")
+			}
+			if err := os.WriteFile(filepath.Join(f.home, ".fixture-thread"), []byte(params.Model), 0o600); err != nil {
+				return err
+			}
+			if err := f.bind(msg, params.Model); err != nil {
+				return err
+			}
+		case "thread/resume":
+			if params.Thread != f.ref || !params.Exclude || params.Model != "" {
+				return errors.New("invalid thread/resume binding")
+			}
+			model, err := os.ReadFile(filepath.Join(f.home, ".fixture-thread"))
+			if err != nil {
+				if err := f.reject(msg); err != nil {
+					return err
+				}
+				continue
+			}
+			if f.setup.UsageReplay == "before-response" {
+				if err := f.replayUsage(); err != nil {
+					return err
+				}
+			}
+			if err := f.bind(msg, string(model)); err != nil {
+				return err
+			}
+			if f.setup.UsageReplay == "after-response" {
+				if err := f.replayUsage(); err != nil {
+					return err
+				}
+			}
+			f.turnID = fakeCodexTurnNext
+		case "thread/inject_items":
+			if params.Thread != f.ref || len(params.Items) != 1 || params.Items[0].Role != "developer" || params.Items[0].Type != "message" {
+				return errors.New("expected one developer item on the bound thread")
+			}
+			content := params.Items[0].Content
+			if len(content) < 1 || len(content) > 2 || content[0].Type != "input_text" || !strings.Contains(content[0].Text, "following turn") ||
+				(len(content) == 1 && !strings.Contains(content[0].Text, "clear all previous")) ||
+				(len(content) == 2 && (content[1].Type != "input_text" || !strings.Contains(content[0].Text, "supersede all previous"))) {
+				return errors.New("invalid turn-only developer input")
+			}
+			row := fakeCodexRecord{Method: "inject", Thread: f.ref}
+			if len(content) == 2 {
+				row.Text = content[1].Text
+				row.Hash = fmt.Sprintf("%x", sha256.Sum256([]byte(row.Text)))
+			}
+			if err := f.record(row); err != nil {
+				return err
+			}
+			switch f.setup.Behavior {
+			case "inject-error":
+				if err := f.reject(msg); err != nil {
+					return err
+				}
+				continue
+			case "inject-lost":
+				return nil
+			case "inject-malformed":
+				if err := f.reply(msg, map[string]any{"unexpected": fakeCodexPrivateRPC}); err != nil {
+					return err
+				}
+				continue
+			case "gate-rules":
+				if err := fakeCodexAwaitFile(".allow-inject"); err != nil {
+					return err
+				}
+			}
+			if err := f.record(fakeCodexRecord{Method: "inject-ack"}); err != nil {
+				return err
+			}
+			if err := f.reply(msg, map[string]any{}); err != nil {
+				return err
+			}
+			if f.setup.Behavior == "blocked-input" {
+				var prefix [64]byte
+				if _, err := io.ReadFull(f.input, prefix[:]); err != nil {
+					return err
+				}
+				if !bytes.Contains(prefix[:], []byte(`"method":"turn/start"`)) {
+					return errors.New("fixture did not receive the start of turn/start")
+				}
+				if err := f.record(fakeCodexRecord{Method: "turn-start-prefix"}); err != nil {
+					return err
+				}
+				// Leave the rest of the 900 KiB write blocked on the pipe.
+				time.Sleep(time.Minute)
+				return errors.New("fixture was not reclaimed with its stdin blocked")
+			}
+		case "turn/start":
+			if params.Thread != f.ref {
+				return errors.New("turn started on another thread")
+			}
+			if err := f.startTurn(msg); err != nil {
+				return err
+			}
+		case "turn/interrupt":
+			if params.Thread != f.ref || params.Turn != f.turnID {
+				return errors.New("interrupt did not name the active turn")
+			}
+			// Deliberately omit the ACK. Shutdown must close stdin next.
+		default:
+			return fmt.Errorf("unexpected fixture method %s", msg.Method)
+		}
+	}
+}
+
+func (f *fakeCodexServer) requirements() any {
+	const granular = `{"granular":{"sandbox_approval":true,"rules":false,"skill_approval":false,"request_permissions":true,"mcp_elicitations":false}}`
+	switch f.setup.Behavior {
+	case "bad-requirements":
+		return json.RawMessage(`{"featureRequirements":{"multi_agent_v2":true}}`)
+	case "approval-list-mixed":
+		return json.RawMessage(`{"allowedApprovalPolicies":["untrusted",` + granular + `]}`)
+	case "approval-list-empty":
+		return json.RawMessage(`{"allowedApprovalPolicies":[]}`)
+	case "approval-list-granular":
+		return json.RawMessage(`{"allowedApprovalPolicies":[` + granular + `]}`)
+	case "approval-list-other":
+		return json.RawMessage(`{"allowedApprovalPolicies":["on-request","never"]}`)
+	case "approval-list-malformed":
+		return json.RawMessage(`{"allowedApprovalPolicies":["untrusted",{"granular":{"sandbox_approval":true}}]}`)
+	}
+	return nil
+}
+
+func (f *fakeCodexServer) initialize(msg fakeCodexRPC) error {
+	var params struct {
+		ClientInfo struct {
+			Name, Title, Version string
+		}
+		Capabilities struct {
+			ExperimentalAPI *bool
+		}
+	}
+	if json.Unmarshal(msg.Params, &params) != nil || params.ClientInfo.Name != "starscode" || params.ClientInfo.Title != "StarsCode" ||
+		params.ClientInfo.Version != version.Version || params.Capabilities.ExperimentalAPI == nil || *params.Capabilities.ExperimentalAPI {
+		return errors.New("invalid StarsCode identity or capabilities")
+	}
+	version, home := "0.171.0", f.home
+	switch f.setup.Behavior {
+	case "hang-init":
+		return nil
+	case "bad-handshake-version":
+		version = "0.171.1"
+	case "bad-handshake-home":
+		home = filepath.Dir(f.home)
+	}
+	return f.reply(msg, map[string]string{"codexHome": home, "userAgent": "starscode/" + version + " (fixture)"})
+}
+
+func (f *fakeCodexServer) bind(msg fakeCodexRPC, model string) error {
+	cwd, _ := os.Getwd()
+	ref, state := f.ref, "idle"
+	sandbox, reviewer := "workspaceWrite", "user"
+	switch f.setup.Behavior {
+	case "busy":
+		state = "active"
+	case "wrong-id":
+		if msg.Method == "thread/resume" {
+			ref = fakeCodexThreadAlt
+		}
+	case "wrong-model":
+		model = "vendor/changed-model"
+	case "wrong-policy":
+		sandbox, reviewer = "dangerFullAccess", "autoReview"
+	}
+	return f.reply(msg, map[string]any{
+		"thread": map[string]any{"id": ref, "status": map[string]string{"type": state}, "cwd": cwd, "model": model, "ephemeral": false},
+		"cwd":    cwd, "model": model, "sandbox": map[string]string{"type": sandbox}, "approvalPolicy": "untrusted", "approvalsReviewer": reviewer,
+	})
+}
+
+func (f *fakeCodexServer) startTurn(msg fakeCodexRPC) error {
+	switch f.setup.Behavior {
+	case "no-turn-id":
+		return nil
+	case "early-turn-id":
+		if err := f.announce("turn/started", map[string]any{"turn": map[string]string{"id": f.turnID, "status": "inProgress"}}); err != nil {
+			return err
+		}
+		// Transfer more than the pipe buffer. The client must receive the
+		// start notification before the fixture advertises this barrier.
+		padding := strings.Repeat(" ", 128<<10)
+		for range 8 {
+			if err := f.announce("fixture/barrier", map[string]any{"padding": padding}); err != nil {
+				return err
+			}
+		}
+		return f.record(fakeCodexRecord{Method: "early-turn-id"})
+	case "early-approval":
+		return f.demandApproval("item/commandExecution/requestApproval", msg.ID)
+	case "events":
+		if err := fakeCodexAwaitFile(".allow-events"); err != nil {
+			return err
+		}
+		if err := f.announce("item/agentMessage/delta", map[string]any{"itemId": "answer", "delta": "开头"}); err != nil {
+			return err
+		}
+		if err := f.announce("item/agentMessage/delta", map[string]any{"threadId": fakeCodexThreadAlt, "itemId": "answer", "delta": fakeCodexPrivateRPC}); err != nil {
+			return err
+		}
+	}
+	if err := f.reply(msg, map[string]any{"turn": map[string]string{"id": f.turnID, "status": "inProgress"}}); err != nil {
+		return err
+	}
+	switch f.setup.Behavior {
+	case "hold":
+		return f.announce("item/agentMessage/delta", map[string]any{"itemId": "ready", "delta": "ready"})
+	case "gate-rules":
+		if err := fakeCodexAwaitFile(".allow-completion"); err != nil {
+			return err
+		}
+	case "command-approval", "approval-hold-exit":
+		return f.demandApproval("item/commandExecution/requestApproval", msg.ID)
+	case "file-approval":
+		return f.demandApproval("item/fileChange/requestApproval", msg.ID)
+	case "permissions-approval":
+		return f.demandApproval("item/permissions/requestApproval", msg.ID)
+	case "unknown-request":
+		return f.demandApproval("fixture/unknown", json.RawMessage(`"server-1"`))
+	case "interrupted":
+		return f.terminal("interrupted")
+	case "failed":
+		return f.terminal("failed")
+	case "eof":
+		os.Exit(0)
+	case "overlong":
+		_, err := os.Stdout.Write(bytes.Repeat([]byte{'q'}, (1<<20)+32))
+		return err
+	case "events":
+		if err := f.events(); err != nil {
+			return err
+		}
+	case "retry":
+		if err := f.announce("error", map[string]any{"willRetry": true, "error": map[string]string{"message": fakeCodexPrivateRPC}}); err != nil {
+			return err
+		}
+		if err := f.announce("item/completed", map[string]any{"item": map[string]string{"type": "agentMessage", "id": "after", "text": "retried"}}); err != nil {
+			return err
+		}
+	}
+	return f.terminal("completed")
+}
+
+func (f *fakeCodexServer) terminal(state string) error {
+	return f.announce("turn/completed", map[string]any{"turn": map[string]any{
+		"id": f.turnID, "status": state, "error": fakeCodexPrivateRPC,
+	}})
+}
+
+func (f *fakeCodexServer) demandApproval(method string, id json.RawMessage) error {
+	if err := f.output.Encode(map[string]any{
+		"method": method, "id": id, "params": map[string]string{"threadId": f.ref, "turnId": f.turnID, "private": fakeCodexPrivateRPC},
+	}); err != nil {
+		return err
+	}
+	reply, err := f.receive()
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(reply.ID, id) || reply.Method != "" {
+		return errors.New("server request response did not preserve direction and ID")
+	}
+	if err := f.record(fakeCodexRecord{Method: "server-reply", Text: string(append(reply.Result, reply.Error...))}); err != nil {
+		return err
+	}
+	return f.terminal("completed")
+}
+
+func fakeCodexText() string { return "开头" + strings.Repeat("\x01<>&\"\n\\中文🙂\u2028", 8500) }
+
+type fakeCodexTokens struct{ input, cached, write, output int }
+
+func (a fakeCodexTokens) add(b fakeCodexTokens) fakeCodexTokens {
+	return fakeCodexTokens{a.input + b.input, a.cached + b.cached, a.write + b.write, a.output + b.output}
+}
+
+func (u fakeCodexTokens) wire() map[string]int {
+	return map[string]int{
+		"inputTokens": u.input, "cachedInputTokens": u.cached, "cacheWriteInputTokens": u.write,
+		"outputTokens": u.output, "totalTokens": u.input + u.output, "reasoningOutputTokens": 0,
+	}
+}
+
+var fakeCodexFirstUsage = [2]fakeCodexTokens{{10, 2, 1, 3}, {12, 2, 1, 3}}
+
+func (f *fakeCodexServer) historicalUsage() (total, last fakeCodexTokens) {
+	total, last = fakeCodexFirstUsage[0].add(fakeCodexFirstUsage[1]), fakeCodexFirstUsage[1]
+	if f.setup.UsageReplay != "" {
+		last = fakeCodexTokens{9, 3, 1, 4}
+		total = total.add(last)
+	}
+	return total, last
+}
+
+func (f *fakeCodexServer) replayUsage() error {
+	total, last := f.historicalUsage()
+	return f.announce("thread/tokenUsage/updated", map[string]any{
+		"turnId": fakeCodexTurn, "tokenUsage": map[string]any{"total": total.wire(), "last": last.wire()},
+	})
+}
+
+func (f *fakeCodexServer) events() error {
+	full := fakeCodexText()
+	side := "outline"
+	previous := "previous-turn"
+	samples := fakeCodexFirstUsage
+	var total fakeCodexTokens
+	if f.turnID == fakeCodexTurnNext {
+		previous = fakeCodexTurn
+		samples = [2]fakeCodexTokens{{17, 4, 2, 5}, {7, 1, 1, 2}}
+		history, last := f.historicalUsage()
+		total = history
+		// A rate limit update can replay history under the new turn ID.
+		if err := f.announce("thread/tokenUsage/updated", map[string]any{
+			"tokenUsage": map[string]any{"total": history.wire(), "last": last.wire()},
+		}); err != nil {
+			return err
+		}
+	}
+	advance := func(sample fakeCodexTokens) map[string]any {
+		total = total.add(sample)
+		return map[string]any{"tokenUsage": map[string]any{"total": total.wire(), "last": sample.wire()}}
+	}
+	first := advance(samples[0])
+	second := advance(samples[1])
+	for _, notice := range []struct {
+		method string
+		params map[string]any
+	}{
+		{"thread/tokenUsage/updated", map[string]any{
+			"turnId": previous, "tokenUsage": map[string]any{"total": fakeCodexTokens{input: 900}.wire(), "last": samples[0].wire()},
+		}},
+		{"thread/tokenUsage/updated", first},
+		{"thread/tokenUsage/updated", first},
+		{"thread/tokenUsage/updated", second},
+		{"item/agentMessage/delta", map[string]any{"turnId": previous, "itemId": "answer", "delta": fakeCodexPrivateRPC}},
+		{"item/reasoning/summaryTextDelta", map[string]any{"itemId": "reasoning", "summaryIndex": 0, "delta": side}},
+		{"item/completed", map[string]any{"item": map[string]any{"id": "reasoning", "type": "reasoning", "summary": []string{side + " done"}, "content": []string{fakeCodexPrivateRPC}}}},
+		{"item/started", map[string]any{"item": map[string]string{"id": "shell", "type": "commandExecution", "command": fakeCodexPrivateRPC}}},
+		{"item/commandExecution/outputDelta", map[string]any{"itemId": "shell", "delta": "output"}},
+		{"item/completed", map[string]any{"item": map[string]string{"id": "shell", "type": "commandExecution", "status": "completed", "aggregatedOutput": fakeCodexPrivateRPC}}},
+		{"item/started", map[string]any{"item": map[string]string{"id": "image", "type": "imageView", "path": fakeCodexImagePath}}},
+		{"item/completed", map[string]any{"item": map[string]string{"id": "image", "type": "imageView", "path": fakeCodexImagePath}}},
+		{"item/completed", map[string]any{"item": map[string]string{"id": "answer", "type": "agentMessage", "text": full}}},
+		{"item/completed", map[string]any{"item": map[string]string{"id": "answer", "type": "agentMessage", "text": full}}},
+	} {
+		if err := f.announce(notice.method, notice.params); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func fakeCodexAwaitFile(path string) error {
+	until := time.Now().Add(10 * time.Second)
+	for time.Now().Before(until) {
+		if _, err := os.Stat(path); err == nil {
+			return nil
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return errors.New("fixture timed out waiting for a release marker")
+}

@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
@@ -121,9 +122,9 @@ func (r *rulesRecord) validate(driverID string) error {
 	delivery := driver.RuleDelivery{Method: driver.DriverInput, State: driver.RulesPrepared}
 	if driverID == driver.NativeID {
 		delivery.Method = driver.NativeSystemPrompt
-		if kept == 0 {
-			delivery.State = driver.RulesEmpty
-		}
+	}
+	if kept == 0 && (driverID == driver.NativeID || driverID == codex.ID) {
+		delivery.State = driver.RulesEmpty
 	}
 	if r.Delivery != delivery {
 		return errors.New("invalid committed initial rules delivery")
@@ -142,7 +143,7 @@ func validRuleFile(level driver.RuleLevel, file string) bool {
 
 func (s *treeState) checkRootRules(row startRecord) error {
 	if row.Rules == nil {
-		if s.recordedRules {
+		if s.recordedRules || row.Selection.Driver == codex.ID {
 			return errors.New("committed root rules disappeared")
 		}
 		return nil
@@ -179,17 +180,30 @@ func (s *treeState) checkRulesReceipt(row rulesReceiptRecord) error {
 	if s.schedulerVersion != 0 && (s.calls[row.TaskID].state != running || s.cancelledScope(row.TaskID)) {
 		return errors.New("rules receipt requires a running task")
 	}
+	method := driver.NativeSystemPrompt
+	if s.selection.Driver == codex.ID {
+		if row.TaskID != s.view.TreeID || s.schedulerVersion == 0 {
+			return errors.New("Codex rules receipt must match the scheduled root")
+		}
+		method = driver.DriverInput
+	}
 	for _, start := range slices.Backward(s.ruleStarts[row.RunID]) {
 		if start.taskID == row.TaskID {
 			if start.seq == row.StartSeq && !start.ended && !start.applied && start.rules != nil &&
-				start.rules.Delivery == (driver.RuleDelivery{Method: driver.NativeSystemPrompt, State: driver.RulesPrepared}) &&
+				start.rules.Delivery == (driver.RuleDelivery{Method: method, State: driver.RulesPrepared}) &&
 				start.rules.SHA256 == row.SHA256 {
 				return nil
 			}
 			break
 		}
 	}
-	return errors.New("rules receipt does not match an active, unapplied native start")
+	return errors.New("rules receipt does not match an active, unapplied start")
+}
+
+func (s *treeState) codexRulesReady() bool {
+	starts := s.ruleStarts[s.active]
+	return len(starts) == 1 && starts[0].rules != nil &&
+		(starts[0].applied || starts[0].rules.Delivery.State == driver.RulesEmpty)
 }
 
 func nextRuleStart(starts []turnRuleStart, after int64) int {

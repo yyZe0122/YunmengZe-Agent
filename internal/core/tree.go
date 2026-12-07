@@ -17,7 +17,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
@@ -101,6 +103,7 @@ type treeState struct {
 	runs               map[string]string
 	selection          driver.Selection
 	firstRoot          driver.Selection
+	codexUsage         providerapi.Usage // rebuilt from committed events of the bound thread
 	limits             treeLimits
 	nodes              map[string]taskNode        // permanent parent edges and first ceilings
 	calls              map[string]taskCall        // current run only
@@ -134,8 +137,12 @@ type outputRecord struct {
 }
 
 type finishRecord struct {
-	RunID string `json:"run_id"`
-	State string `json:"state"`
+	RunID              string `json:"run_id"`
+	State              string `json:"state"`
+	Error              string `json:"error,omitempty"`
+	ReclaimScope       string `json:"reclaim_scope,omitempty"`
+	ReclaimError       string `json:"reclaim_error,omitempty"`
+	BackendInterrupted bool   `json:"backend_interrupted,omitempty"`
 }
 
 func (c *Core) tree(id string) *turnTree {
@@ -413,7 +420,10 @@ func decodeVersionedTreeRecord(row session.TreeEvent, interactions int) (any, er
 		return record, err
 	case runFinished:
 		var record finishRecord
-		err := decodeRecordFields(row.Payload, map[string]any{"run_id": &record.RunID, "state": &record.State}, nil)
+		err := decodeRecordFields(row.Payload, map[string]any{"run_id": &record.RunID, "state": &record.State}, map[string]any{
+			"error": &record.Error, "reclaim_scope": &record.ReclaimScope,
+			"reclaim_error": &record.ReclaimError, "backend_interrupted": &record.BackendInterrupted,
+		})
 		return record, err
 	default:
 		return nil, fmt.Errorf("unexpected Core event type %q", row.Type)
@@ -577,6 +587,9 @@ func (s *treeState) project(seq int64, record any, drivers map[string]registered
 		if err := s.checkRootRules(row); err != nil {
 			return bad, err
 		}
+		if row.Selection.Driver == codex.ID && (row.SchedulerVersion != schedulerVersion || row.Budget == nil || row.Budget.LimitedSteps) {
+			return bad, errors.New("invalid committed Codex scheduler or step budget")
+		}
 		if err := s.checkRootBudget(row); err != nil {
 			return bad, err
 		}
@@ -637,6 +650,16 @@ func (s *treeState) project(seq int64, record any, drivers map[string]registered
 		if err := s.checkTaskRules(row); err != nil {
 			return bad, err
 		}
+		if s.selection.Driver == codex.ID {
+			if !s.codexRulesReady() {
+				return bad, errors.New("Codex output requires confirmed per-turn rules")
+			}
+			if e.Type == "usage" {
+				if _, ok := addCodexUsage(s.codexUsage, e.Usage); !ok {
+					return bad, errors.New("invalid committed Codex usage")
+				}
+			}
+		}
 		view = s.projectOutput(view, e)
 	case rulesReceiptRecord:
 		if err := s.checkRulesReceipt(row); err != nil {
@@ -646,8 +669,11 @@ func (s *treeState) project(seq int64, record any, drivers map[string]registered
 		if s.active == "" || s.active != row.RunID {
 			return bad, errors.New("run finish does not match the active run")
 		}
+		if err := s.checkRunFinishDetails(row); err != nil {
+			return bad, err
+		}
 		if s.schedulerVersion != 0 {
-			return s.projectRunFinish(view, row.State)
+			return s.projectRunFinish(view, row)
 		}
 		switch row.State {
 		case completed, failed, cancelled:
@@ -657,6 +683,53 @@ func (s *treeState) project(seq int64, record any, drivers map[string]registered
 		}
 	}
 	return view, nil
+}
+
+func (s *treeState) checkRunFinishDetails(row finishRecord) error {
+	if s.selection.Driver != codex.ID {
+		if row.Error != "" || row.ReclaimScope != "" || row.ReclaimError != "" || row.BackendInterrupted {
+			return errors.New("unexpected Codex run finish details")
+		}
+		return nil
+	}
+	switch row.ReclaimScope {
+	case proctree.Tree:
+	case proctree.RootOnly, proctree.Unconfirmed:
+		if row.ReclaimError == "" {
+			return errors.New("incomplete Codex process reclamation requires a cause")
+		}
+	default:
+		return errors.New("invalid Codex process reclamation scope")
+	}
+	if len(row.Error) > maxTurnErrorBytes || len(row.ReclaimError) > maxTurnErrorBytes ||
+		(row.State == completed && (row.Error != "" || row.ReclaimError != "")) ||
+		((row.State == completed || row.BackendInterrupted) && !s.codexRulesReady()) {
+		return errors.New("invalid Codex run finish details")
+	}
+	return nil
+}
+
+func addCodexUsage(total providerapi.Usage, delta *providerapi.Usage) (providerapi.Usage, bool) {
+	if delta == nil {
+		return total, false
+	}
+	for _, count := range []struct {
+		total *providerapi.TokenCount
+		delta providerapi.TokenCount
+	}{
+		{&total.TotalTokens, delta.TotalTokens},
+		{&total.InputTokens, delta.InputTokens},
+		{&total.OutputTokens, delta.OutputTokens},
+		{&total.CacheReadTokens, delta.CacheReadTokens},
+		{&total.CacheWriteTokens, delta.CacheWriteTokens},
+	} {
+		if count.delta < 0 || *count.total > math.MaxInt64-count.delta {
+			return total, false
+		}
+		*count.total += count.delta
+	}
+	return total, total.InputTokens <= math.MaxInt64-total.CacheReadTokens &&
+		total.InputTokens+total.CacheReadTokens <= math.MaxInt64-total.CacheWriteTokens
 }
 
 func (s *treeState) apply(view localipc.TreeView, record any) {
@@ -743,6 +816,9 @@ func (s *treeState) apply(view localipc.TreeView, record any) {
 		call.state = queued
 		s.calls[row.TaskID] = call
 	case outputRecord:
+		if s.selection.Driver == codex.ID && row.Event.Type == "usage" {
+			s.codexUsage, _ = addCodexUsage(s.codexUsage, row.Event.Usage)
+		}
 		if event := row.Event; s.nativeTaskStart(event) {
 			call := s.calls[event.TaskID]
 			call.state = running

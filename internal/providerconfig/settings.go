@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	defaultMaxIterations   = 32
+	defaultMaxIterations   = 0
 	DefaultMaxDuration     = 30 * time.Minute
 	DefaultRepeatLimit     = 3
 	DefaultTaskDepth       = 5

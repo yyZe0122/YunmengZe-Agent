@@ -10,7 +10,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 )
@@ -27,7 +29,7 @@ type turn struct {
 	cancellations []*scheduledCall
 }
 
-func (c *Core) StartTurn(params localipc.StartTurnParams) (localipc.StartTurnResult, error) {
+func (c *Core) StartTurn(params localipc.StartTurnParams) (_ localipc.StartTurnResult, resultErr error) {
 	var noRun localipc.StartTurnResult
 	if !c.beginActivity() {
 		return noRun, errClosing
@@ -61,7 +63,12 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (localipc.StartTurnRes
 	)
 	defer func() {
 		if handle != nil {
-			c.recordShutdownError(handle.Close(c.cutoff))
+			if err := handle.Close(c.cutoff); err != nil {
+				c.recordShutdownError(err)
+				if _, ok := handle.(*codex.Handle); ok {
+					resultErr = errors.Join(resultErr, err)
+				}
+			}
 		}
 		if t != nil {
 			if r != nil && !accepted {
@@ -203,6 +210,7 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (localipc.StartTurnRes
 		if c.life.Err() != nil {
 			return noRun, errClosing
 		}
+		choice.spec.PriorUsage = state.codexUsage
 		handle, err = backend.Resume(c.life, previous.BackendRef, choice.spec)
 		if err != nil {
 			return noRun, c.driverFailure(err)
@@ -275,6 +283,11 @@ func legacyRoot(root session.Session) (driver.Selection, error) {
 
 func (c *Core) driverFailure(err error) error {
 	if c.life.Err() != nil {
+		var cleanup *proctree.CleanupError
+		if errors.As(err, &cleanup) {
+			c.recordShutdownError(cleanup)
+			return commandError(errClosing, cleanup)
+		}
 		return errClosing
 	}
 	return selectionFailure(err)

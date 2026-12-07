@@ -3,6 +3,7 @@ package proctree
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"time"
@@ -88,6 +89,18 @@ type Termination struct {
 	Scope string
 	Err   error
 }
+
+// CleanupError carries the managed teardown evidence across a startup boundary.
+type CleanupError struct {
+	Process string
+	Result  Termination
+}
+
+func (e *CleanupError) Error() string {
+	return fmt.Sprintf("reclaim %s (%s): %v", e.Process, e.Result.Scope, e.Result.Err)
+}
+
+func (e *CleanupError) Unwrap() error { return e.Result.Err }
 
 // Process owns the wait for one successfully started command.
 type Process struct {

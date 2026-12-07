@@ -5,8 +5,10 @@ import (
 	"errors"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 )
 
 func (c *Core) startScheduled(r *turn, seq int64, at time.Time, budget budgetRecord, handle driver.Handle, input, driverID string) {
@@ -34,18 +36,31 @@ func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, hand
 		runErr = c.markRunning(root)
 		if runErr == nil && c.canExecute(root) {
 			opts := c.turnOptions(root)
-			if driverID == driver.NativeID {
+			if driverID == driver.NativeID || driverID == codex.ID {
 				opts.RulesApplied = c.ruleReceipt(root, root.ref.Seq)
 			}
 			_, runErr = handle.RunTurn(root.ctx, input, opts)
 		}
 	}
-	state, _ := c.sealAndWaitForChildren(root, runErr)
-	if err := handle.Close(root.cleanup); err != nil {
-		c.recordShutdownError(err)
+	state, runErr := c.sealAndWaitForChildren(root, runErr)
+	finish := finishRecord{RunID: r.id}
+	if driverID == codex.ID && state == failed && context.Cause(root.ctx) == nil && errors.Is(runErr, codex.ErrInterrupted) {
+		state, finish.BackendInterrupted = cancelled, true
+	}
+	closeErr := handle.Close(root.cleanup)
+	if closeErr != nil {
+		c.recordShutdownError(closeErr)
 		if state == completed {
 			state = failed
 		}
+	}
+	if official, ok := handle.(*codex.Handle); ok {
+		finish.ReclaimScope = official.ReclaimScope()
+		finish.ReclaimError = boundedTurnError(closeErr)
+		if runErr == nil {
+			runErr = context.Cause(root.ctx)
+		}
+		finish.Error = boundedTurnError(runErr)
 	}
 
 	t.mu.Lock()
@@ -56,7 +71,8 @@ func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, hand
 		if state == completed && t.state.calls[root.ref.TaskID].state != running {
 			state = failed
 		}
-		err := c.commitWithConfirmation(root.cleanup, root.cleanup, t, runFinished, finishRecord{RunID: r.id, State: state})
+		finish.State = state
+		err := c.commitWithConfirmation(root.cleanup, root.cleanup, t, runFinished, finish)
 		if err == errAppendDeadline {
 			c.recordShutdownError(err)
 		} else if err != nil {
@@ -72,6 +88,20 @@ func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, hand
 	t.lease.Store(nil)
 	c.grantSlotsLocked()
 	c.mu.Unlock()
+}
+
+const maxTurnErrorBytes = 1024
+
+func boundedTurnError(err error) string {
+	if err == nil {
+		return ""
+	}
+	text := strings.ToValidUTF8(err.Error(), "\uFFFD")
+	end := min(len(text), maxTurnErrorBytes)
+	for end < len(text) && !utf8.RuneStart(text[end]) {
+		end--
+	}
+	return text[:end]
 }
 
 func (c *Core) turnOptions(call *scheduledCall) driver.TurnOptions {
