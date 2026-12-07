@@ -1,0 +1,128 @@
+package claude
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os/exec"
+	"path/filepath"
+)
+
+const (
+	initializeID     = "initialize-1"
+	sessionStartHook = "session-start"
+)
+
+type streamFrame struct {
+	Type      string          `json:"type"`
+	RequestID string          `json:"request_id"`
+	Request   json.RawMessage `json:"request"`
+	Response  json.RawMessage `json:"response"`
+}
+
+type initializeResponse struct {
+	Subtype   string `json:"subtype"`
+	RequestID string `json:"request_id"`
+	Response  struct {
+		Version string `json:"claude_code_version"`
+	} `json:"response"`
+}
+
+type hookCallback struct {
+	Subtype    string `json:"subtype"`
+	CallbackID string `json:"callback_id"`
+	Input      struct {
+		Event     string `json:"hook_event_name"`
+		SessionID string `json:"session_id"`
+		Cwd       string `json:"cwd"`
+		Source    string `json:"source"`
+	} `json:"input"`
+}
+
+func bindSession(work, startup context.Context, cmd *exec.Cmd, ref, cwd, source string) (*Handle, error) {
+	p, err := startManaged(cmd)
+	if err != nil {
+		return nil, err
+	}
+	h := newHandle(work, p, ref)
+	frames, bound := make(chan streamFrame), make(chan struct{})
+	go h.readStdout(frames, bound)
+	if err := h.initialize(startup, frames, cwd, source); err != nil {
+		if cause := workError(work); cause != nil {
+			err = cause
+		}
+		cleanup, cancel := failureCleanup(startup)
+		defer cancel()
+		return nil, errors.Join(fmt.Errorf("Claude Code session binding: %w", err), h.shutdown(cleanup))
+	}
+	close(bound)
+	return h, nil
+}
+
+func (h *Handle) initialize(ctx context.Context, frames <-chan streamFrame, cwd, source string) error {
+	request := map[string]any{
+		"type": "control_request", "request_id": initializeID,
+		"request": map[string]any{
+			"subtype": "initialize",
+			"hooks": map[string][]map[string]any{
+				"SessionStart": {{"hookCallbackIds": []string{sessionStartHook}}},
+			},
+		},
+	}
+	if err := h.send(ctx, request); err != nil {
+		return err
+	}
+	var initialized, identified bool
+	for !initialized || !identified {
+		frame, err := h.next(ctx, frames)
+		if err != nil {
+			return err
+		}
+		switch frame.Type {
+		case "control_response":
+			var reply initializeResponse
+			if initialized || json.Unmarshal(frame.Response, &reply) != nil ||
+				reply.RequestID != initializeID || reply.Subtype != "success" {
+				return errors.New("invalid or rejected Claude Code initialize response")
+			}
+			if reply.Response.Version != PinnedVersion {
+				return errors.New("Claude Code initialize version must be " + PinnedVersion)
+			}
+			initialized = true
+		case "control_request":
+			var hook hookCallback
+			if identified || frame.RequestID == "" || json.Unmarshal(frame.Request, &hook) != nil ||
+				hook.Subtype != "hook_callback" || hook.CallbackID != sessionStartHook || hook.Input.Event != "SessionStart" {
+				return errors.New("unexpected Claude Code control request during binding")
+			}
+			if hook.Input.SessionID != h.ref || !sameWorkspace(hook.Input.Cwd, cwd) || hook.Input.Source != source {
+				return errors.New("Claude Code SessionStart identity disagrees with the requested binding")
+			}
+			// Acknowledge the identity callback with no added context or user input.
+			if err := h.send(ctx, map[string]any{
+				"type": "control_response",
+				"response": map[string]any{
+					"subtype": "success", "request_id": frame.RequestID, "response": struct{}{},
+				},
+			}); err != nil {
+				return err
+			}
+			identified = true
+		case "system", "keep_alive":
+			// Lifecycle notices are not evidence of a binding.
+		case "result":
+			return errors.New("unexpected Claude Code result before session binding")
+		default:
+			return errors.New("unexpected Claude Code frame during binding")
+		}
+	}
+	return h.checkLive(ctx)
+}
+
+func sameWorkspace(reported, expected string) bool {
+	// The process starts in the canonical directory from agentenv. Compare
+	// cleaned native path spellings without opening a peer-supplied path.
+	rel, err := filepath.Rel(expected, reported)
+	return err == nil && filepath.IsAbs(reported) && rel == "."
+}

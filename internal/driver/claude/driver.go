@@ -1,0 +1,135 @@
+// Package claude binds a StarsCode session to an isolated Claude Code process.
+package claude
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+)
+
+const (
+	ID            = providerconfig.ClaudeDriver
+	PinnedVersion = "2.1.332"
+	startupWait   = 10 * time.Second
+)
+
+var (
+	sessionIDPattern   = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+	ErrTurnUnavailable = errors.New("Claude Code turn execution is unavailable")
+)
+
+type Driver struct {
+	instance  providerconfig.OfficialInstance
+	configDir string
+	ephemeral bool
+}
+
+var _ driver.Driver = Driver{}
+
+func NewDriver(instance providerconfig.OfficialInstance, configDir string, ephemeral bool) Driver {
+	return Driver{instance: instance, configDir: configDir, ephemeral: ephemeral}
+}
+
+func (Driver) Describe() driver.Capabilities {
+	return driver.Capabilities{
+		Modes: []driver.Mode{driver.Agent}, Effects: driver.MutatingEffects,
+		NativeResume: true, NeedsApprovalBridge: true,
+	}
+}
+
+func CheckSelection(s driver.Selection) error {
+	if s.Driver != ID {
+		return driver.BindingMismatch
+	}
+	if s.RequestedMode == driver.Plan || s.Mode == driver.Plan || s.Role == driver.RoleExplore {
+		return driver.StrictPlanUnsupported
+	}
+	if s.RequestedMode != driver.Agent || s.Mode != driver.Agent {
+		return driver.InvalidSelection
+	}
+	if s.Permission != driver.MutatingEffects {
+		return driver.PermissionUnsupported
+	}
+	return nil
+}
+
+func (d Driver) Open(ctx context.Context, spec driver.TurnSpec) (driver.Handle, error) {
+	if spec.Selection.BackendRef != "" {
+		return nil, driver.BindingMismatch
+	}
+	return d.bind(ctx, "", spec)
+}
+
+func (d Driver) Resume(ctx context.Context, backendRef string, spec driver.TurnSpec) (driver.Handle, error) {
+	if !sessionIDPattern.MatchString(backendRef) || backendRef != spec.Selection.BackendRef {
+		return nil, driver.BindingMismatch
+	}
+	return d.bind(ctx, backendRef, spec)
+}
+
+func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (driver.Handle, error) {
+	if d.ephemeral {
+		return nil, fmt.Errorf("%w: Claude Code requires persistent authentication", providerconfig.ConfigError)
+	}
+	if err := CheckSelection(spec.Selection); err != nil {
+		return nil, err
+	}
+	if spec.TaskRegistered {
+		return nil, driver.PermissionUnsupported
+	}
+	provider, model, ok := driver.SplitModelRef(spec.Selection.Model)
+	if !ok || d.instance.Driver() != ID || !driver.ValidRole(d.instance.ID()) ||
+		provider != d.instance.ID() || provider != spec.Selection.Provider || model != spec.ModelID ||
+		strings.HasPrefix(model, "-") || strings.ContainsFunc(model, unicode.IsControl) {
+		return nil, driver.BindingMismatch
+	}
+
+	startup, cancel := context.WithTimeout(ctx, startupWait)
+	defer cancel()
+	if err := workError(startup); err != nil {
+		return nil, err
+	}
+	launch, err := agentenv.Prepare(d.instance, d.configDir, spec.Workspace, d.ephemeral)
+	if err != nil {
+		return nil, err
+	}
+	if err := probeVersion(startup, launch); err != nil {
+		return nil, fmt.Errorf("%w: Claude Code version probe: %w", providerconfig.ConfigError, err)
+	}
+	if err := workError(startup); err != nil {
+		return nil, err
+	}
+
+	source, sessionFlag := "resume", "--resume="
+	if ref == "" {
+		ref = newSessionID()
+		source, sessionFlag = "startup", "--session-id="
+	}
+	args := append(launch.ArgsPrefix,
+		"-p", "--input-format", "stream-json", "--output-format", "stream-json",
+		"--verbose", "--include-partial-messages", "--replay-user-messages",
+		"--setting-sources=", "--strict-mcp-config", "--model", model, sessionFlag+ref,
+	)
+	h, err := bindSession(ctx, startup, launchCommand(launch, args...), ref, launch.Dir, source)
+	if err != nil {
+		return nil, err
+	}
+	return h, nil
+}
+
+func newSessionID() string {
+	var id [16]byte
+	rand.Read(id[:])
+	id[6] = id[6]&0x0f | 0x40
+	id[8] = id[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:])
+}
