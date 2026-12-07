@@ -1,15 +1,16 @@
 # 当前优化待办
 
-此文件仅记录尚未实施的事项，完成后移除。当前行为以 [Wiki](../wiki/README.md) 和链接的源码为准；以下优化应逐项确认范围，保持具体类型、小函数和显式组合。
+待办表仅记录尚未实施的事项，完成后移除。当前行为以 [Wiki](../wiki/README.md) 和链接的源码为准。以下优化应逐项确认范围，保持具体类型、小函数和显式组合。
 
 ## 本机平台演进
 
 M3.1 已交付官方实例声明、认证目录和最小子进程环境装配。M3.2 已交付交互式 stdio 托管和 Core 自有 Git 命令的整树回收。M3.3 已交付 Codex app-server 生命周期、版本与策略核验、官方线程绑定、规则投递和事件投影。生产 Driver 为 `native` 与 `codex`，默认 `native`。[官方实例环境与认证隔离](../wiki/architecture.md#官方实例环境与认证隔离) · [受管子进程启动与回收](../wiki/architecture.md#受管子进程启动与回收) · [Codex app-server 驱动](../wiki/architecture.md#codex-app-server-驱动)
 
+M3.4A 已交付 Codex 原生审批与提问到 Core 账本和 IPC 1.4 的桥接，以及新建与续接时的完整沙箱策略核验。[Codex 原生审批与提问](../wiki/architecture.md#codex-原生审批与提问) · [Core 人工交互](../wiki/architecture.md#core-人工交互)
+
 | 范围 | 待实现 |
 | --- | --- |
 | Core 客户端接入 | 将 CLI、TUI 与桌面端接入本机线协议，支持按需启动 Core、订阅并接管活动轮次，通过已实现的 [IPC 1.4 人工交互能力](../wiki/architecture.md#本机-ipc-线协议) 查看和应答待项。 |
-| Codex 审批（M3.4A） | 将原生审批映射到 Core 人工交互账本，验证严格 `plan` 和有效工具权限的落实。 |
 | Codex 子任务（M3.4T） | 接入宿主子任务和等待让槽，验收 `Native → Codex → Native` 三层混合任务树。 |
 | 轮次交接（M4.1） | 在轮次边界由用户确认交接摘要后切换后端。 |
 | Claude Code Driver（M4.2） | 接入 Claude Code 官方运行时，使用受支持的规则、审批与权限入口。 |
