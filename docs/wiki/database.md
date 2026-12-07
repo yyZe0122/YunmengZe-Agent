@@ -57,13 +57,15 @@ Linux 和 macOS 使用 `flock`，Windows 使用 `LockFileEx`。同一会话的�
 
 Core 在 `run.started` 和 Native 子任务的 `driver.event`（`event.type` 为 `task_start`）载荷中写入非敏感 `selection`。它记录 `driver`、`provider`、`model`（完整引用）、`role`、`requested_mode`、`effective_mode`、`effective_permission`（数值掩码）和 `backend_ref`（续接标识）。[选择记录](../../internal/driver/selection.go)
 
+Codex 的 `tree_id` 由 Core 单独分配，`backend_ref` 保存官方线程 UUID。续接时 Core 用已提交的实例、模型和线程绑定恢复官方会话，模型上下文由对应的 Codex 实例保存。冷重放只读取树日志即可恢复绑定、用量基线、规则状态和轮次终态。[Codex 线程绑定](architecture.md#codex-app-server-驱动) · [冷重放](../../internal/core/tree.go)
+
 冷重放按已提交选择恢复根节点最近的选择及子节点的初始权限上限，并校验节点绑定、角色、模式及父子权限。部分字段缺失、已记录的选择在后续起始事件中消失，或绑定与权限违反约束时，Core 返回 `storage_error`。[树记录校验](../../internal/core/tree_selection.go)
 
 早期 Core（M1.3）记录可以整体缺少 `selection`。状态查询可直接重放旧树日志，首次实际续接从同工作区的 Native 私有根会话读取已存模式、模型和角色，并在新提交的 `run.started` 补齐选择。[旧根续接](../../internal/core/turn.go)
 
 当前 `run.started` 和 Native 子任务的 `driver.event`（`task_start`）在 `selection` 旁保存 `rules` 摘要，上限 64 KiB。`sources` 按层级记录 `level`、作用域内相对路径 `file`、合并后码点数 `merged_runes` 和保留码点数 `kept_runes`。`overrides` 按覆盖顺序记录 `name`、`from`、`to`、`cleared`。`truncated` 标记是否截断，`bytes` 和 `sha256` 取自最终规则文本，`delivery` 记录 `method` 与 `state`。树日志中的规则摘要只含这些字段。[摘要结构](../../internal/driver/rules.go)
 
-Native 的初始 `delivery.method` 为 `native_system_prompt`。非空规则包的初始状态为 `prepared`，空包为 `empty`。`rules.applied` 回执记录 `run_id`、`task_id`、`start_seq` 和 `sha256`。提交后，`turn_rules` 将该次起始记录的顶层 `state` 投影为 `applied`，摘要仍反映起始时的 `delivery`。[查询与回执校验](../../internal/core/tree_rules.go)
+Native 的 `delivery.method` 为 `native_system_prompt`，Codex 为 `driver_input`。非空规则包的初始状态为 `prepared`，空包为 `empty`。非空包的 `rules.applied` 回执记录 `run_id`、`task_id`、`start_seq` 和 `sha256`。提交后，`turn_rules` 将该次起始记录的顶层 `state` 投影为 `applied`，摘要仍反映起始时的 `delivery`。[查询与回执校验](../../internal/core/tree_rules.go)
 
 M1.3 的历史起始记录可同时缺少 `selection` 和 `rules`，M2.1 的历史记录带 `selection` 但没有 `rules`。两类记录均可冷重放，`turn_rules` 返回 `unrecorded` 状态。从首个带规则摘要的根轮起，根及其 Native 子任务的每条起始记录都须带完整摘要。
 
@@ -78,6 +80,8 @@ M1.3 的历史起始记录可同时缺少 `selection` 和 `rules`，M2.1 的历�
 `task.state` 用 `admission_seq` 标识当次调用，根调用用 `run.started` 的序号。`task.state(waiting)` 用 `children` 列出当批获准子任务的准入序号，同一条事件将父节点转为 `waiting`、子节点转为 `queued`。根首次获槽及父节点重新获槽时写 `task.state(running)`。Native 子任务首次 `running` 由实际启动的 `driver.event`（`task_start`）投影。[调度状态投影](../../internal/core/tree_scheduler.go)
 
 已启动的子任务以带 `event.state` 的 `task_end` 收口，值为 `completed`、`failed` 或 `cancelled`。启动前结束的子任务使用 `task.state(failed)` 或 `task.state(cancelled)`。最后一个子项结算时，在同一投影中将仍有效的等待父节点转为 `queued`。`task.cancel_requested` 记录首次封住的调用及原因，在同一投影中关闭该次调用及后代的人工待项。`run.finished` 最后确定根节点和轮次终态。[调度记录](../../internal/core/tree_scheduler.go) · [子任务结算](../../internal/core/scheduler_turn.go)
+
+Codex 的 `run.finished` 记录 `reclaim_scope`，按实测结果取 `tree`、`root_only` 或 `unconfirmed`，可附带 `error` 和 `reclaim_error`，各限 1024 UTF-8 字节。由后端主动中断的轮次记为 `cancelled` 并带 `backend_interrupted=true`。[终态记录](../../internal/core/tree.go) · [回收范围](architecture.md#受管子进程启动与回收)
 
 新格式的子任务 `driver.event` 以 `admission_seq` 绑定本次 `task.admitted`，同一节点续接后使用新的序号。`task_start` 保存实际启动时的 `selection` 和 `rules`，`rules.applied.start_seq` 指向该条 `task_start`。`TreeView.TreeState` 投影本轮节点，`ParentTaskID` 对应实际父节点。[树状态投影](../../internal/core/tree.go) · [规则回执校验](../../internal/core/tree_rules.go)
 

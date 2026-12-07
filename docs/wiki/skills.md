@@ -4,15 +4,17 @@
 
 ## 运行规则
 
-每次根轮或 Native 叶子调用启动时，先读全局 `<config>`，再读项目 `<workspace>/.starscode`。每个作用域依次应用默认 `AGENTS.md`、Provider 实例、完整模型引用和任务角色的规则，共八级，从低到高。项目默认级高于全局角色级。`<workspace>/AGENTS.md` 和父目录中的规则文件均不参与发现。
+每次根轮或 Native 子任务调用启动时，先读全局 `<config>`，再读项目 `<workspace>/.starscode`。每个作用域依次应用默认 `AGENTS.md`、Provider 实例、完整模型引用和任务角色的规则，共八级，从低到高。项目默认级高于全局角色级。`<workspace>/AGENTS.md` 和父目录中的规则文件均不参与发现。
 
 同一作用域的 `agents/index.json` 用 `provider`、`model`、`role` 三个可选对象映射选择值，按键精确匹配并区分大小写。映射值是符合 `^rule-[a-z0-9][a-z0-9_-]{0,47}$` 的目录别名。例如在 `model` 下配置 `"router/vendor/chat": "rule-vendor-chat"`，匹配完整模型引用后读取同一作用域的 `agents/rule-vendor-chat/AGENTS.md`。缺少默认文件、索引或匹配项时跳过对应层级。初始化配置时会补齐缺失的 `<config>/AGENTS.md`。[索引 Schema](../../configs/agents-index.schema.json) · [索引示例](../../configs/agents-index.json.example)
 
 用独立行 `<!-- starscode:block <name> -->` 和 `<!-- starscode:end -->` 定义具名块。名称匹配 `^[a-z][a-z0-9_-]{0,63}$`。高优先级的同名块会覆盖低级定义，空白块会清除先前定义。普通行和胜出块的正文保留原顺序和位置。
 
-覆盖完成后，八级正文合计最多保留 16,000 个 Unicode 码点。超额时从高优先级开始保留各来源的正文前缀，输出仍按低到高排列。每次根轮或叶子调用对最终规则文本的 UTF-8 字节计算 SHA-256，包含规则前言和层级标题。空规则包取空串哈希。规则用于提示，工具权限由轮次准入和工具注册表约束。[轮次准入](architecture.md#driver-生命周期与轮次准入)
+覆盖完成后，八级正文合计最多保留 16,000 个 Unicode 码点。超额时从高优先级开始保留各来源的正文前缀，输出仍按低到高排列。每次根轮或 Native 子任务调用对最终规则文本的 UTF-8 字节计算 SHA-256，包含规则前言和层级标题。空规则包取空串哈希。规则用于提示，工具权限由轮次准入与 Driver 的执行策略约束。[轮次准入](architecture.md#driver-生命周期与轮次准入)
 
-索引和单份 Markdown 各限 128 KiB，须为有效 UTF-8。索引格式错误、命中目标缺失或不可读、规则路径含符号链接或重定向、块标记无效或指令扫描拒收时，以 `rules_error` 阻断当前根轮或叶子调用。诊断包含规则层级、相对路径、原因和可用行号。
+索引和单份 Markdown 各限 128 KiB，须为有效 UTF-8。索引格式错误、命中目标缺失或不可读、规则路径含符号链接或重定向、块标记无效或指令扫描拒收时，以 `rules_error` 阻断当前根轮或 Native 子任务调用。诊断包含规则层级、相对路径、原因和可用行号。
+
+Native 将非空规则包放入 system 消息。Codex 禁用仓库规则自动发现，通过 `thread/inject_items` 投递当轮规则或清空声明。Core 确认非空包的 `rules.applied` 回执后才派发推理，客户端可查询规则摘要和投递状态。[Codex app-server 驱动](architecture.md#codex-app-server-驱动) · [规则回执](database.md#v2-树事件日志)
 
 ## 文件技能
 

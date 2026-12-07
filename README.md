@@ -100,13 +100,13 @@ Use `starscode models` to list the configured main model, models configured for 
 
 `provider.<id>` also accepts official coding agent declarations with `driver` (`codex`, `claude` or `acp`), `executable` and optional `env` entries for `LANG` and `LC_ALL`. The host derives a private authentication directory for each instance at `<config>/platform/v2/auth/<driver>/<id>/` and assembles a minimal subprocess environment from an allowlist. It loads `<config>/env` into a private lookup table and leaves the host process environment untouched. Official instance preparation rejects `--ephemeral`. [Official instances](docs/wiki/configuration.md#官方-agent-实例)
 
-The production Driver registry currently contains only `native`. Official runtime protocol integration is tracked in M3.3 for Codex and M4 for Claude Code and ACP. [Current backlog](docs/backlog/current.md)
+The production drivers are `native` (default) and `codex`. Core starts a managed stdio app-server from the locally installed official `codex-cli 0.171.0` for each Codex root turn and binds it to an official thread. Codex requires persistent `agent` mode with file-write, shell and MCP permissions. The Driver checks file-based credential storage, the `workspace-write` sandbox, the `untrusted` approval policy and the `user` reviewer. It disables built-in agents and declines unexpected approvals, ending the turn as failed. [Codex app-server driver](docs/wiki/architecture.md#codex-app-server-驱动)
 
 StarsCode applies up to eight levels of `AGENTS.md` rules, first under `<config>` and then under `<workspace>/.starscode`. Within each scope, the default file comes first, followed by rules for the provider instance, full model reference and task role. Higher-priority named blocks replace earlier definitions. StarsCode computes a SHA-256 hash of the final rule text for each root turn or Native child invocation. [Runtime rules](docs/wiki/skills.md#运行规则)
 
 The model gets a bounded list of skill IDs and descriptions and can load skill bodies on demand. Runtime rules and `chat.commands` templates remain available when file skills are off. See [rules, skills and templates](docs/wiki/skills.md).
 
-Each submission shares a budget of 32 model requests and 30 minutes of active time with its child tasks. The in-process TUI pauses its shared time budget while a question is pending. The run also stops after three identical tool batches or three repetitions of an alternating pair. Configure these limits under [chat](docs/wiki/configuration.md#chat).
+`chat.max_iterations` defaults to `0`, which leaves Native and Codex turns without a step limit. Values from `1` to `256` cap the logical model requests shared by a Native submission and its child tasks. Core rejects a positive limit before starting Codex. Both drivers default to 30 minutes of active time. The in-process TUI pauses its shared time budget while a question is pending. Native also stops after three consecutive identical tool batches or three repetitions of an alternating pair. [Chat settings](docs/wiki/configuration.md#chat)
 
 The first root turn with recorded limits fixes `chat.task.max_depth` (default `5`, `0` for root only) and `chat.task.max_tree_nodes` (default `128` distinct nodes across turns, including the root) for the Core tree. Core checks these limits, ancestor permissions, remaining steps and active time, and inherited deadlines in one atomic admission. [Core task tree admission](docs/wiki/architecture.md#core-任务树准入)
 
@@ -136,7 +136,7 @@ Declare custom task roles such as `reviewer` in the optional top-level `roles` a
 
 ## Working with the agent
 
-| Mode | Behavior |
+| Native mode | Behavior |
 | --- | --- |
 | `agent` — default | Runs Native tools directly with your current OS account's access, including file changes and shell commands. |
 | `plan` | Allows inspection, search and discussion. The tool registry blocks file changes, shell and MCP. |
@@ -166,7 +166,7 @@ Local IPC 1.4 uses bounded JSON frames, version negotiation, idempotent commands
 
 Core keeps pending approvals (`approval`) and Native `ask_user` questions (`question`) in one ledger with the full `lineage` from the root to the requesting call. Clients that negotiate `human_interactions` can take over a pending item by fetching it with `get_interaction` and replying with `answer_approval` or `answer_question`. Core consumes each item atomically at most once. Once Core confirms the request, the calling task yields its slot and pauses its own active-time budget until it regains a slot to receive the reply. Running siblings keep counting active time, and server-side deadlines continue to run on wall time. [Core human interactions](docs/wiki/architecture.md#core-人工交互)
 
-`internal/core` hosts Native turns over local IPC. Core resolves the turn selection and checks the effective tool permissions against the Driver's capabilities before opening or resuming a backend session. It opens one Engine per workspace directory on demand and holds one run lease per tree. Committed tree events advance the subscription cursor, while Native conversation history lives under `platform/v2/native-sessions/`. Core withdraws its endpoint after 60 seconds without activity and uses one three-second deadline for shutdown. [Core lifecycle](docs/wiki/architecture.md#core-生命周期)
+`internal/core` hosts Native turns and Codex root turns over local IPC. Core resolves the turn selection and checks the effective tool permissions before opening or resuming a backend session. It holds one run lease per tree and advances subscription cursors with committed tree events. For Native turns, Core opens one Engine per workspace on demand and stores conversation history under `platform/v2/native-sessions/`. Core withdraws its endpoint after 60 seconds without activity and uses one three-second deadline for shutdown. [Core lifecycle](docs/wiki/architecture.md#core-生命周期)
 
 The internal Windows IPC endpoint gives each user and canonical configuration directory a single named-pipe listener. Both sides check the peer's Windows process identity before exchanging frames. [Windows IPC endpoint](docs/wiki/architecture.md#windows-本机-ipc-端点)
 

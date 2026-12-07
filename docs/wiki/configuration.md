@@ -74,7 +74,9 @@ HTTP 条目必填 `options` 对象并在其中提供 `baseURL`。`type: "claude"
 
 认证目录由宿主固定推导为 `<config>/platform/v2/auth/<driver>/<id>/`。`auth` 子树与工作区不得相互包含，实例目录须位于 Git 工作树、Git 管理目录、系统桌面和临时目录之外。首次装配时按需创建，复用前逐段校验目录并检查已知认证入口，拒绝链接、重定向和权限不符的条目。`--ephemeral` 模式在访问目录和探测程序之前拒绝官方实例，包括已存在登录资料的实例。[装配与认证隔离](architecture.md#官方实例环境与认证隔离)
 
-`starscode config validate` 可接受仅声明官方实例的合法配置。程序定位和认证目录检查在装配时执行。当前生产 Driver 仅注册 `native`，Native 模型解析拒绝官方实例。
+`starscode config validate` 可接受仅声明官方实例的合法配置。程序定位和认证目录检查在装配时执行。生产 Driver 为 `native`（默认）与 `codex`，Native 模型由 HTTP Provider 解析。
+
+使用 Codex 时，在协商 `turn_selection` 的本机 IPC 连接上将 `start_turn.driver` 设为 `codex`，并通过 `model` 提供完整模型引用。若引用为 `codex-work/vendor/model`，Core 选择 `provider.codex-work`，将 `vendor/model` 交给 app-server。Codex 要求本机官方 `codex-cli 0.171.0`、持久化运行、`agent` 模式、`mcp.enabled=true` 和 `chat.max_iterations=0`。登录凭据和 MCP OAuth 凭据使用实例目录内的文件存储。[Codex app-server 驱动](architecture.md#codex-app-server-驱动)
 
 ## 模型角色
 
@@ -102,9 +104,9 @@ HTTP 条目必填 `options` 对象并在其中提供 `baseURL`。`type: "claude"
 
 | 字段 | 默认值 | 约束 |
 | --- | --- | --- |
-| `max_iterations` | `32` | 整数 0–256。显式 0 不限步数，正数限制本次提交共享的逻辑模型请求数 |
+| `max_iterations` | `0` | 整数 0–256。省略或设为 0 时 Native 和 Codex 均不限步数。正数限制 Native 本次提交共享的逻辑模型请求数，Core 在启动 Codex 前拒绝正数 |
 | `max_duration` | `"30m"` | Go duration 字符串，范围 1 秒至 24 小时（含边界），如 `"1.5s"`、`"1m30s"`。TUI 问答等待时间从有效耗时中扣除 |
-| `repeat_limit` | `3` | 整数 2–8。相同工具批次连续达到此次数，或两个不同批次交替达到此对数，结束当前会话运行 |
+| `repeat_limit` | `3` | 整数 2–8。相同工具批次连续达到此次数，或两个不同批次交替达到此对数，结束当前 Native 会话运行 |
 | `compaction.enabled` | `true` | 自动压缩和超限重试；不关闭基础打包与手动压缩 |
 | `skills.enabled` | `true` | 技能发现、有界提示词目录、工具、补全和技能 slash 展开。规则与 `chat.commands` 独立可用 |
 | `task.enabled` | `true` | 子任务工具和委派提示 |
@@ -118,7 +120,7 @@ HTTP 条目必填 `options` 对象并在其中提供 `baseURL`。`type: "claude"
 | `web.searxng_url` | 空 | searxng 必填 HTTP(S) 基址，无 userinfo；末尾追加 `/search`，勿带尾斜杠或查询参数 |
 | `web.tavily_key` | 空 | tavily 必填密钥 |
 
-省略 `chat`、使用 `chat: null` 或省略单项时使用默认值。三个运行上限字段的显式 `null` 和错型值都会报错。每次用户提交新建预算，父会话、子任务和自动压缩共享。手动 `/compact` 独立运行。见[执行流程](architecture.md#执行流程)。
+省略 `chat`、使用 `chat: null` 或省略单项时使用默认值。三个运行上限字段的显式 `null` 和错型值都会报错。Native 每次用户提交新建预算，父会话、子任务和自动压缩共享。手动 `/compact` 独立运行。Codex 根轮受 `max_duration` 和已设置的 IPC 墙钟截止约束。[执行流程](architecture.md#执行流程) · [本机 IPC 线协议](architecture.md#本机-ipc-线协议)
 
 启动快照会校验 `chat.task.max_concurrency`、`chat.task.max_depth` 和 `chat.task.max_tree_nodes`，包括 `chat.task.enabled` 为 `false` 时。显式 `null`、非整数或越界值会导致配置加载失败，Core 返回 `config_error`。深度和节点数在树的首个新格式根轮冻结。执行槽数量取自本代 Core 的配置快照，重启后按新快照调度已有树的新轮次。[Core 任务树准入](architecture.md#core-任务树准入) · [执行槽调度](architecture.md#core-执行槽调度)
 

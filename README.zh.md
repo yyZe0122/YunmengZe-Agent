@@ -100,13 +100,13 @@ starscode run --json "总结当前工作区的修改"
 
 `provider.<id>` 也可声明官方编程 Agent 实例，填写 `driver`（`codex`、`claude` 或 `acp`）、`executable`，以及可选的 `env` 区域设置 `LANG` 和 `LC_ALL`。宿主按实例推导私有认证目录 `<config>/platform/v2/auth/<driver>/<id>/`，按白名单构造最小子进程环境。`<config>/env` 载入私有查找表，宿主进程环境保持原样。官方实例装配拒绝 `--ephemeral`。[官方实例](docs/wiki/configuration.md#官方-agent-实例)
 
-生产 Driver 注册表当前只有 `native`。Codex 的官方运行时协议由 M3.3 接入，Claude Code 和 ACP 由 M4 接入。[当前待办](docs/backlog/current.md)
+生产 Driver 为 `native`（默认）与 `codex`。Core 为每次 Codex 根轮使用本机官方 `codex-cli 0.171.0` 启动受管 stdio app-server，并绑定官方线程。Codex 要求持久化 `agent` 模式及文件修改、Shell 和 MCP 权限。Driver 核验文件凭据存储、`workspace-write` 沙箱、`untrusted` 审批策略和 `user` 审批人，禁用内建多代理，拒绝意外审批并将本轮记为失败。[Codex app-server 驱动](docs/wiki/architecture.md#codex-app-server-驱动)
 
 `AGENTS.md` 运行规则分八级。先读全局 `<config>`，再读项目 `<workspace>/.starscode`，每个作用域依次应用默认文件、Provider 实例、完整模型引用和任务角色的规则。高优先级的同名块覆盖先前定义。每次根轮或 Native 子任务调用对最终规则文本计算 SHA-256。[运行规则](docs/wiki/skills.md#运行规则)
 
 模型提示词中的技能目录只列有限数量的 ID 和描述，正文按需加载。关闭文件技能后，运行规则和 `chat.commands` 模板仍可用。见[规则、技能与模板](docs/wiki/skills.md)。
 
-每次提交与子任务共享 32 次模型请求和 30 分钟有效运行时间。直连 TUI 等待回答期间暂停共享的有效耗时计时。工具批次连续重复三次，或两个不同批次交替出现三对时，本轮也会停止。可在 [chat 配置](docs/wiki/configuration.md#chat)中调整这些限制。
+`chat.max_iterations` 默认为 `0`，Native 和 Codex 均不限步数。`1`–`256` 限制 Native 单次提交与子任务共享的逻辑模型请求数，Core 在启动 Codex 前拒绝正数配置。两种 Driver 的默认有效时长均为 30 分钟。直连 TUI 等待回答期间暂停共享的有效耗时计时。Native 在工具批次连续重复三次或两个不同批次交替出现三对时停止本轮。[chat 配置](docs/wiki/configuration.md#chat)
 
 Core 在首个新格式根轮为整棵树冻结 `chat.task.max_depth`（默认 `5`，`0` 只允许根节点）及 `chat.task.max_tree_nodes`（默认 `128`，跨轮去重且包含根节点）。子节点在同一次原子准入中受这两个上限、祖先权限、剩余步数和有效耗时，以及继承的绝对截止约束。[Core 任务树准入](docs/wiki/architecture.md#core-任务树准入)
 
@@ -136,7 +136,7 @@ Core 取消可从根任务或指定子树级联到活动后代。受影响的调
 
 ## 使用方式
 
-| 模式 | 行为 |
+| Native 模式 | 行为 |
 | --- | --- |
 | `agent`，默认 | 使用当前操作系统账户的权限直接运行 Native 工具，包括修改文件和运行 shell。 |
 | `plan` | 允许阅读、搜索与讨论。工具注册表阻止文件修改、shell 和 MCP。 |
@@ -166,7 +166,7 @@ TUI 要求输入和输出都连接到终端。脚本调用使用 `starscode run`
 
 Core 用同一本账本记录待批的 `approval` 和 Native `ask_user` 的待答 `question`，附上从根到发起调用的完整 `lineage`。协商 `human_interactions` 的客户端可用 `get_interaction` 获取待项详情，再用 `answer_approval` 或 `answer_question` 应答，实现跨端接管。Core 对每个待项最多原子消费一次。确认请求后，发起调用让槽并暂停自身的有效耗时，重新获槽时恢复计时，随后接收应答。仍在运行的兄弟调用继续计时，服务端绝对截止继续按墙钟计算。[Core 人工交互](docs/wiki/architecture.md#core-人工交互)
 
-`internal/core` 通过本机 IPC 执行 Native 轮次。打开或续接后端会话前，Core 确定轮次选择，并校验 Driver 能否落实本轮的有效工具权限。Core 按实际工作区目录装配 Engine，每棵树同时保有一份运行租约。已提交的树事件推进订阅游标，Native 对话保存在 `platform/v2/native-sessions/`。Core 连续空闲 60 秒后撤下端点，关停过程共用一次 3 秒截止时间。[Core 生命周期](docs/wiki/architecture.md#core-生命周期)
+`internal/core` 通过本机 IPC 执行 Native 轮次和 Codex 根轮。打开或续接后端会话前，Core 确定轮次选择并校验有效工具权限。每棵树同时保有一份运行租约，由已提交的树事件推进订阅游标。Core 为 Native 轮次按实际工作区目录装配 Engine，对话保存在 `platform/v2/native-sessions/`。Core 连续空闲 60 秒后撤下端点，关停过程共用一次 3 秒截止时间。[Core 生命周期](docs/wiki/architecture.md#core-生命周期)
 
 内部 Windows IPC 端点按用户和规范化配置目录提供单实例命名管道。双方在交换协议帧前核对对端的 Windows 进程身份。[Windows 本机 IPC 端点](docs/wiki/architecture.md#windows-本机-ipc-端点)
 

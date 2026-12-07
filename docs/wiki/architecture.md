@@ -9,6 +9,7 @@
 | [cmd/starscode](../../cmd/starscode/main.go) | CLI、配置目录、信号与 Engine 生命周期 |
 | [internal/driver](../../internal/driver/turn.go) | 轮次接口、Driver 生命周期、能力声明与统一事件 |
 | [internal/driver/native](../../internal/driver/native/turn.go) | 将 CLI 单轮请求和 Core 的轮次句柄接入 Engine |
+| [internal/driver/codex](../../internal/driver/codex/driver.go) | 装配本机 app-server、绑定官方线程并将轮次事件投影到 Core |
 | [internal/core](../../internal/core/core.go) | 按需装配工作区 Engine、管理运行租约、发布已提交树事件和关闭本机端点 |
 | [internal/localipc](../../internal/localipc/protocol.go) | 已连接流上的线协议、命令回执与树订阅 |
 | [internal/localipc/endpoint](../../internal/localipc/endpoint/endpoint.go) | Windows 命名管道与 Linux、macOS Unix 域套接字的单实例监听、双方身份校验与拨号启动协调 |
@@ -71,7 +72,9 @@ providers 不依赖 tools，tools 不依赖 providerconfig。session 负责会�
 
 ### Driver 生命周期与轮次准入
 
-`internal/driver` 统一后端会话的生命周期。`Describe` 声明支持的模式、可强制的工具权限、`StrictPlan`、审批桥需求、宿主任务与原生续接能力。`Open` 新建后端会话，`Resume` 使用句柄 `Ref()` 提供的非敏感标识续接。两者返回绑定本轮选择的句柄。Core 确认起始事件已提交并发布、根节点获槽后调用 `RunTurn`，每个成功取得的句柄都由 Core 调用 `Close`。当前注册的 `native` 支持 `agent`、严格 `plan` 和原生续接，并声明 `HostTasks=true`。在 Core 路径中，宿主通过为当次调用绑定的 `TaskHooks` 接管同步 `task` 批次的派发和等待，每项工具调用都经过 `Registry.Execute`。[Driver 接口](../../internal/driver/turn.go) · [Native 适配器](../../internal/driver/native/turn.go) · [宿主回调](../../internal/core/scheduler_turn.go)
+`internal/driver` 统一后端会话的生命周期。`Describe` 声明支持的模式、可强制的工具权限、`StrictPlan`、审批桥需求、宿主任务与原生续接能力。`Open` 新建后端会话，`Resume` 使用句柄 `Ref()` 提供的非敏感标识续接。两者返回绑定本轮选择的句柄。Core 确认起始事件已提交并发布、根节点获槽后调用 `RunTurn`，每个成功取得的句柄都由 Core 调用 `Close`。[Driver 接口](../../internal/driver/turn.go) · [轮次调度](../../internal/core/scheduler_turn.go)
+
+生产注册表包含 `native` 和 `codex`。`native` 支持 `agent`、严格 `plan` 和原生续接，并声明 `HostTasks=true`。在 Core 路径中，宿主通过为当次调用绑定的 `TaskHooks` 接管同步 `task` 批次的派发和等待，Native 工具调用都经过 `Registry.Execute`。[Native 适配器](../../internal/driver/native/turn.go) · [Codex app-server 驱动](#codex-app-server-驱动)
 
 新根默认使用 `native`、配置的主模型、`agent` 和 `general`。`model` 使用完整 `provider/model` 引用，`provider` 校验引用的实例前缀。同一节点绑定 Driver、后端会话和角色，更换 Driver 或角色会返回 `binding_mismatch`。续轮省略字段时沿用最近一次已提交选择。Native 根可在空闲轮界更换完整模型引用，包括切到另一已配置的 HTTP Provider。根角色为 `general` 或自定义角色时，也可在空闲轮界显式切换 `plan` ↔ `agent`。变更须通过本轮准入。[轮次选择](../../internal/core/selection.go)
 
@@ -83,7 +86,7 @@ Core 在 `Open` 或 `Resume` 前按已准入的选择解析规则，将本轮不
 
 ### 官方实例环境与认证隔离
 
-`providerconfig` 根据 `(driver, id)` 从全局快照返回单个实例的声明副本。`agentenv.Prepare` 接收该声明、宿主配置目录、已核验的工作区和临时模式，交付一份独立的 `Launch{Path, ArgsPrefix, Dir, Env}`。程序和环境来自全局声明及宿主白名单，认证位置固定由宿主推导。生产注册表当前只有 `native`，向 Core 请求未注册的 Driver 会返回 `unknown_driver`，Native 解析官方条目会返回 `config_error`。[实例快照](../../internal/providerconfig/official.go) · [装配入口](../../internal/platform/agentenv/prepare.go) · [Driver 注册及选择](../../internal/core/selection.go)
+`providerconfig` 根据 `(driver, id)` 从全局快照返回单个实例的声明副本。`agentenv.Prepare` 接收该声明、宿主配置目录、已核验的工作区和临时模式，交付一份独立的 `Launch{Path, ArgsPrefix, Dir, Env}`。程序和环境来自全局声明及宿主白名单，认证位置固定由宿主推导。向 Core 请求未注册的 Driver 会返回 `unknown_driver`，Native 解析官方条目会返回 `config_error`。[实例快照](../../internal/providerconfig/official.go) · [装配入口](../../internal/platform/agentenv/prepare.go) · [Driver 注册及选择](../../internal/core/selection.go)
 
 装配从空白构造 `Env`。`PATH` 仅含核验过的目录，`HOME` 和 `USERPROFILE` 使用实例认证根，XDG、`APPDATA`、`LOCALAPPDATA` 和临时目录指向实例私有子目录。区域设置仅使用为该实例声明的 `LANG` 和 `LC_ALL`。Windows 另提供系统定位的 `SystemRoot`、`ComSpec` 与固定的 `PATHEXT=.EXE`。宿主 API Key、Git / SSH、代理及其他实例环境均排除在白名单外。隔离范围是同一 OS 账户下的环境零跨实例注入和官方程序的常规凭据发现。同账户进程仍能按该账户的文件系统权限访问已知路径。[子进程环境](../../internal/platform/agentenv/prepare.go) · [Windows 系统变量](../../internal/platform/agentenv/platform_windows.go)
 
@@ -110,6 +113,24 @@ Unix 用 `Setpgid` 建立独立进程组。Linux 用 `waitid(WNOWAIT)`，macOS �
 `RootOnly` 和 `Unconfirmed` 附带确认失败的原因。整树退出可早于输出排空，`Tree` 也可能带有排空超时错误。截止错误可用 `errors.Is(err, context.DeadlineExceeded)` 识别。[结果取证](../../internal/platform/proctree/managed.go)
 
 Core 的生命周期上下文和调度调用上下文通过 `WithTeardownContextSource` 携带实时收尾截止。取消、到期或关停以首次有效触发时刻加 3 秒设定 `D`。到期按预定时刻起算，后续截止只能收紧。交互进程持有者可调用 `ShutdownOnCancel(work)`，在工作取消时开始回收并解除阻塞 I/O，随后在 `Handle.Close(cleanup)` 汇合结果。宽限、整树确认、输出排空、终态补写和租约释放共用这个截止。进程层在没有上游截止时使用本地 2 秒预算。[Core 生命周期](../../internal/core/core.go) · [调度调用](../../internal/core/scheduler.go) · [轮次句柄收尾](../../internal/core/scheduler_turn.go)
+
+### Codex app-server 驱动
+
+Core 接受显式选择 `codex` 的持久化 `agent` 根轮。完整模型引用按第一个 `/` 分开，前缀选择官方实例，其余作为发给 app-server 的模型名。有效权限须恰为 `FileWrite | Shell | MCP`。`plan` 或 `explore` 返回 `strict_plan_unsupported`，关闭 MCP 等导致的权限缺位返回 `permission_unsupported`，正数 `chat.max_iterations` 返回 `step_limit_unsupported`。这些检查在装配前完成，Core 继续执行有效时长与已设置的墙钟截止。[实例配置](configuration.md#官方-agent-实例) · [轮次准入](../../internal/core/selection.go)
+
+`agentenv.Prepare` 在访问认证目录或探测版本前拒绝临时模式，为持久化实例设置 `CODEX_HOME`，并核验 `auth.json`、`.credentials.json` 等入口的文件元数据。Core 以同一程序和环境探测 `--version`，要求返回 `codex-cli 0.171.0`。启动 app-server 前检查可覆盖凭据存储的本机管理策略。Unix 检查系统要求文件，macOS 还检查托管偏好，Windows 使用 `RequirementsPath` 或系统默认要求文件。凭据须允许文件存储，冲突或无法核实策略时拒绝启动。[版本与策略探测](../../internal/platform/agentenv/codex.go) · [Windows 策略来源](../../internal/platform/agentenv/codex_policy_windows.go)
+
+`StartInteractive` 托管 `app-server --listen stdio:// --strict-config`，stdio 每行一个 JSON-RPC 消息，省略 `jsonrpc`。客户端发送含 StarsCode 版本及 `experimentalApi=false` 的 `initialize`，核对 `userAgent` 的构建版本和 `codexHome`，再发送无 ID 的 `initialized`。`config/read` 核对该工作区的两个凭据存储项 `cli_auth_credentials_store` 和 `mcp_oauth_credentials_store` 均为 `file`，并核对 `project_doc_max_bytes=0`、`agents.enabled=false` 和 `features.multi_agent_v2=false`。`configRequirements/read` 复核托管要求。版本探测、握手和线程绑定共用 10 秒启动等待，受 Core 关停打断。[启动与握手](../../internal/driver/codex/driver.go) · [stdio 传输](../../internal/driver/codex/rpc.go)
+
+`thread/start` 请求 `workspace-write` 沙箱、`untrusted` 审批策略和 `user` 审批人，核验实际策略、工作区、模型和空闲的持久化根线程。Core 单独分配树 ID，将官方线程 UUID 写入 `run.started.selection.backend_ref`。客户端按树 ID 续接，Core 沿用绑定的实例和模型，以该 UUID 调用 `thread/resume` 并设置 `excludeTurns=true`。返回的线程及策略须与绑定一致。线程缺失、忙碌或绑定不符时，续接失败。[线程绑定](../../internal/driver/codex/driver.go) · [核心运行记录](../../internal/core/turn.go)
+
+起始事件提交且根节点获槽后，Driver 先在空闲线程上调用 `thread/inject_items`。非空规则包以 `driver_input/prepared` 开始，注入的 `developer` 消息声明规则只适用于紧随的一轮并取代此前 StarsCode 规则，正文逐字节使用当前规则文本。收到成功结果 `{}` 后，Core 核对运行、任务、起始序号和 SHA-256 并提交 `rules.applied`，确认后才调用 `turn/start`。空包注入清空声明并记录 `driver_input/empty`，收到 `{}` 后启动推理。注入结果或必要回执无法确认时结束本轮。官方线程保存已注入正文，Core 记录规则摘要和回执。[规则注入](../../internal/driver/codex/turn.go) · [规则回执](database.md#v2-树事件日志)
+
+stdio 按请求方向和 ID 关联消息，stderr 单独排空。通知按 `threadId`、`turnId` 与 `itemId` 归属，早于 `turn/start` 响应的待投影通知最多暂存 256 条、参数共 2 MiB，核验后按序投影。正文、推理摘要、工具起止与进度、用量映射为 `delta`、`thinking`、`tool_start`、`tool_progress`、`tool_end` 和 `usage`。完成项只补发未流出的正文或摘要，用量按线程累计值的增量投影。RPC 行上限为 1 MiB，文本按 UTF-8 边界切成至多 32 KiB 的片段。落盘 JSONL 整行含转义、CRC 和 LF 至多 256 KiB，IPC JSON 载荷至多 1 MiB。[通知投影](../../internal/driver/codex/events.go) · [树事件格式](database.md#v2-树事件日志)
+
+`turn/completed` 的 `completed`、`failed` 和 `interrupted` 分别表示完成、失败和后端中断。意外的命令或文件审批按原请求 ID 回 `decline`，额外权限请求回空授权，其他服务端请求回 RPC 错误。轮次运行中收到这些请求时，Driver 在拒答前固定该轮为失败。Core 汇合轮次结果和回收结果，再确认提交唯一的 `run.finished`。[终态投影](../../internal/driver/codex/events.go) · [审批拒答](../../internal/driver/codex/rpc.go) · [终态提交](../../internal/core/scheduler_turn.go)
+
+取消、到期与 Core 关停沿用首次有效触发起 3 秒的共享收尾截止。活动轮 ID 已知且 stdin 可写时，Driver 限时尝试写入一次 `turn/interrupt`，随后直接调用 `ShutdownContext`。缺少轮次 ID 或写入受阻时直接回收。轮次退出和句柄关闭共用同一次进程树回收，终态按实际证据记录回收范围、轮次错误和输出排空等回收错误。截止内无法确认终态时，Core 走既有截止错误路径。[中断与回收](../../internal/driver/codex/driver.go) · [受管子进程](#受管子进程启动与回收)
 
 ### Core 任务树准入
 
@@ -197,7 +218,7 @@ Linux 使用 `SO_PEERCRED` 核对对端有效 UID，macOS 使用 `LOCAL_PEERCRED
 
 串行工具完成后立即保存，再开始下一个。连续独立 task 并行，运行期间按调用顺序保存已完成的结果。保存失败或取消后停止新派发。取消后，在共享宽限内及时保存已完成的真实结果，即使排在前面的任务还在收尾。等待已派发任务退出后，为确定未派发的项补写 `not_executed`。到达运行树的收尾截止时间或失去租约时立即停止补写。下次取得租约后，缺少记录的尾批调用标为 `outcome_unknown`，会话恢复不会重放外部操作。
 
-根运行取锁前建立共享预算。父会话、新建子任务及本轮续接的子任务在每次逻辑模型请求前共同领一步，自动原生压缩、实际请求摘要回退和溢出后的重新推理也分别计步。传输重试只占用时间。直连 TUI 的共享有效耗时扣除全部问答等待区间的并集，包含排队时间，期间其他子任务仍须领步。根有效耗时到期主动取消整棵运行树，每次用户提交重新计量。[运行预算](../../internal/agent/budget.go)
+Native 根运行取锁前建立共享预算。`chat.max_iterations` 默认为 `0`，省略或设为 `0` 时不限步数。配置正数时，父会话、新建子任务及本轮续接的子任务在每次逻辑模型请求前共同领一步。自动原生压缩、实际请求摘要回退和溢出后的重新推理也分别计步。传输重试只占用时间。直连 TUI 的共享有效耗时扣除全部问答等待区间的并集，包含排队时间，期间其他子任务仍受步数预算约束。根有效耗时到期主动取消整棵运行树，每次用户提交重新计量。[运行预算](../../internal/agent/budget.go) · [chat 配置](configuration.md#chat)
 
 每次会话运行独立记录最近两倍 `repeat_limit` 个完整保存的工具批次签名。按调用声明顺序比较工具名、规范化参数及结果类别和摘要，结果变化算作进展。忽略调用 ID 和结果中新生成的 `task_id`，参数中的 `task_id` 参与比较。结果截断前识别 Go 错误、shell 非零退出、`task.error` 和 MCP `isError: true`。默认遇到三个相同批次或三对交替批次，即在下次请求前结束运行。已展开且保存的非空纠偏清空本会话的重复记录。子任务检测到重复时通过 `task.error` 返回原因。[重复检测](../../internal/agent/repeat.go)
 
@@ -215,7 +236,7 @@ Native 的普通推理请求以两条 system 消息开头。第一条按顺序�
 
 运行开始构造这两条消息，并用于每次工具步骤、纠偏、压缩重建和超限重试。工具定义按名称排序并每轮估算一次。两条 system 消息之后依次追加旧的原生回放或文本摘要、必要的续接提示，以及按会话内 ID 增量读取的未归档记录。本地 token 估算包含原始协议状态。参阅[提示词与历史](../../internal/agent/prompt.go)和[技能目录额度](skills.md#文件技能)。
 
-Core 中的 Native 根和子任务使用非空规则包时，在首次主推理请求组装完毕、调用 Provider 前确认 `rules.applied` 回执已提交。提交未确认时停止派发。每次调用最多确认一次，回执只证明本地请求已装入规则。[请求组装](../../internal/agent/loop.go) · [规则回执](database.md#v2-树事件日志)
+Core 中的 Native 根和子任务使用非空规则包时，在首次主推理请求组装完毕、调用 Provider 前确认 `rules.applied` 回执已提交。提交未确认时停止派发。Native 回执表明规则已进入本地请求，Codex 回执表明官方线程已接收注入。[Native 请求组装](../../internal/agent/loop.go) · [Codex 规则投递](#codex-app-server-驱动) · [规则回执](database.md#v2-树事件日志)
 
 Engine 在内存中按 Provider ID、实际模型 ID 和请求种类分别校准主对话、子对话及文本摘要。倍率初始为 1。完整终态提供正的输入用量时，用 `PromptTokens()` 除以本次实际发送的估算量，将结果限制在 1 到 2 后以精确分数替换倍率。`PromptTokens()` 汇总未缓存输入、缓存读取和缓存写入。主对话及子对话的估算包含打包后的消息和工具定义，文本摘要估算最终两条消息。原生压缩的用量只用于上报。见[用量校准](../../internal/agent/context_budget.go)。
 
