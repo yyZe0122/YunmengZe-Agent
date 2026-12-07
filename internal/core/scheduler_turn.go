@@ -163,7 +163,7 @@ func (c *Core) turnOptions(call *scheduledCall) driver.TurnOptions {
 			Cancel: func(signal driver.Cancellation) {
 				c.mu.Lock()
 				defer c.mu.Unlock()
-				c.expireCallLocked(call, time.Now())
+				c.expireCallLocked(call, signal.At)
 				if !call.retired {
 					c.cancelCallLocked(call, cancelFailure, signal)
 					c.grantSlotsLocked()

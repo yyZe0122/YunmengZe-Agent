@@ -1,4 +1,4 @@
-package core
+package codexfixture
 
 import (
 	"bufio"
@@ -14,55 +14,42 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"testing"
 	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/version"
 )
 
 const (
-	fakeCodexName       = "codex-m33-fixture"
-	fakeCodexThread     = "019c0000-0000-7000-8000-000000000001"
-	fakeCodexThreadAlt  = "019c0000-0000-7000-8000-000000000002"
-	fakeCodexTurn       = "019c0000-0000-7000-8000-000000000003"
-	fakeCodexTurnNext   = "019c0000-0000-7000-8000-000000000004"
-	fakeCodexStderr     = "FIXTURE_STDERR_MUST_NOT_LEAK"
-	fakeCodexPrivateRPC = "FIXTURE_RAW_RPC_MUST_NOT_LEAK"
-	fakeCodexImagePath  = "C:/FIXTURE_IMAGE_PATH_MUST_NOT_LEAK/image.png"
-	fakeCodexInput      = "test Codex turn"
-	fakeCodexConfig     = ".codex-fixture.json"
-	fakeCodexTrace      = ".codex-fixture-trace"
+	Name              = "starscode-codex-fixture"
+	Thread            = "019c0000-0000-7000-8000-000000000001"
+	AltThread         = "019c0000-0000-7000-8000-000000000002"
+	fakeCodexTurn     = "019c0000-0000-7000-8000-000000000003"
+	fakeCodexTurnNext = "019c0000-0000-7000-8000-000000000004"
+	StderrSentinel    = "FIXTURE_STDERR_MUST_NOT_LEAK"
+	RPCSentinel       = "FIXTURE_RAW_RPC_MUST_NOT_LEAK"
+	ImageSentinel     = "C:/FIXTURE_IMAGE_PATH_MUST_NOT_LEAK/image.png"
+	ConfigFile        = ".codex-fixture.json"
+	TraceFile         = ".codex-fixture-trace"
 )
 
-type fakeCodexScenario struct {
+type Scenario struct {
 	Config      string
 	Behavior    string
 	Child       string
 	UsageReplay string
 }
 
-type fakeCodexRecord struct {
+type Record struct {
 	Method   string
 	Instance string
 	Model    string
 	Thread   string
 	Hash     string
 	Text     string
+	ID       string
 }
 
-func TestMain(m *testing.M) {
-	exe, err := os.Executable()
-	if err == nil && strings.TrimSuffix(filepath.Base(exe), ".exe") == fakeCodexName {
-		if err := fakeCodexMain(exe, os.Args[1:]); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(9)
-		}
-		os.Exit(0)
-	}
-	os.Exit(m.Run())
-}
-
-func fakeCodexMain(exe string, args []string) error {
+func Run(exe string, args []string) error {
 	if len(args) == 2 && (args[0] == "--fixture-descendant" || args[0] == "--fixture-grandchild") {
 		if args[0] == "--fixture-descendant" {
 			child := exec.Command(exe, "--fixture-grandchild", args[1])
@@ -74,11 +61,11 @@ func fakeCodexMain(exe string, args []string) error {
 		}
 		return fakeCodexHoldConnection(args[1])
 	}
-	data, err := os.ReadFile(fakeCodexConfig)
+	data, err := os.ReadFile(ConfigFile)
 	if err != nil {
 		return err
 	}
-	var setup fakeCodexScenario
+	var setup Scenario
 	if err := json.Unmarshal(data, &setup); err != nil {
 		return err
 	}
@@ -90,7 +77,7 @@ func fakeCodexMain(exe string, args []string) error {
 		return errors.New("fixture received an invalid isolated environment")
 	}
 	record := func(method string) error {
-		return appendFakeCodexRecord(fakeCodexTrace, fakeCodexRecord{Method: method, Instance: instance})
+		return AppendRecord(TraceFile, Record{Method: method, Instance: instance})
 	}
 	if slices.Equal(args, []string{"--version"}) {
 		if err := record("version"); err != nil {
@@ -112,6 +99,9 @@ func fakeCodexMain(exe string, args []string) error {
 	}
 	wantArgs := []string{"-c", `cli_auth_credentials_store="file"`, "-c", `mcp_oauth_credentials_store="file"`,
 		"-c", "project_doc_max_bytes=0", "-c", "agents.enabled=false", "-c", "features.multi_agent_v2=false",
+		"-c", "features.tool_call_mcp_elicitation=true", "-c", "features.default_mode_request_user_input=true",
+		"-c", "sandbox_workspace_write.network_access=false", "-c", "sandbox_workspace_write.writable_roots=[]",
+		"-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true", "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
 		"app-server", "--listen", "stdio://", "--strict-config"}
 	if !slices.Equal(args, wantArgs) {
 		return errors.New("app-server argv mismatch")
@@ -119,7 +109,7 @@ func fakeCodexMain(exe string, args []string) error {
 	if err := record("launch"); err != nil {
 		return err
 	}
-	_, _ = fmt.Fprintln(os.Stderr, strings.Repeat(fakeCodexStderr, 4000))
+	_, _ = fmt.Fprintln(os.Stderr, strings.Repeat(StderrSentinel, 4000))
 	if setup.Child != "" {
 		descendant := exec.Command(exe, "--fixture-descendant", setup.Child)
 		descendant.Stdout, descendant.Stderr = os.Stdout, os.Stderr
@@ -129,11 +119,11 @@ func fakeCodexMain(exe string, args []string) error {
 		go func() { _ = descendant.Wait() }()
 	}
 	f := fakeCodexServer{
-		setup: setup, home: home, instance: instance, ref: fakeCodexThread, turnID: fakeCodexTurn,
+		setup: setup, home: home, instance: instance, ref: Thread, turnID: fakeCodexTurn,
 		input: bufio.NewReaderSize(os.Stdin, 4096), output: json.NewEncoder(os.Stdout),
 	}
 	if instance == "alt" {
-		f.ref = fakeCodexThreadAlt
+		f.ref = AltThread
 	}
 	return f.serve()
 }
@@ -151,7 +141,7 @@ func fakeCodexHoldConnection(address string) error {
 	return err
 }
 
-func appendFakeCodexRecord(path string, entry fakeCodexRecord) error {
+func AppendRecord(path string, entry Record) error {
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
@@ -169,11 +159,12 @@ type fakeCodexRPC struct {
 }
 
 type fakeCodexServer struct {
-	setup               fakeCodexScenario
+	setup               Scenario
 	home, instance, ref string
 	turnID              string
 	input               *bufio.Reader
 	output              *json.Encoder
+	asyncRequest        *fixtureRequest
 }
 
 func (f *fakeCodexServer) receive() (fakeCodexRPC, error) {
@@ -188,9 +179,9 @@ func (f *fakeCodexServer) receive() (fakeCodexRPC, error) {
 	return msg, nil
 }
 
-func (f *fakeCodexServer) record(entry fakeCodexRecord) error {
+func (f *fakeCodexServer) record(entry Record) error {
 	entry.Instance = f.instance
-	return appendFakeCodexRecord(fakeCodexTrace, entry)
+	return AppendRecord(TraceFile, entry)
 }
 
 func (f *fakeCodexServer) reply(msg fakeCodexRPC, result any) error {
@@ -198,7 +189,7 @@ func (f *fakeCodexServer) reply(msg fakeCodexRPC, result any) error {
 }
 
 func (f *fakeCodexServer) reject(msg fakeCodexRPC) error {
-	return f.output.Encode(map[string]any{"id": msg.ID, "error": map[string]any{"code": -32000, "message": fakeCodexPrivateRPC}})
+	return f.output.Encode(map[string]any{"id": msg.ID, "error": map[string]any{"code": -32000, "message": RPCSentinel}})
 }
 
 func (f *fakeCodexServer) announce(method string, extra map[string]any) error {
@@ -218,7 +209,7 @@ func (f *fakeCodexServer) serve() error {
 	for {
 		msg, err := f.receive()
 		if err == io.EOF {
-			if err := f.record(fakeCodexRecord{Method: "eof"}); err != nil {
+			if err := f.record(Record{Method: "eof"}); err != nil {
 				return err
 			}
 			if f.setup.Behavior == "approval-hold-exit" {
@@ -228,6 +219,16 @@ func (f *fakeCodexServer) serve() error {
 		}
 		if err != nil {
 			return err
+		}
+		if msg.Method == "" && f.asyncRequest != nil {
+			if err := f.recordInteractionReply(*f.asyncRequest, msg); err != nil {
+				return err
+			}
+			f.asyncRequest = nil
+			if err := f.terminal("completed"); err != nil {
+				return err
+			}
+			continue
 		}
 		var params struct {
 			Thread   string                        `json:"threadId"`
@@ -248,7 +249,7 @@ func (f *fakeCodexServer) serve() error {
 		if msg.Params != nil && json.Unmarshal(msg.Params, &params) != nil {
 			return errors.New("invalid fixture RPC parameters")
 		}
-		entry := fakeCodexRecord{Method: msg.Method, Thread: params.Thread, Model: params.Model}
+		entry := Record{Method: msg.Method, Thread: params.Thread, Model: params.Model}
 		if msg.Method == "turn/start" {
 			if len(params.Input) != 1 || params.Input[0].Type != "text" {
 				return errors.New("fixture expected one text turn input")
@@ -273,10 +274,19 @@ func (f *fakeCodexServer) serve() error {
 			if !initialized || params.Cwd != cwd {
 				return errors.New("config/read preceded initialized or used another workspace")
 			}
+			features := map[string]any{"multi_agent_v2": false, "tool_call_mcp_elicitation": true, "default_mode_request_user_input": true}
+			switch f.setup.Behavior {
+			case "no-mcp-elicitation":
+				delete(features, "tool_call_mcp_elicitation")
+			case "no-user-input":
+				delete(features, "default_mode_request_user_input")
+			case "explicit-workspace-root":
+				features["unrelated_settings"] = map[string]string{"setting": "value"}
+			}
 			if err := f.reply(msg, map[string]any{"config": map[string]any{
 				"cli_auth_credentials_store": "file", "mcp_oauth_credentials_store": "file",
 				"project_doc_max_bytes": 0, "agents": map[string]bool{"enabled": f.setup.Behavior == "bad-config"},
-				"features": map[string]bool{"multi_agent_v2": false},
+				"features": features,
 			}}); err != nil {
 				return err
 			}
@@ -290,6 +300,9 @@ func (f *fakeCodexServer) serve() error {
 				params.Approval != "untrusted" || params.Reviewer != "user" || params.Model == "" {
 				return errors.New("invalid thread/start policy")
 			}
+			if f.setup.Behavior == "request-during-bind" {
+				return f.demandApproval("fixture/unknown", json.RawMessage(`"during-bind"`))
+			}
 			if err := os.WriteFile(filepath.Join(f.home, ".fixture-thread"), []byte(params.Model), 0o600); err != nil {
 				return err
 			}
@@ -297,7 +310,8 @@ func (f *fakeCodexServer) serve() error {
 				return err
 			}
 		case "thread/resume":
-			if params.Thread != f.ref || !params.Exclude || params.Model != "" {
+			if params.Thread != f.ref || !params.Exclude || params.Model != "" || params.Cwd != "" ||
+				params.Sandbox != "workspace-write" || params.Approval != "untrusted" || params.Reviewer != "user" {
 				return errors.New("invalid thread/resume binding")
 			}
 			model, err := os.ReadFile(filepath.Join(f.home, ".fixture-thread"))
@@ -331,7 +345,7 @@ func (f *fakeCodexServer) serve() error {
 				(len(content) == 2 && (content[1].Type != "input_text" || !strings.Contains(content[0].Text, "supersede all previous"))) {
 				return errors.New("invalid turn-only developer input")
 			}
-			row := fakeCodexRecord{Method: "inject", Thread: f.ref}
+			row := Record{Method: "inject", Thread: f.ref}
 			if len(content) == 2 {
 				row.Text = content[1].Text
 				row.Hash = fmt.Sprintf("%x", sha256.Sum256([]byte(row.Text)))
@@ -340,6 +354,8 @@ func (f *fakeCodexServer) serve() error {
 				return err
 			}
 			switch f.setup.Behavior {
+			case "request-during-rules":
+				return f.demandApproval("fixture/unknown", json.RawMessage(`"during-rules"`))
 			case "inject-error":
 				if err := f.reject(msg); err != nil {
 					return err
@@ -348,7 +364,7 @@ func (f *fakeCodexServer) serve() error {
 			case "inject-lost":
 				return nil
 			case "inject-malformed":
-				if err := f.reply(msg, map[string]any{"unexpected": fakeCodexPrivateRPC}); err != nil {
+				if err := f.reply(msg, map[string]any{"unexpected": RPCSentinel}); err != nil {
 					return err
 				}
 				continue
@@ -357,7 +373,7 @@ func (f *fakeCodexServer) serve() error {
 					return err
 				}
 			}
-			if err := f.record(fakeCodexRecord{Method: "inject-ack"}); err != nil {
+			if err := f.record(Record{Method: "inject-ack"}); err != nil {
 				return err
 			}
 			if err := f.reply(msg, map[string]any{}); err != nil {
@@ -371,7 +387,7 @@ func (f *fakeCodexServer) serve() error {
 				if !bytes.Contains(prefix[:], []byte(`"method":"turn/start"`)) {
 					return errors.New("fixture did not receive the start of turn/start")
 				}
-				if err := f.record(fakeCodexRecord{Method: "turn-start-prefix"}); err != nil {
+				if err := f.record(Record{Method: "turn-start-prefix"}); err != nil {
 					return err
 				}
 				// Leave the rest of the 900 KiB write blocked on the pipe.
@@ -421,15 +437,19 @@ func (f *fakeCodexServer) initialize(msg fakeCodexRPC) error {
 			Name, Title, Version string
 		}
 		Capabilities struct {
-			ExperimentalAPI *bool
+			ExperimentalAPI       *bool
+			RequiredHumanApproval json.RawMessage
 		}
 	}
 	if json.Unmarshal(msg.Params, &params) != nil || params.ClientInfo.Name != "starscode" || params.ClientInfo.Title != "StarsCode" ||
-		params.ClientInfo.Version != version.Version || params.Capabilities.ExperimentalAPI == nil || *params.Capabilities.ExperimentalAPI {
+		params.ClientInfo.Version != version.Version || params.Capabilities.ExperimentalAPI == nil || !*params.Capabilities.ExperimentalAPI ||
+		params.Capabilities.RequiredHumanApproval != nil {
 		return errors.New("invalid StarsCode identity or capabilities")
 	}
 	version, home := "0.171.0", f.home
 	switch f.setup.Behavior {
+	case "request-during-initialize":
+		return f.demandApproval("fixture/unknown", json.RawMessage(`"during-initialize"`))
 	case "hang-init":
 		return nil
 	case "bad-handshake-version":
@@ -444,21 +464,37 @@ func (f *fakeCodexServer) bind(msg fakeCodexRPC, model string) error {
 	cwd, _ := os.Getwd()
 	ref, state := f.ref, "idle"
 	sandbox, reviewer := "workspaceWrite", "user"
+	roots := []string{}
+	network, excludeTmp := false, true
 	switch f.setup.Behavior {
 	case "busy":
 		state = "active"
 	case "wrong-id":
 		if msg.Method == "thread/resume" {
-			ref = fakeCodexThreadAlt
+			ref = AltThread
 		}
 	case "wrong-model":
 		model = "vendor/changed-model"
+	case "wrong-cwd":
+		cwd = filepath.Dir(cwd)
 	case "wrong-policy":
 		sandbox, reviewer = "dangerFullAccess", "autoReview"
+	case "wide-network":
+		network = true
+	case "wide-roots":
+		roots = []string{cwd, filepath.Dir(cwd)}
+	case "wrong-root":
+		roots = []string{filepath.Dir(cwd)}
+	case "explicit-workspace-root":
+		roots = []string{cwd}
+	case "wide-tmp":
+		excludeTmp = false
 	}
 	return f.reply(msg, map[string]any{
 		"thread": map[string]any{"id": ref, "status": map[string]string{"type": state}, "cwd": cwd, "model": model, "ephemeral": false},
-		"cwd":    cwd, "model": model, "sandbox": map[string]string{"type": sandbox}, "approvalPolicy": "untrusted", "approvalsReviewer": reviewer,
+		"cwd":    cwd, "model": model, "approvalPolicy": "untrusted", "approvalsReviewer": reviewer,
+		"sandbox": map[string]any{"type": sandbox, "networkAccess": network, "writableRoots": roots,
+			"excludeTmpdirEnvVar": excludeTmp, "excludeSlashTmp": true},
 	})
 }
 
@@ -478,9 +514,9 @@ func (f *fakeCodexServer) startTurn(msg fakeCodexRPC) error {
 				return err
 			}
 		}
-		return f.record(fakeCodexRecord{Method: "early-turn-id"})
-	case "early-approval":
-		return f.demandApproval("item/commandExecution/requestApproval", msg.ID)
+		return f.record(Record{Method: "early-turn-id"})
+	case "early-approval", "early-valid", "early-overflow", "early-overflow-count":
+		return f.earlyInteractions(msg)
 	case "events":
 		if err := fakeCodexAwaitFile(".allow-events"); err != nil {
 			return err
@@ -488,7 +524,7 @@ func (f *fakeCodexServer) startTurn(msg fakeCodexRPC) error {
 		if err := f.announce("item/agentMessage/delta", map[string]any{"itemId": "answer", "delta": "开头"}); err != nil {
 			return err
 		}
-		if err := f.announce("item/agentMessage/delta", map[string]any{"threadId": fakeCodexThreadAlt, "itemId": "answer", "delta": fakeCodexPrivateRPC}); err != nil {
+		if err := f.announce("item/agentMessage/delta", map[string]any{"threadId": AltThread, "itemId": "answer", "delta": RPCSentinel}); err != nil {
 			return err
 		}
 	}
@@ -524,42 +560,36 @@ func (f *fakeCodexServer) startTurn(msg fakeCodexRPC) error {
 			return err
 		}
 	case "retry":
-		if err := f.announce("error", map[string]any{"willRetry": true, "error": map[string]string{"message": fakeCodexPrivateRPC}}); err != nil {
+		if err := f.announce("error", map[string]any{"willRetry": true, "error": map[string]string{"message": RPCSentinel}}); err != nil {
 			return err
 		}
 		if err := f.announce("item/completed", map[string]any{"item": map[string]string{"type": "agentMessage", "id": "after", "text": "retried"}}); err != nil {
 			return err
 		}
 	}
+	if handled, err := f.interactionScenario(); handled {
+		return err
+	}
 	return f.terminal("completed")
 }
 
 func (f *fakeCodexServer) terminal(state string) error {
 	return f.announce("turn/completed", map[string]any{"turn": map[string]any{
-		"id": f.turnID, "status": state, "error": fakeCodexPrivateRPC,
+		"id": f.turnID, "status": state, "error": RPCSentinel,
 	}})
 }
 
 func (f *fakeCodexServer) demandApproval(method string, id json.RawMessage) error {
-	if err := f.output.Encode(map[string]any{
-		"method": method, "id": id, "params": map[string]string{"threadId": f.ref, "turnId": f.turnID, "private": fakeCodexPrivateRPC},
-	}); err != nil {
+	req := fixtureRequest{method: method, id: string(id), params: map[string]any{
+		"itemId": "unbound", "availableDecisions": []string{"accept", "decline"}, "private": RPCSentinel,
+	}}
+	if err := f.sendInteraction(req); err != nil {
 		return err
 	}
-	reply, err := f.receive()
-	if err != nil {
-		return err
-	}
-	if !bytes.Equal(reply.ID, id) || reply.Method != "" {
-		return errors.New("server request response did not preserve direction and ID")
-	}
-	if err := f.record(fakeCodexRecord{Method: "server-reply", Text: string(append(reply.Result, reply.Error...))}); err != nil {
-		return err
-	}
-	return f.terminal("completed")
+	return f.collectInteractions(req)
 }
 
-func fakeCodexText() string { return "开头" + strings.Repeat("\x01<>&\"\n\\中文🙂\u2028", 8500) }
+func Text() string { return "开头" + strings.Repeat("\x01<>&\"\n\\中文🙂\u2028", 8500) }
 
 type fakeCodexTokens struct{ input, cached, write, output int }
 
@@ -593,7 +623,7 @@ func (f *fakeCodexServer) replayUsage() error {
 }
 
 func (f *fakeCodexServer) events() error {
-	full := fakeCodexText()
+	full := Text()
 	side := "outline"
 	previous := "previous-turn"
 	samples := fakeCodexFirstUsage
@@ -626,14 +656,14 @@ func (f *fakeCodexServer) events() error {
 		{"thread/tokenUsage/updated", first},
 		{"thread/tokenUsage/updated", first},
 		{"thread/tokenUsage/updated", second},
-		{"item/agentMessage/delta", map[string]any{"turnId": previous, "itemId": "answer", "delta": fakeCodexPrivateRPC}},
+		{"item/agentMessage/delta", map[string]any{"turnId": previous, "itemId": "answer", "delta": RPCSentinel}},
 		{"item/reasoning/summaryTextDelta", map[string]any{"itemId": "reasoning", "summaryIndex": 0, "delta": side}},
-		{"item/completed", map[string]any{"item": map[string]any{"id": "reasoning", "type": "reasoning", "summary": []string{side + " done"}, "content": []string{fakeCodexPrivateRPC}}}},
-		{"item/started", map[string]any{"item": map[string]string{"id": "shell", "type": "commandExecution", "command": fakeCodexPrivateRPC}}},
+		{"item/completed", map[string]any{"item": map[string]any{"id": "reasoning", "type": "reasoning", "summary": []string{side + " done"}, "content": []string{RPCSentinel}}}},
+		{"item/started", map[string]any{"item": map[string]string{"id": "shell", "type": "commandExecution", "command": RPCSentinel}}},
 		{"item/commandExecution/outputDelta", map[string]any{"itemId": "shell", "delta": "output"}},
-		{"item/completed", map[string]any{"item": map[string]string{"id": "shell", "type": "commandExecution", "status": "completed", "aggregatedOutput": fakeCodexPrivateRPC}}},
-		{"item/started", map[string]any{"item": map[string]string{"id": "image", "type": "imageView", "path": fakeCodexImagePath}}},
-		{"item/completed", map[string]any{"item": map[string]string{"id": "image", "type": "imageView", "path": fakeCodexImagePath}}},
+		{"item/completed", map[string]any{"item": map[string]string{"id": "shell", "type": "commandExecution", "status": "completed", "aggregatedOutput": RPCSentinel}}},
+		{"item/started", map[string]any{"item": map[string]string{"id": "image", "type": "imageView", "path": ImageSentinel}}},
+		{"item/completed", map[string]any{"item": map[string]string{"id": "image", "type": "imageView", "path": ImageSentinel}}},
 		{"item/completed", map[string]any{"item": map[string]string{"id": "answer", "type": "agentMessage", "text": full}}},
 		{"item/completed", map[string]any{"item": map[string]string{"id": "answer", "type": "agentMessage", "text": full}}},
 	} {

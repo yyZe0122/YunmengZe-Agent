@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/yyZe0122/starscode/v2/internal/core/testdata/codexfixture"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
@@ -23,7 +24,7 @@ func TestCodexRulesDeliveryAcrossTurns(t *testing.T) {
 	hook := logHook{TreeLog: f.log, append: func(ctx context.Context, id string, seq int64, typ string, p json.RawMessage) (session.TreeEvent, error) {
 		event, err := f.log.AppendEvent(ctx, id, seq, typ, p)
 		if err == nil && typ == rulesApplied {
-			err = appendFakeCodexRecord(filepath.Join(f.work, fakeCodexTrace), fakeCodexRecord{Method: "receipt-committed"})
+			err = codexfixture.AppendRecord(filepath.Join(f.work, codexfixture.TraceFile), codexfixture.Record{Method: "receipt-committed"})
 		}
 		return event, err
 	}}
@@ -62,7 +63,7 @@ func TestCodexRulesDeliveryAcrossTurns(t *testing.T) {
 		case "inject":
 			observedTexts = append(observedTexts, row.Text)
 			observedHashes = append(observedHashes, row.Hash)
-			if row.Thread != fakeCodexThread {
+			if row.Thread != codexfixture.Thread {
 				t.Fatalf("rules went to thread %s", row.Thread)
 			}
 		case "inject-ack", "receipt-committed", "turn/start":

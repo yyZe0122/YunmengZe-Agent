@@ -10,16 +10,19 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/agent"
+	"github.com/yyZe0122/starscode/v2/internal/core/testdata/codexfixture"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
@@ -31,50 +34,67 @@ import (
 
 type codexInstall struct{ path, root string }
 
+var fixtureInstall struct {
+	sync.Once
+	install codexInstall
+	err     error
+}
+
+func TestMain(m *testing.M) {
+	status := m.Run()
+	if root := fixtureInstall.install.root; root != "" {
+		if err := os.RemoveAll(root); err != nil {
+			fmt.Fprintln(os.Stderr, "remove Codex fixture directory:", err)
+			status = 1
+		}
+	}
+	os.Exit(status)
+}
+
 func newCodexInstall(t *testing.T) codexInstall {
 	t.Helper()
+	fixtureInstall.Do(func() {
+		fixtureInstall.install, fixtureInstall.err = buildCodexFixture()
+	})
+	if fixtureInstall.err != nil {
+		t.Fatal(fixtureInstall.err)
+	}
+	return fixtureInstall.install
+}
+
+func buildCodexFixture() (codexInstall, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		t.Fatal(err)
+		return codexInstall{}, err
 	}
 	// Real agentenv excludes system temp directories for installations and
 	// credential roots. A private, disposable sibling passes that check.
 	base, err := os.MkdirTemp(home, "starscode-codex-fixture-")
 	if err != nil {
-		t.Fatal(err)
+		return codexInstall{}, err
 	}
-	t.Cleanup(func() {
-		if err := os.RemoveAll(base); err != nil {
-			t.Error(err)
-		}
-	})
+	install := codexInstall{root: base}
 	dir, err := pathsecurity.RealPath(base)
 	if err != nil {
-		t.Fatal(err)
+		return install, err
 	}
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, err := os.ReadFile(exe)
-	if err != nil {
-		t.Fatal(err)
-	}
-	name := fakeCodexName
+	name := codexfixture.Name
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
-	path := filepath.Join(dir, name)
-	if err := os.WriteFile(path, raw, 0o700); err != nil {
-		t.Fatal(err)
+	install.root, install.path = dir, filepath.Join(dir, name)
+	cmd := exec.Command("go", "build", "-o", install.path, "./testdata/codexfixture/cmd")
+	cmd.Env = append(cmd.Environ(), "GOPROXY=off", "GOSUMDB=off", "GOTOOLCHAIN=local")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		return install, fmt.Errorf("build the native Codex fixture: %w\n%s", err, output)
 	}
-	return codexInstall{path, dir}
+	return install, nil
 }
 
 type codexCase struct {
 	config, work string
 	log          *session.TreeLog
-	setup        fakeCodexScenario
+	setup        codexfixture.Scenario
 	host         *Core
 }
 
@@ -112,7 +132,7 @@ func (f *codexCase) setBehavior(t *testing.T, behavior string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.write(t, fakeCodexConfig, string(raw))
+	f.write(t, codexfixture.ConfigFile, string(raw))
 }
 
 func (f *codexCase) write(t *testing.T, name, text string) {
@@ -143,7 +163,7 @@ func (f *codexCase) core(t *testing.T, log treeLog, policy func(context.Context)
 func allowFixturePolicy(context.Context) error { return nil }
 
 func (f *codexCase) params() localipc.StartTurnParams {
-	return localipc.StartTurnParams{Workspace: f.work, Driver: new("codex"), Input: fakeCodexInput}
+	return localipc.StartTurnParams{Workspace: f.work, Driver: new("codex"), Input: "test Codex turn"}
 }
 
 func (f *codexCase) start(t *testing.T, c *Core, params localipc.StartTurnParams) localipc.StartTurnResult {
@@ -155,22 +175,22 @@ func (f *codexCase) start(t *testing.T, c *Core, params localipc.StartTurnParams
 	return run
 }
 
-func (f *codexCase) trace(t *testing.T) []fakeCodexRecord {
+func (f *codexCase) trace(t *testing.T) []codexfixture.Record {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join(f.work, fakeCodexTrace))
+	raw, err := os.ReadFile(filepath.Join(f.work, codexfixture.TraceFile))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		t.Fatal(err)
 	}
-	var rows []fakeCodexRecord
+	var rows []codexfixture.Record
 	for {
 		line, remainder, ok := bytes.Cut(raw, []byte{'\n'})
 		if !ok {
 			return rows
 		}
-		var row fakeCodexRecord
+		var row codexfixture.Record
 		if err := json.Unmarshal(line, &row); err != nil {
 			t.Fatal(err)
 		}
@@ -253,13 +273,13 @@ func (f *codexCase) finish(t *testing.T, run localipc.StartTurnResult, state str
 func TestCodexStartupAndAdmission(t *testing.T) {
 	install := newCodexInstall(t)
 	for _, test := range []struct {
-		name, fields, behavior string
-		change                 func(*localipc.StartTurnParams)
-		policy                 string
-		unreadablePolicy       bool
-		memory, badProgram     bool
-		code, detail           string
-		probes, launches       int
+		name, fields, behavior       string
+		change                       func(*localipc.StartTurnParams)
+		policy                       string
+		unreadablePolicy             bool
+		memory, badProgram, noBridge bool
+		code, detail                 string
+		probes, launches             int
 	}{
 		{name: "ephemeral", memory: true, code: "config_error", detail: "ephemeral"},
 		{name: "missing instance", change: func(p *localipc.StartTurnParams) { p.Model = new("missing/vendor/model") }, code: "config_error", detail: "official instance"},
@@ -273,11 +293,14 @@ func TestCodexStartupAndAdmission(t *testing.T) {
 		{name: "handshake version", behavior: "bad-handshake-version", code: "engine_error", detail: "unexpected build", probes: 1, launches: 1},
 		{name: "handshake home", behavior: "bad-handshake-home", code: "engine_error", detail: "or home", probes: 1, launches: 1},
 		{name: "effective config", behavior: "bad-config", code: "engine_error", detail: "effective configuration", probes: 1, launches: 1},
+		{name: "MCP elicitation missing", behavior: "no-mcp-elicitation", code: "engine_error", detail: "effective configuration", probes: 1, launches: 1},
+		{name: "user input missing", behavior: "no-user-input", code: "engine_error", detail: "effective configuration", probes: 1, launches: 1},
 		{name: "requirements", behavior: "bad-requirements", code: "engine_error", detail: "managed requirements", probes: 1, launches: 1},
 		{name: "finite steps", fields: `,"chat":{"max_iterations":1}`, code: "step_limit_unsupported", detail: "step_limit_unsupported"},
 		{name: "plan", change: func(p *localipc.StartTurnParams) { p.Mode = new("plan") }, code: "strict_plan_unsupported", detail: "strict_plan_unsupported"},
 		{name: "explore", change: func(p *localipc.StartTurnParams) { p.Role = new("explore") }, code: "strict_plan_unsupported", detail: "strict_plan_unsupported"},
 		{name: "MCP disabled", fields: `,"mcp":{"enabled":false}`, code: "permission_unsupported", detail: "permission_unsupported"},
+		{name: "approval bridge missing", noBridge: true, code: "approval_unavailable", detail: "approval_unavailable"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := install.scenario(t, test.behavior, test.fields)
@@ -308,6 +331,9 @@ func TestCodexStartupAndAdmission(t *testing.T) {
 				}
 			}
 			c, _ := f.core(t, log, policy)
+			if test.noBridge {
+				c.bindInteractions = nil
+			}
 			params := f.params()
 			if test.change != nil {
 				test.change(&params)
@@ -382,7 +408,7 @@ func TestCodexIsolatedThreadBindingAndRestart(t *testing.T) {
 	otherParams.Model = new("alt/acme/nested/model")
 	second := f.start(t, c, otherParams)
 	f.finish(t, second, completed)
-	if first.TreeID == second.TreeID || first.TreeID == fakeCodexThread || second.TreeID == fakeCodexThreadAlt {
+	if first.TreeID == second.TreeID || first.TreeID == codexfixture.Thread || second.TreeID == codexfixture.AltThread {
 		t.Fatalf("invalid Core tree IDs: %v, %v", first, second)
 	}
 	for _, instance := range []string{"work", "alt"} {
@@ -410,8 +436,8 @@ func TestCodexIsolatedThreadBindingAndRestart(t *testing.T) {
 	for _, entry := range []struct {
 		treeID, instance, model, ref string
 	}{
-		{first.TreeID, "work", "work/vendor/model", fakeCodexThread},
-		{second.TreeID, "alt", "alt/acme/nested/model", fakeCodexThreadAlt},
+		{first.TreeID, "work", "work/vendor/model", codexfixture.Thread},
+		{second.TreeID, "alt", "alt/acme/nested/model", codexfixture.AltThread},
 	} {
 		for _, row := range readCodexTree(t, f.log, entry.treeID) {
 			if row.Type != runStarted {
@@ -428,25 +454,34 @@ func TestCodexIsolatedThreadBindingAndRestart(t *testing.T) {
 			}
 		}
 	}
-	wantStart := []fakeCodexRecord{
+	wantStart := []codexfixture.Record{
 		{Method: "thread/start", Instance: "work", Model: "vendor/model"},
 		{Method: "thread/start", Instance: "alt", Model: "acme/nested/model"},
 	}
-	var starts []fakeCodexRecord
+	var starts []codexfixture.Record
 	for _, row := range f.trace(t) {
 		if row.Method == "thread/start" {
 			starts = append(starts, row)
 		}
-		if row.Method == "thread/resume" && (row.Instance != "work" || row.Thread != fakeCodexThread) {
+		if row.Method == "thread/resume" && (row.Instance != "work" || row.Thread != codexfixture.Thread) {
 			t.Fatalf("unexpected resume: %+v", row)
 		}
 	}
 	if !slices.Equal(starts, wantStart) || countMethod(f.methods(t), "thread/resume") != 2 {
 		t.Fatalf("thread trace = %v (starts %v)", f.methods(t), starts)
 	}
+	before = len(f.methods(t))
+	bind := c.bindInteractions
+	c.bindInteractions = nil
+	_, err = c.StartTurn(params)
+	requireCode(t, err, "approval_unavailable")
+	if len(f.methods(t)) != before {
+		t.Fatal("missing approval bridge reached Resume")
+	}
+	c.bindInteractions = bind
 
 	persisted := filepath.Join(f.config, "platform", "v2", "auth", "codex", "work", ".fixture-thread")
-	for _, behavior := range []string{"wrong-id", "busy", "wrong-model", "wrong-policy", "deleted"} {
+	for _, behavior := range []string{"wrong-id", "busy", "wrong-model", "wrong-cwd", "wrong-policy", "wide-network", "wide-roots", "wrong-root", "wide-tmp", "deleted"} {
 		t.Run(behavior, func(t *testing.T) {
 			f.setBehavior(t, behavior)
 			if behavior == "deleted" {
@@ -519,8 +554,8 @@ func TestCodexStreamIPCAndColdReplay(t *testing.T) {
 		if !ok || len(line)+1 > 256<<10 || !json.Valid(line) || !utf8.Valid(line) {
 			t.Fatalf("invalid serialized v2 line with %d bytes including newline", len(line)+1)
 		}
-		if bytes.Contains(line, []byte(fakeCodexPrivateRPC)) || bytes.Contains(line, []byte(fakeCodexStderr)) ||
-			bytes.Contains(line, []byte(fakeCodexImagePath)) {
+		if bytes.Contains(line, []byte(codexfixture.RPCSentinel)) || bytes.Contains(line, []byte(codexfixture.StderrSentinel)) ||
+			bytes.Contains(line, []byte(codexfixture.ImageSentinel)) {
 			t.Fatal("raw protocol detail, stderr or image path was stored in the v2 log")
 		}
 		encoded = rest
@@ -544,7 +579,7 @@ func TestCodexStreamIPCAndColdReplay(t *testing.T) {
 	}
 	view := readWire(t, wire).(localipc.Snapshot).View
 	if view.TreeState[0].State != completed || view.Seq != events[len(events)-1].Seq || len(view.PartialText) != 1 ||
-		!view.PartialText[0].Truncated || !strings.HasPrefix(fakeCodexText(), view.PartialText[0].Text) {
+		!view.PartialText[0].Truncated || !strings.HasPrefix(codexfixture.Text(), view.PartialText[0].Text) {
 		t.Fatalf("unexpected cold projection state: seq %d, nodes %v", view.Seq, view.TreeState)
 	}
 	for _, started := range []localipc.StartTurnResult{run, second} {
@@ -625,8 +660,8 @@ func captureCodexRun(t *testing.T, listener *testListener, run localipc.StartTur
 		if err != nil || binary.BigEndian.Uint32(raw[:4]) > 1<<20 {
 			t.Fatalf("IPC frame does not fit: %v", err)
 		}
-		if bytes.Contains(raw, []byte(fakeCodexPrivateRPC)) || bytes.Contains(raw, []byte(fakeCodexStderr)) ||
-			bytes.Contains(raw, []byte(fakeCodexImagePath)) {
+		if bytes.Contains(raw, []byte(codexfixture.RPCSentinel)) || bytes.Contains(raw, []byte(codexfixture.StderrSentinel)) ||
+			bytes.Contains(raw, []byte(codexfixture.ImageSentinel)) {
 			t.Fatal("raw protocol detail, stderr or image path reached IPC")
 		}
 		switch frame.Event.Type {
@@ -663,7 +698,7 @@ func assertCodexProjection(t *testing.T, outputs []outputRecord, resumed bool) {
 			tools = append(tools, e.Type+"/"+e.Tool+"/"+e.Text)
 		}
 	}
-	if text.String() != fakeCodexText() || thinking.String() != "outline done" {
+	if text.String() != codexfixture.Text() || thinking.String() != "outline done" {
 		t.Fatalf("wrong projected text or summary: %d bytes, summary %q", text.Len(), thinking.String())
 	}
 	want := []providerapi.Usage{
@@ -680,7 +715,7 @@ func assertCodexProjection(t *testing.T, outputs []outputRecord, resumed bool) {
 		t.Fatalf("usage = %+v, want %+v", usage, want)
 	}
 	if !slices.Equal(tools, []string{
-		"tool_start/shell/", "tool_progress/shell/output", "tool_end/shell/completed",
+		"tool_start/shell/", "tool_progress/shell/", "tool_end/shell/completed",
 		"tool_start/view_image/", "tool_end/view_image/",
 	}) {
 		t.Fatalf("tool lifecycle = %v", tools)

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
@@ -48,7 +49,7 @@ func (h *Handle) injectRules(ctx context.Context, opts driver.TurnOptions) error
 	}
 	receipt, err := h.rpc.call(ctx, "thread/inject_items", map[string]any{
 		"threadId": h.ref, "items": []injectedMessage{{Type: "message", Role: "developer", Content: content}},
-	}, h.observeResumeUsage)
+	}, h.observeResumeUsage, nil)
 	if err != nil {
 		return err
 	}
@@ -68,14 +69,34 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 	if !h.ran.CompareAndSwap(false, true) {
 		return "", errors.New("Codex handle already ran a turn")
 	}
+	if opts.Approve == nil || opts.Ask == nil {
+		return "", driver.ApprovalUnavailable
+	}
 	h.rpc.failTurn = opts.Tasks.Cancel
+	h.rpc.bindTurnCleanup(ctx)
+	work, cancelWork := context.WithCancelCause(ctx)
+	var workerDone <-chan struct{}
 	defer func() {
+		if err != nil && !errors.Is(err, ErrInterrupted) {
+			err = h.rpc.sealTurn(ctx, err)
+		}
+		cancelWork(err)
+		deadline := time.Now().Add(turnTeardownGrace)
+		var trigger driver.Cancellation
+		if errors.As(err, &trigger) {
+			deadline = trigger.At.Add(turnTeardownGrace)
+		}
+		cleanup, cancel := proctree.TeardownContext(ctx, deadline)
+		defer cancel()
 		if err != nil {
-			// Begin recovery before returning to Core, even if a read or
-			// write is still blocked. The owner's Close rejoins this result.
-			cleanup, cancel := proctree.TeardownContext(ctx, proctree.TeardownDeadline(ctx))
-			defer cancel()
 			_ = h.Close(cleanup)
+		}
+		if workerDone != nil {
+			select {
+			case <-workerDone:
+			case <-cleanup.Done():
+				err = errors.Join(err, errors.New("Codex interaction worker did not return before teardown cutoff"))
+			}
 		}
 	}()
 	if err := h.injectRules(ctx, opts); err != nil {
@@ -84,12 +105,19 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 	var pending []rpcMessage
 	var pendingSize int
 	var earlyTurn string
-	const maxEarlyEvents, maxEarlyBytes = 256, 2 << 20
+	buffer := func(message rpcMessage) error {
+		pendingSize += message.size()
+		if len(pending) == maxQueuedMessages || pendingSize > maxQueuedBytes {
+			return errors.New("too many Codex messages before turn/start response")
+		}
+		pending = append(pending, message)
+		return nil
+	}
 	raw, err := h.rpc.call(ctx, "turn/start", map[string]any{
 		"threadId": h.ref, "input": []inputText{{Type: "text", Text: input}},
 	}, func(message rpcMessage) error {
 		earlyStart := message.Method == "turn/started"
-		if !earlyStart && !projectedMethod(message.Method) {
+		if !earlyStart && !projectedMethod(message.Method) && message.Method != requestResolved {
 			return nil
 		}
 		var owner struct {
@@ -114,13 +142,8 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 			h.active.Store(&owner.Turn.ID)
 			return nil
 		}
-		pendingSize += len(message.Params)
-		if len(pending) == maxEarlyEvents || pendingSize > maxEarlyBytes {
-			return errors.New("too many Codex notifications before turn/start response")
-		}
-		pending = append(pending, message)
-		return nil
-	})
+		return buffer(message)
+	}, buffer)
 	if err != nil {
 		return "", err
 	}
@@ -140,27 +163,10 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 		emit = func(driver.Event) {}
 	}
 	turn := turnProjection{threadID: h.ref, turnID: reply.Turn.ID, items: make(map[string]*projectedItem), total: h.usageBase, emit: emit}
-	for {
-		var message rpcMessage
-		if len(pending) != 0 {
-			message, pending = pending[0], pending[1:]
-		} else {
-			message, err = h.rpc.next(ctx)
-			if err != nil {
-				return turn.text.String(), err
-			}
-		}
-		if err := context.Cause(ctx); err != nil {
-			return turn.text.String(), err
-		}
-		done, err := turn.project(message)
-		if done {
-			h.active.Store(nil)
-		}
-		if done || err != nil {
-			return turn.text.String(), err
-		}
-	}
+	jobs, answers, done := startInteractionWorker(work, opts)
+	workerDone = done
+	err = h.receiveTurn(work, &turn, pending, jobs, answers)
+	return turn.text.String(), err
 }
 
 func validItemID(id string) bool { return len(id) <= 128 && driver.SelectionValue(id) }

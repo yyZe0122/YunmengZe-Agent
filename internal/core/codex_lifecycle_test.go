@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yyZe0122/starscode/v2/internal/core/testdata/codexfixture"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
@@ -29,7 +30,7 @@ func TestCodexServerRequestsAndTerminalStates(t *testing.T) {
 		{"command-approval", failed, "command approval", `{"decision":"decline"}`, false},
 		{"early-approval", failed, "command approval", `{"decision":"decline"}`, false},
 		{"file-approval", failed, "file approval", `{"decision":"decline"}`, false},
-		{"permissions-approval", failed, "additional permissions", `{"permissions":{},"scope":"turn"}`, false},
+		{"permissions-approval", completed, "", `{"permissions":{},"scope":"turn"}`, false},
 		{"unknown-request", failed, "unsupported server request", `{"code":-32601,"message":"Unsupported server request"}`, false},
 		{"interrupted", cancelled, "interrupted", "", true},
 		{"failed", failed, "turn failed", "", false},
@@ -43,7 +44,7 @@ func TestCodexServerRequestsAndTerminalStates(t *testing.T) {
 			run := f.start(t, c, f.params())
 			finish := f.finish(t, run, test.state)
 			if finish.BackendInterrupted != test.interrupted || !strings.Contains(finish.Error, test.reason) ||
-				strings.Contains(finish.Error, fakeCodexPrivateRPC) {
+				strings.Contains(finish.Error, codexfixture.RPCSentinel) {
 				t.Fatalf("terminal outcome = %+v", finish)
 			}
 			count, replies := 0, 0

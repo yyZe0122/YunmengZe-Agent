@@ -33,6 +33,8 @@ const (
 	clientName         = "starscode"
 	projectDocMaxBytes = 0
 	credentialStore    = "file"
+	mcpElicitation     = "tool_call_mcp_elicitation"
+	defaultUserInput   = "default_mode_request_user_input"
 )
 
 var officialThreadID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
@@ -56,7 +58,9 @@ func NewDriver(instance providerconfig.OfficialInstance, configDir string, ephem
 }
 
 func (Driver) Describe() driver.Capabilities {
-	return driver.Capabilities{Modes: []driver.Mode{driver.Agent}, Effects: driver.MutatingEffects, NativeResume: true}
+	return driver.Capabilities{
+		Modes: []driver.Mode{driver.Agent}, Effects: driver.MutatingEffects, NativeResume: true, NeedsApprovalBridge: true,
+	}
 }
 
 func CheckSelection(s driver.Selection) error {
@@ -115,6 +119,12 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 		"-c", "project_doc_max_bytes=0",
 		"-c", "agents.enabled=false",
 		"-c", "features.multi_agent_v2=false",
+		"-c", "features."+mcpElicitation+"=true",
+		"-c", "features."+defaultUserInput+"=true",
+		"-c", "sandbox_workspace_write.network_access=false",
+		"-c", "sandbox_workspace_write.writable_roots=[]",
+		"-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+		"-c", "sandbox_workspace_write.exclude_slash_tmp=true",
 		"app-server", "--listen", "stdio://", "--strict-config",
 	)
 	cmd := exec.Command(launch.Path, args...)
@@ -133,7 +143,7 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 	if err := rpc.initialize(startup, launch); err != nil {
 		return nil, err
 	}
-	h := &Handle{rpc: rpc, ref: ref, rules: spec.Rules, resuming: ref != ""}
+	h := &Handle{rpc: rpc, ref: ref, workspace: launch.Dir, permission: spec.Selection.Permission, rules: spec.Rules, resuming: ref != ""}
 	if h.resuming {
 		h.usageBase = tokenCounts{
 			Total: spec.PriorUsage.TotalTokens, Input: spec.PriorUsage.PromptTokens(), Output: spec.PriorUsage.OutputTokens,
@@ -159,8 +169,8 @@ type initResponse struct {
 func (t *transport) initialize(ctx context.Context, launch agentenv.Launch) error {
 	result, err := t.call(ctx, "initialize", map[string]any{
 		"clientInfo":   map[string]string{"name": clientName, "title": "StarsCode", "version": version.Version},
-		"capabilities": map[string]bool{"experimentalApi": false},
-	}, nil)
+		"capabilities": map[string]bool{"experimentalApi": true},
+	}, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -192,12 +202,14 @@ type configResponse struct {
 		} `json:"agents"`
 		Features struct {
 			MultiAgentV2 *bool `json:"multi_agent_v2"`
+			MCPElicit    *bool `json:"tool_call_mcp_elicitation"`
+			UserInput    *bool `json:"default_mode_request_user_input"`
 		} `json:"features"`
 	} `json:"config"`
 }
 
 func (t *transport) checkConfig(ctx context.Context, cwd string) error {
-	result, err := t.call(ctx, "config/read", map[string]any{"cwd": cwd, "includeLayers": false}, nil)
+	result, err := t.call(ctx, "config/read", map[string]any{"cwd": cwd, "includeLayers": false}, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -208,10 +220,15 @@ func (t *transport) checkConfig(ctx context.Context, cwd string) error {
 	cfg := response.Config
 	if cfg.AuthStore != credentialStore || cfg.MCPStore != credentialStore ||
 		cfg.DocsBytes == nil || *cfg.DocsBytes != projectDocMaxBytes ||
-		cfg.Agents.Enabled == nil || *cfg.Agents.Enabled || cfg.Features.MultiAgentV2 == nil || *cfg.Features.MultiAgentV2 {
-		return errors.New("Codex effective configuration disagrees with required credential, project instruction or agent policy")
+		!requiredFlag(cfg.Agents.Enabled, false) || !requiredFlag(cfg.Features.MultiAgentV2, false) ||
+		!requiredFlag(cfg.Features.MCPElicit, true) || !requiredFlag(cfg.Features.UserInput, true) {
+		return errors.New("Codex effective configuration disagrees with the fixed runtime policy")
 	}
 	return nil
+}
+
+func requiredFlag(got *bool, want bool) bool {
+	return got != nil && *got == want
 }
 
 type managedRequirements struct {
@@ -225,7 +242,7 @@ type managedRequirements struct {
 
 func (t *transport) checkRequirements(ctx context.Context) error {
 	const method = "configRequirements/read"
-	data, err := t.call(ctx, method, nil, nil)
+	data, err := t.call(ctx, method, nil, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -240,10 +257,13 @@ func (t *transport) checkRequirements(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("invalid Codex %s response: %w", method, err)
 	}
+	mcpEnabled, mcpSpecified := required.Features[mcpElicitation]
+	inputEnabled, inputSpecified := required.Features[defaultUserInput]
 	if (required.AuthStore != nil && *required.AuthStore != credentialStore) ||
 		(required.MCPStore != nil && *required.MCPStore != credentialStore) ||
 		!approvalAllowed || !allowed(required.ApprovalsReviewer, approvalsReviewer) ||
-		!allowed(required.Sandboxes, sandboxMode) || required.Features["multi_agent_v2"] {
+		!allowed(required.Sandboxes, sandboxMode) || required.Features["multi_agent_v2"] ||
+		(mcpSpecified && !mcpEnabled) || (inputSpecified && !inputEnabled) {
 		return errors.New("Codex managed requirements conflict with the fixed runtime policy")
 	}
 	return nil
@@ -297,23 +317,48 @@ type bindingResponse struct {
 	Model             string        `json:"model"`
 	ApprovalPolicy    string        `json:"approvalPolicy"`
 	ApprovalsReviewer string        `json:"approvalsReviewer"`
-	Sandbox           struct {
-		Type string `json:"type"`
-	} `json:"sandbox"`
+	Sandbox           sandboxPolicy `json:"sandbox"`
+}
+
+type sandboxPolicy struct {
+	Type                string   `json:"type"`
+	WritableRoots       []string `json:"writableRoots"`
+	NetworkAccess       *bool    `json:"networkAccess"`
+	ExcludeTmpdirEnvVar *bool    `json:"excludeTmpdirEnvVar"`
+	ExcludeSlashTmp     *bool    `json:"excludeSlashTmp"`
+}
+
+func (s sandboxPolicy) workspaceOnly(cwd string) bool {
+	if s.Type != "workspaceWrite" || s.NetworkAccess == nil || *s.NetworkAccess ||
+		!requiredFlag(s.ExcludeTmpdirEnvVar, true) || !requiredFlag(s.ExcludeSlashTmp, true) ||
+		s.WritableRoots == nil || len(s.WritableRoots) > 1 {
+		return false
+	}
+	// workspaceWrite grants the thread cwd implicitly. The wire list contains
+	// explicit roots, so an empty list already denotes the verified workspace.
+	if len(s.WritableRoots) == 0 {
+		return true
+	}
+	root := s.WritableRoots[0]
+	resolved, err := pathsecurity.ResolveExisting(root)
+	return err == nil && samePath(root, cwd) && samePath(resolved, cwd)
 }
 
 func (t *transport) bindThread(ctx context.Context, ref, cwd, model string, onNotification func(rpcMessage) error) (string, error) {
 	method := "thread/start"
 	params := map[string]any{
-		"cwd": cwd, "model": model, "sandbox": sandboxMode,
+		"sandbox":        sandboxMode,
 		"approvalPolicy": approvalPolicy, "approvalsReviewer": approvalsReviewer,
 	}
-	if ref != "" {
+	if ref == "" {
+		params["cwd"], params["model"] = cwd, model
+	} else {
 		method = "thread/resume"
-		// The persisted model and working directory must survive resume.
-		params = map[string]any{"threadId": ref, "excludeTurns": true}
+		// Verify the persisted model and cwd. Reapply the sandbox and
+		// approval policy for the resumed thread.
+		params["threadId"], params["excludeTurns"] = ref, true
 	}
-	raw, err := t.call(ctx, method, params, onNotification)
+	raw, err := t.call(ctx, method, params, onNotification, nil)
 	if err != nil {
 		return "", err
 	}
@@ -328,7 +373,7 @@ func (t *transport) bindThread(ctx context.Context, ref, cwd, model string, onNo
 	if !ValidThreadID(thread.ID) || (ref != "" && thread.ID != ref) || thread.Parent != "" ||
 		thread.Ephemeral == nil || *thread.Ephemeral || !samePath(reply.Cwd, cwd) || !samePath(thread.Cwd, cwd) ||
 		reply.Model != model || (thread.Model != "" && thread.Model != model) ||
-		reply.ApprovalPolicy != approvalPolicy || reply.ApprovalsReviewer != approvalsReviewer || reply.Sandbox.Type != "workspaceWrite" {
+		reply.ApprovalPolicy != approvalPolicy || reply.ApprovalsReviewer != approvalsReviewer || !reply.Sandbox.workspaceOnly(cwd) {
 		return "", fmt.Errorf("Codex %s returned an incompatible thread binding", method)
 	}
 	return thread.ID, nil
@@ -339,15 +384,17 @@ func samePath(reported, expected string) bool {
 }
 
 type Handle struct {
-	rpc       *transport
-	ref       string
-	rules     driver.RuleBundle
-	resuming  bool
-	usageBase tokenCounts
-	ran       atomic.Bool
-	active    atomic.Pointer[string]
-	stop      sync.Once
-	reclaimed atomic.Pointer[proctree.Termination]
+	rpc        *transport
+	ref        string
+	workspace  string
+	permission driver.Permission
+	rules      driver.RuleBundle
+	resuming   bool
+	usageBase  tokenCounts
+	ran        atomic.Bool
+	active     atomic.Pointer[string]
+	stop       sync.Once
+	reclaimed  atomic.Pointer[proctree.Termination]
 }
 
 func (h *Handle) Ref() string { return h.ref }

@@ -3,6 +3,7 @@ package codex
 import (
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"unicode/utf8"
 
@@ -11,18 +12,23 @@ import (
 )
 
 type itemNotice struct {
-	ID      string   `json:"id"`
-	Type    string   `json:"type"`
-	Text    string   `json:"text"`
-	Summary []string `json:"summary"`
-	Status  string   `json:"status"`
+	ID        string            `json:"id"`
+	Type      string            `json:"type"`
+	Text      string            `json:"text"`
+	Summary   []string          `json:"summary"`
+	Status    string            `json:"status"`
+	Source    string            `json:"source"`
+	Cwd       string            `json:"cwd"`
+	Process   string            `json:"processId"`
+	Changes   []fileChange      `json:"changes"`
+	Questions []json.RawMessage `json:"questions"`
+	mcpTarget
 }
 
 type turnNotice struct {
 	turnRef
 	ItemID       string      `json:"itemId"`
 	Delta        string      `json:"delta"`
-	Message      string      `json:"message"`
 	SummaryIndex int         `json:"summaryIndex"`
 	Item         itemNotice  `json:"item"`
 	TokenUsage   *tokenUsage `json:"tokenUsage"`
@@ -31,9 +37,16 @@ type turnNotice struct {
 
 type projectedItem struct {
 	kind     string
+	started  bool
 	finished bool
+	silent   bool
+	terminal commandTarget
+	changes  []fileChange
+	mcp      mcpTarget
 	parts    map[int]*strings.Builder
 }
+
+type commandTarget struct{ cwd, processID string }
 
 func (p *turnProjection) project(message rpcMessage) (bool, error) {
 	if !projectedMethod(message.Method) {
@@ -80,11 +93,11 @@ func (p *turnProjection) project(message rpcMessage) (bool, error) {
 	case "item/reasoning/summaryTextDelta":
 		return false, p.delta(n.ItemID, "reasoning", n.SummaryIndex, n.Delta)
 	case "item/commandExecution/outputDelta":
-		return false, p.progress(n.ItemID, "commandExecution", n.Delta)
+		return false, p.progress(n.ItemID, "commandExecution")
 	case "item/fileChange/outputDelta":
-		return false, p.progress(n.ItemID, "fileChange", n.Delta)
+		return false, p.progress(n.ItemID, "fileChange")
 	case "item/mcpToolCall/progress":
-		return false, p.progress(n.ItemID, "mcpToolCall", n.Message)
+		return false, p.progress(n.ItemID, "mcpToolCall")
 	case "thread/tokenUsage/updated":
 		return false, p.usage(n.TokenUsage)
 	}
@@ -130,12 +143,20 @@ func (p *turnProjection) lifecycle(n itemNotice, done bool) error {
 		return nil
 	}
 	item, err := p.item(n.ID, n.Type)
-	if err != nil || !done || item.finished {
+	if err != nil || item.finished {
 		return err
+	}
+	if n.Type == "agentMessage" && len(n.Questions) != 0 {
+		item.silent = true
+	}
+	if !done {
+		return item.bindTargets(n)
 	}
 	switch n.Type {
 	case "agentMessage":
-		err = p.finishText(item, 0, n.Text)
+		if !item.silent {
+			err = p.finishText(item, 0, n.Text)
+		}
 	case "reasoning":
 		for index, text := range n.Summary {
 			if err := p.finishText(item, index, text); err != nil {
@@ -154,10 +175,38 @@ func (p *turnProjection) lifecycle(n itemNotice, done bool) error {
 	return err
 }
 
-func (p *turnProjection) progress(id, kind, text string) error {
+func (item *projectedItem) bindTargets(n itemNotice) error {
+	switch n.Type {
+	case "commandExecution":
+		target := commandTarget{cwd: n.Cwd}
+		if n.Source == "unifiedExecStartup" {
+			target.processID = n.Process
+		}
+		if item.started && item.terminal != target &&
+			(item.terminal.cwd != target.cwd || item.terminal.processID != "" || target.processID == "") {
+			return errors.New("Codex command item changed its terminal target")
+		}
+		item.terminal = target
+	case "fileChange":
+		if item.started && !reflect.DeepEqual(item.changes, n.Changes) {
+			return errors.New("Codex file item changed its approval targets")
+		}
+		item.changes = n.Changes
+	case "mcpToolCall":
+		if item.started && item.mcp != n.mcpTarget {
+			return errors.New("Codex MCP item changed its approval target")
+		}
+		item.mcp = n.mcpTarget
+	}
+	item.started = true
+	return nil
+}
+
+func (p *turnProjection) progress(id, kind string) error {
 	item, err := p.item(id, kind)
 	if err == nil && !item.finished {
-		p.emitText("tool_progress", toolName(kind), text)
+		// Tool output may echo command arguments, patches or credentials.
+		p.emit(driver.Event{Type: "tool_progress", Tool: toolName(kind)})
 	}
 	return err
 }
@@ -167,7 +216,7 @@ func (p *turnProjection) delta(id, kind string, index int, delta string) error {
 		return errors.New("invalid Codex reasoning summary index")
 	}
 	item, err := p.item(id, kind)
-	if err != nil || item.finished || delta == "" {
+	if err != nil || item.finished || item.silent || delta == "" {
 		return err
 	}
 	if item.parts == nil {

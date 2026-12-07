@@ -19,8 +19,9 @@ import (
 )
 
 const (
-	maxRPCLine = 1 << 20
-	replyWait  = 75 * time.Millisecond
+	maxRPCLine        = 1 << 20
+	replyWait         = 75 * time.Millisecond
+	turnTeardownGrace = 3 * time.Second
 )
 
 type rpcMessage struct {
@@ -42,20 +43,59 @@ type rpcRead struct {
 	err     error
 }
 
+const (
+	writeReady = iota
+	writeSending
+	writeWithdrawn
+)
+
+type pipeWrite struct {
+	state  atomic.Uint32
+	done   atomic.Bool
+	result chan error
+}
+
+// Use a typed key to compare IDs but retain the original JSON in the reply.
+type rpcID struct {
+	integer int64
+	text    string
+	quoted  bool
+}
+
+func parseRPCID(raw json.RawMessage) (rpcID, bool) {
+	var key rpcID
+	if len(raw) == 0 || string(raw) == "null" {
+		return key, false
+	}
+	if raw[0] == '"' {
+		key.quoted = true
+		err := json.Unmarshal(raw, &key.text)
+		return key, err == nil
+	}
+	err := json.Unmarshal(raw, &key.integer)
+	return key, err == nil
+}
+
+func (m rpcMessage) serverRequest() bool { return m.Method != "" && m.ID != nil }
+
+var errAppServerExit = errors.New("unexpected EOF or exit from Codex app-server")
+
 type transport struct {
-	process   *proctree.InteractiveProcess
-	incoming  chan rpcRead
-	writeSlot chan struct{}
-	nextID    atomic.Int64
-	draining  chan struct{}
-	drainOnce sync.Once
-	reapOnce  sync.Once
-	reaped    proctree.Termination
-	stdoutEnd chan struct{}
-	stderrEnd chan struct{}
-	stdoutErr error                     // published by stdoutEnd
-	stderrErr error                     // published by stderrEnd
-	failTurn  func(driver.Cancellation) // owned by the RPC reader during RunTurn
+	process         *proctree.InteractiveProcess
+	incoming        chan rpcRead
+	writeSlot       chan struct{}
+	nextID          atomic.Int64
+	draining        chan struct{}
+	drainOnce       sync.Once
+	reapOnce        sync.Once
+	reaped          proctree.Termination
+	stdoutEnd       chan struct{}
+	stderrEnd       chan struct{}
+	stdoutErr       error                     // published by stdoutEnd
+	stderrErr       error                     // published by stderrEnd
+	failTurn        func(driver.Cancellation) // owned by the RPC reader during RunTurn
+	exitAt          atomic.Pointer[time.Time]
+	stopExitCleanup atomic.Pointer[context.CancelFunc]
 }
 
 func openTransport(cmd *exec.Cmd) (*transport, error) {
@@ -64,7 +104,7 @@ func openTransport(cmd *exec.Cmd) (*transport, error) {
 		return nil, errors.New("could not start managed Codex app-server")
 	}
 	t := &transport{
-		process: process, incoming: make(chan rpcRead), writeSlot: make(chan struct{}, 1),
+		process: process, incoming: make(chan rpcRead, 1), writeSlot: make(chan struct{}, 1),
 		draining: make(chan struct{}), stdoutEnd: make(chan struct{}), stderrEnd: make(chan struct{}),
 	}
 	go t.readStdout()
@@ -75,6 +115,28 @@ func openTransport(cmd *exec.Cmd) (*transport, error) {
 		}
 	}()
 	return t, nil
+}
+
+func (t *transport) exitTime() time.Time {
+	now := time.Now()
+	t.exitAt.CompareAndSwap(nil, &now)
+	return *t.exitAt.Load()
+}
+
+func (t *transport) exitFailure() error {
+	return driver.Cancellation{At: t.exitTime(), Cause: errAppServerExit}
+}
+
+func (t *transport) bindTurnCleanup(ctx context.Context) {
+	// The process may begin reclaiming its descendants as soon as its root
+	// exits. Use the same cutoff the turn reader will report to Core. Work
+	// cancellation is handled by the turn reader so interrupt comes first.
+	passive := context.WithoutCancel(ctx)
+	t.process.ShutdownOnCancel(proctree.WithTeardownContextSource(passive, func() context.Context {
+		cleanup, stop := proctree.TeardownContext(ctx, t.exitTime().Add(turnTeardownGrace))
+		t.stopExitCleanup.Store(&stop)
+		return cleanup
+	}))
 }
 
 func (t *transport) readStdout() {
@@ -99,6 +161,7 @@ func (t *transport) readStdout() {
 		case errors.Is(err, bufio.ErrBufferFull):
 			read.err = errors.New("Codex protocol line exceeds 1 MiB")
 		case err == io.EOF && len(line) == 0:
+			t.exitTime()
 			return
 		case err == io.EOF:
 			read.err = errors.New("truncated Codex protocol line at EOF")
@@ -124,10 +187,8 @@ func (t *transport) readStdout() {
 }
 
 func (m rpcMessage) valid() bool {
-	if len(m.ID) != 0 {
-		var numeric int64
-		var text string
-		if string(m.ID) == "null" || (json.Unmarshal(m.ID, &numeric) != nil && json.Unmarshal(m.ID, &text) != nil) {
+	if m.ID != nil {
+		if _, ok := parseRPCID(m.ID); !ok {
 			return false
 		}
 	}
@@ -138,72 +199,108 @@ func (m rpcMessage) valid() bool {
 }
 
 func (t *transport) send(ctx context.Context, message any, try bool) error {
-	line, err := json.Marshal(message)
+	write, err := t.beginSend(ctx, message, try)
 	if err != nil {
-		return errors.New("encode Codex RPC message")
-	}
-	if len(line)+1 > maxRPCLine {
-		return errors.New("Codex request exceeds the 1 MiB protocol line limit")
-	}
-	if try {
-		select {
-		case t.writeSlot <- struct{}{}:
-		default:
-			return errors.New("Codex stdin has a write in progress")
-		}
-	} else {
-		select {
-		case t.writeSlot <- struct{}{}:
-		case <-ctx.Done():
-			return context.Cause(ctx)
-		case <-t.draining:
-			return errors.New("Codex transport is closing")
-		}
-	}
-	if err := context.Cause(ctx); err != nil {
-		<-t.writeSlot
 		return err
 	}
-	result := make(chan error, 1)
-	go func() {
-		_, err := t.process.Stdin.Write(append(line, '\n'))
-		<-t.writeSlot
-		result <- err
-	}()
 	select {
-	case err := <-result:
-		if err != nil {
-			return errors.New("write Codex stdin: pipe error")
-		}
-		return nil
+	case err := <-write.result:
+		return err
 	case <-ctx.Done():
 		return context.Cause(ctx)
+	case <-t.process.Done():
+		return t.exitFailure()
 	case <-t.draining:
 		return errors.New("Codex transport is closing")
 	}
 }
 
-func (t *transport) next(ctx context.Context) (rpcMessage, error) {
+func workError(ctx context.Context) error {
 	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return driver.Cancellation{At: deadline, Cause: context.DeadlineExceeded}
+	}
+	return nil
+}
+
+func (t *transport) beginSend(ctx context.Context, message any, try bool) (*pipeWrite, error) {
+	line, err := json.Marshal(message)
+	if err != nil {
+		return nil, errors.New("encode Codex RPC message")
+	}
+	if len(line)+1 > maxRPCLine {
+		return nil, errors.New("Codex request exceeds the 1 MiB protocol line limit")
+	}
+	if try {
+		select {
+		case t.writeSlot <- struct{}{}:
+		default:
+			return nil, errors.New("Codex stdin has a write in progress")
+		}
+	} else {
+		select {
+		case t.writeSlot <- struct{}{}:
+		case <-ctx.Done():
+			return nil, context.Cause(ctx)
+		case <-t.draining:
+			return nil, errors.New("Codex transport is closing")
+		}
+	}
+	write := &pipeWrite{result: make(chan error, 1)}
+	go func() {
+		err := workError(ctx)
+		if err == nil {
+			select {
+			case <-t.process.Done():
+				err = t.exitFailure()
+			case <-t.draining:
+				err = errors.New("Codex transport is closing")
+			default:
+				if !write.state.CompareAndSwap(writeReady, writeSending) {
+					err = errors.New("Codex server response was withdrawn before writing")
+				} else if n, writeErr := t.process.Stdin.Write(append(line, '\n')); writeErr != nil || n != len(line)+1 {
+					err = errors.New("write Codex stdin: pipe error")
+				}
+			}
+		}
+		write.done.Store(true)
+		write.result <- err
+		<-t.writeSlot
+	}()
+	return write, nil
+}
+
+func (t *transport) next(ctx context.Context) (rpcMessage, error) {
+	if err := workError(ctx); err != nil {
 		return rpcMessage{}, err
+	}
+	select {
+	case read, ok := <-t.incoming:
+		return t.received(read, ok)
+	default:
 	}
 	select {
 	case <-ctx.Done():
 		return rpcMessage{}, context.Cause(ctx)
 	case <-t.draining:
 		return rpcMessage{}, errors.New("Codex transport is closing")
+	case <-t.process.Done():
+		return rpcMessage{}, t.exitFailure()
 	case read, ok := <-t.incoming:
-		if !ok {
-			return rpcMessage{}, errors.New("unexpected EOF from Codex app-server")
-		}
-		if read.message.Method != "" && read.message.ID != nil {
-			return rpcMessage{}, t.rejectRequest(ctx, read.message)
-		}
-		return read.message, read.err
+		return t.received(read, ok)
 	}
 }
 
-func (t *transport) call(ctx context.Context, method string, params any, onNotification func(rpcMessage) error) (json.RawMessage, error) {
+func (t *transport) received(read rpcRead, ok bool) (rpcMessage, error) {
+	if !ok {
+		return rpcMessage{}, t.exitFailure()
+	}
+	return read.message, read.err
+}
+
+func (t *transport) call(ctx context.Context, method string, params any, onNotification func(rpcMessage) error, onRequest func(rpcMessage) error) (json.RawMessage, error) {
 	id := t.nextID.Add(1)
 	if err := t.send(ctx, rpcRequest{ID: id, Method: method, Params: params}, false); err != nil {
 		return nil, fmt.Errorf("Codex %s: %w", method, err)
@@ -213,6 +310,15 @@ func (t *transport) call(ctx context.Context, method string, params any, onNotif
 		message, err := t.next(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("Codex %s: %w", method, err)
+		}
+		if message.serverRequest() {
+			if onRequest == nil {
+				return nil, fmt.Errorf("Codex %s: %w", method, t.rejectRequest(ctx, message, nil))
+			}
+			if err := onRequest(message); err != nil {
+				return nil, err
+			}
+			continue
 		}
 		if message.Method != "" {
 			if onNotification != nil {
@@ -231,22 +337,52 @@ func (t *transport) call(ctx context.Context, method string, params any, onNotif
 	}
 }
 
-func (t *transport) rejectRequest(ctx context.Context, message rpcMessage) error {
+func (t *transport) sealTurn(ctx context.Context, reason error) error {
+	var signal driver.Cancellation
+	if !errors.As(reason, &signal) {
+		if cause := context.Cause(ctx); cause != nil {
+			return cause
+		}
+		signal = driver.Cancellation{At: time.Now(), Cause: reason}
+		reason = signal
+	}
+	if t.failTurn != nil && context.Cause(ctx) == nil {
+		t.failTurn(signal)
+	}
+	return reason
+}
+
+func (t *transport) rejectRequest(ctx context.Context, message rpcMessage, reason error) error {
 	reply := rpcMessage{ID: message.ID}
-	var reason error
+	reply.Error = json.RawMessage(`{"code":-32602,"message":"Invalid server request"}`)
+	var defaultReason error
 	switch message.Method {
-	case "item/commandExecution/requestApproval":
+	case commandApproval:
+		var params commandRequest
+		if json.Unmarshal(message.Params, &params) == nil && params.allows("decline") {
+			reply.Result = json.RawMessage(`{"decision":"decline"}`)
+		}
+		defaultReason = errors.New("Codex sent an invalid command approval request")
+	case fileApproval:
 		reply.Result = json.RawMessage(`{"decision":"decline"}`)
-		reason = errors.New("Codex requested command approval")
-	case "item/fileChange/requestApproval":
-		reply.Result = json.RawMessage(`{"decision":"decline"}`)
-		reason = errors.New("Codex requested file approval")
-	case "item/permissions/requestApproval":
-		reply.Result = json.RawMessage(`{"permissions":{},"scope":"turn"}`)
-		reason = errors.New("Codex requested additional permissions")
+		defaultReason = errors.New("Codex sent an invalid file approval request")
+	case mcpApproval:
+		reply.Result = declineMCPElicitation
+		defaultReason = errMCPApproval
+	case userInput:
+		defaultReason = errors.New("Codex sent an invalid user input request")
+	case permissionApproval:
+		reply.Result = emptyPermissionGrant
+		defaultReason = errors.New("Codex requested additional permissions outside a confirmed turn")
 	default:
 		reply.Error = json.RawMessage(`{"code":-32601,"message":"Unsupported server request"}`)
-		reason = errors.New("Codex sent an unsupported server request")
+		defaultReason = errors.New("Codex sent an unsupported server request")
+	}
+	if reply.Result != nil {
+		reply.Error = nil
+	}
+	if reason == nil {
+		reason = defaultReason
 	}
 	at := time.Now()
 	var write context.Context
@@ -254,19 +390,22 @@ func (t *transport) rejectRequest(ctx context.Context, message rpcMessage) error
 	if t.failTurn != nil {
 		// Fix the failure before the peer can observe the reply. The reply
 		// uses the cleanup context because marking failure cancels work.
-		t.failTurn(driver.Cancellation{At: at, Cause: reason})
+		reason = t.sealTurn(ctx, driver.Cancellation{At: at, Cause: reason})
 		write, cancel = proctree.TeardownContext(ctx, at.Add(replyWait))
 	} else {
 		write, cancel = context.WithDeadline(ctx, at.Add(replyWait))
 	}
 	defer cancel()
-	return errors.Join(reason, t.send(write, reply, true))
+	return errors.Join(reason, t.send(write, reply, false))
 }
 
 func (t *transport) shutdown(cleanup context.Context) proctree.Termination {
 	t.drainOnce.Do(func() { close(t.draining) })
 	result := t.process.ShutdownContext(cleanup)
 	t.reapOnce.Do(func() {
+		if stop := t.stopExitCleanup.Load(); stop != nil {
+			defer (*stop)()
+		}
 		t.reaped = result
 		if errors.Is(result.Err, context.DeadlineExceeded) {
 			return
@@ -280,6 +419,14 @@ func (t *transport) shutdown(cleanup context.Context) proctree.Termination {
 				t.reaped.Err = errors.Join(result.Err, fmt.Errorf("finish Codex output drainage: %w", context.Cause(cleanup)))
 				return
 			}
+		}
+		// A canceled sender can return while its system write is unwinding.
+		select {
+		case t.writeSlot <- struct{}{}:
+			<-t.writeSlot
+		case <-cleanup.Done():
+			t.reaped.Err = errors.Join(result.Err, fmt.Errorf("finish Codex stdin write: %w", context.Cause(cleanup)))
+			return
 		}
 		t.reaped.Err = errors.Join(result.Err, t.stdoutErr, t.stderrErr)
 	})
