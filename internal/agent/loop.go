@@ -142,6 +142,13 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 	if input == "" {
 		return "", errMessageRequired
 	}
+	firstHandoff := options.Handoff != nil
+	if firstHandoff {
+		if s.ParentID != "" || options.HandoffApplied == nil || options.Handoff.Bytes() == 0 {
+			return "", driver.InvalidHandoff
+		}
+		input = options.Handoff.UserMessage(input)
+	}
 	if err := e.recoverToolResults(ctx, s, token); err != nil {
 		return "", err
 	}
@@ -220,12 +227,15 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 		}
 		messages, historyStart := appendHistory(system, s, records, b.config)
 		window := e.messageBudget(inputWindow, key, toolTokens)
+		if firstHandoff && window.Known && contextpack.EstimateMessages(messages) > window.Tokens {
+			return last, driver.HandoffContextOverflow
+		}
 		if window.Known && window.Tokens == 0 {
 			return last, errors.New("output limit and tool definitions leave no input budget in the model context window")
 		}
 		// Compute floor(3*B/4) without overflowing a large window.
 		threshold := window.Tokens/4*3 + window.Tokens%4*3/4
-		if window.Known && !retryingOverflow && e.Config.CompactionEnabled() && contextpack.EstimateMessages(messages) > threshold {
+		if !firstHandoff && window.Known && !retryingOverflow && e.Config.CompactionEnabled() && contextpack.EstimateMessages(messages) > threshold {
 			changed, compactErr := e.compactWithTail(ctx, &s, token, records, b, window.Tokens/3, "", options, budget)
 			if runExpired(ctx) {
 				return last, compactErr
@@ -262,9 +272,17 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 			}
 			confirmRules = nil
 		}
+		if firstHandoff {
+			if err := runExpiry(ctx); err != nil {
+				return last, err
+			}
+			if err := options.HandoffApplied(options.Handoff.SHA256()); err != nil {
+				return last, err
+			}
+		}
 		response, partial, streamErr := e.stream(ctx, b, request, options)
 		if streamErr != nil {
-			if partial.Content == "" && partial.Thinking == "" && !overflowAttempted && e.Config.CompactionEnabled() && providerapi.IsContextOverflow(streamErr) && !runExpired(ctx) {
+			if !firstHandoff && partial.Content == "" && partial.Thinking == "" && !overflowAttempted && e.Config.CompactionEnabled() && providerapi.IsContextOverflow(streamErr) && !runExpired(ctx) {
 				overflowAttempted = true
 				tailBudget := compactionTailBudget(window, records)
 				changed, ce := e.compactWithTail(ctx, &s, token, records, b, tailBudget, "", options, budget)
@@ -290,6 +308,7 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 			}
 			return partial.Content, streamErr
 		}
+		firstHandoff = false
 		assistant := providerapi.Message{Role: providerapi.RoleAssistant, Content: response.Content, Thinking: response.Thinking}
 		var terminalErr error
 		switch response.Outcome {

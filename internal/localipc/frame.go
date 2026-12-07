@@ -188,9 +188,18 @@ func checkRequestParams(method string, params any) error {
 	switch method {
 	case methodPing:
 		return checkTypedRequestParams(params, func(Empty) error { return nil })
-	case methodStatus, methodCancelRun:
+	case methodStatus, methodCancelRun, GetTurnHandoff:
 		return checkTypedRequestParams(params, func(p RunParams) error {
 			return checkFrameStrings(p.TreeID, p.RunID)
+		})
+	case PrepareHandoff:
+		return checkTypedRequestParams(params, func(p PrepareHandoffParams) error {
+			for _, value := range []*string{p.Provider, p.Mode, p.Body} {
+				if value != nil && !utf8.ValidString(*value) {
+					return errFrameUTF8
+				}
+			}
+			return checkFrameStrings(p.Workspace, p.TreeID, p.Driver, p.Model)
 		})
 	case TurnRules:
 		return checkTypedRequestParams(params, func(p TurnRulesParams) error {
@@ -214,6 +223,11 @@ func checkRequestParams(method string, params any) error {
 			for _, value := range []*string{p.SessionID, p.Driver, p.Provider, p.Model, p.Mode, p.Role} {
 				if value != nil && !utf8.ValidString(*value) {
 					return errFrameUTF8
+				}
+			}
+			if p.Handoff != nil {
+				if err := checkFrameStrings(p.Handoff.Body, p.Handoff.ConfirmationSHA256); err != nil {
+					return err
 				}
 			}
 			return checkFrameStrings(p.Workspace, p.Input)
@@ -304,6 +318,27 @@ func checkResultValue(value any) error {
 		if v != nil {
 			return checkResultValue(*v)
 		}
+	case PrepareHandoffResult:
+		if err := checkHandoffMetadata(v.HandoffMetadata); err != nil {
+			return err
+		}
+		return checkFrameStrings(v.Body)
+	case *PrepareHandoffResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case TurnHandoffResult:
+		if v.Handoff == nil {
+			return nil
+		}
+		if err := checkHandoffMetadata(v.Handoff.HandoffMetadata); err != nil {
+			return err
+		}
+		return checkHandoffSelection(v.Handoff.Effective.Selection)
+	case *TurnHandoffResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
 	default:
 		return fmt.Errorf("localipc: unsupported result value type %T", value)
 	}
@@ -343,7 +378,7 @@ func decodeServerFrame(payload []byte) (Frame, error) {
 	return decodeWireFrame(payload, true)
 }
 
-func decodeWireFrame(payload []byte, deferInteractionParams bool) (Frame, error) {
+func decodeWireFrame(payload []byte, deferGatedParams bool) (Frame, error) {
 	if err := validatePayload(payload); err != nil {
 		return nil, err
 	}
@@ -361,7 +396,7 @@ func decodeWireFrame(payload []byte, deferInteractionParams bool) (Frame, error)
 	case "hello_ack":
 		return decodeHelloAck(fields)
 	case "request":
-		return decodeRequest(fields, deferInteractionParams)
+		return decodeRequest(fields, deferGatedParams)
 	case "result":
 		return decodeResult(fields)
 	case "error":

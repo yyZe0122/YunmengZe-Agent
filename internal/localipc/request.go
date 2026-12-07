@@ -37,7 +37,8 @@ type Request struct {
 }
 
 // For encoding, Result.Value accepts Empty, StatusResult, StartTurnResult,
-// SubscribeResult, TurnRulesResult, InteractionResult or non-nil pointers.
+// SubscribeResult, TurnRulesResult, InteractionResult, PrepareHandoffResult,
+// TurnHandoffResult or non-nil pointers.
 type Result struct {
 	RequestID string `json:"request_id"`
 	Value     any    `json:"value"`
@@ -64,22 +65,23 @@ func (e Error) Error() string {
 // return fields.
 type Empty struct{}
 
-// RunParams is used by status and cancel_run.
+// RunParams identifies a run within its tree.
 type RunParams struct {
 	TreeID string `json:"tree_id"`
 	RunID  string `json:"run_id"`
 }
 
 type StartTurnParams struct {
-	Workspace string  `json:"workspace"`
-	Input     string  `json:"input"`
-	SessionID *string `json:"session_id,omitempty"`
-	Driver    *string `json:"driver,omitempty"`
-	Provider  *string `json:"provider,omitempty"`
-	Model     *string `json:"model,omitempty"`
-	Mode      *string `json:"mode,omitempty"`
-	Role      *string `json:"role,omitempty"`
-	TimeoutMS *int    `json:"timeout_ms,omitempty"`
+	Workspace string               `json:"workspace"`
+	Input     string               `json:"input"`
+	SessionID *string              `json:"session_id,omitempty"`
+	Driver    *string              `json:"driver,omitempty"`
+	Provider  *string              `json:"provider,omitempty"`
+	Model     *string              `json:"model,omitempty"`
+	Mode      *string              `json:"mode,omitempty"`
+	Role      *string              `json:"role,omitempty"`
+	TimeoutMS *int                 `json:"timeout_ms,omitempty"`
+	Handoff   *HandoffConfirmation `json:"handoff,omitempty"`
 }
 
 func (p StartTurnParams) hasSelection() bool {
@@ -153,7 +155,7 @@ type DetailedError interface {
 	CommandDetail() string
 }
 
-func decodeRequest(o object, deferInteractionParams bool) (Frame, error) {
+func decodeRequest(o object, deferGatedParams bool) (Frame, error) {
 	var req Request
 	var raw json.RawMessage
 	if err := o.decode(map[string]any{
@@ -172,7 +174,8 @@ func decodeRequest(o object, deferInteractionParams bool) (Frame, error) {
 	if err != nil {
 		return nil, err
 	}
-	if deferInteractionParams && interactionMethod(req.Method) {
+	if deferGatedParams && (interactionMethod(req.Method) || handoffQuery(req.Method) ||
+		req.Method == methodStartTurn && params["handoff"] != nil) {
 		req.Params = params
 		return req, nil
 	}
@@ -187,21 +190,27 @@ func decodeParams(method string, o object, raw json.RawMessage) (any, error) {
 	switch method {
 	case methodPing:
 		return Empty{}, o.decode(nil, nil)
-	case methodStatus, methodCancelRun:
+	case methodStatus, methodCancelRun, GetTurnHandoff:
 		var p RunParams
 		err := o.decode(map[string]any{"tree_id": &p.TreeID, "run_id": &p.RunID}, nil)
 		if err != nil {
 			return nil, err
 		}
+		if method == GetTurnHandoff && !hexIDPattern.MatchString(p.RunID) {
+			return nil, errors.New("localipc: invalid run_id")
+		}
 		return p, checkTreeID(p.TreeID)
 	case TurnRules, GetInteraction:
 		return o, nil
+	case PrepareHandoff:
+		return decodePrepareHandoff(o)
 	case methodStartTurn:
 		var p StartTurnParams
 		err := o.decode(map[string]any{"workspace": &p.Workspace, "input": &p.Input},
 			map[string]any{
 				"session_id": &p.SessionID, "driver": &p.Driver, "provider": &p.Provider,
 				"model": &p.Model, "mode": &p.Mode, "role": &p.Role, "timeout_ms": &p.TimeoutMS,
+				"handoff": &p.Handoff,
 			})
 		if err != nil {
 			return nil, err
@@ -219,7 +228,7 @@ func decodeParams(method string, o object, raw json.RawMessage) (any, error) {
 	case methodQuestion:
 		var p QuestionParams
 		err := o.decode(map[string]any{
-			"tree_id": &p.TreeID, "task_id": &p.TaskID, "question_id": &p.QuestionID, "answer": (*answerText)(&p.Answer),
+			"tree_id": &p.TreeID, "task_id": &p.TaskID, "question_id": &p.QuestionID, "answer": (*unicodeText)(&p.Answer),
 		}, nil)
 		if err != nil {
 			return nil, err
@@ -305,6 +314,17 @@ func decodeResult(o object) (Frame, error) {
 		var detail InteractionResult
 		err = value.decode(map[string]any{"interaction": &detail.Interaction}, nil)
 		result.Value = detail
+	case value["source"] != nil:
+		result.Value, err = decodePreparedHandoff(value)
+	case value["handoff"] != nil:
+		var handoff TurnHandoffResult
+		if string(value["handoff"]) == "null" {
+			delete(value, "handoff")
+			err = value.decode(nil, nil)
+		} else {
+			err = value.decode(map[string]any{"handoff": &handoff.Handoff}, nil)
+		}
+		result.Value = handoff
 	case value["state"] != nil:
 		var status StatusResult
 		err = value.decode(map[string]any{"state": &status.State}, nil)

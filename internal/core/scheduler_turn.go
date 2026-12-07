@@ -11,7 +11,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 )
 
-func (c *Core) startScheduled(r *turn, seq int64, at time.Time, budget budgetRecord, handle driver.Handle, input, driverID string) {
+func (c *Core) startScheduled(r *turn, seq int64, at time.Time, budget budgetRecord, handle driver.Handle, input, driverID string, handoff *driver.Handoff) {
 	ready := make(chan struct{})
 	c.mu.Lock()
 	r.calls = make(map[string]*scheduledCall)
@@ -25,10 +25,10 @@ func (c *Core) startScheduled(r *turn, seq int64, at time.Time, budget budgetRec
 		c.grantSlotsLocked()
 	}
 	c.mu.Unlock()
-	go c.runScheduledRoot(root, ready, handle, input, driverID)
+	go c.runScheduledRoot(root, ready, handle, input, driverID, handoff)
 }
 
-func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, handle driver.Handle, input, driverID string) {
+func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, handle driver.Handle, input, driverID string, handoff *driver.Handoff) {
 	defer c.endActivity()
 	r, t := root.run, root.run.tree
 	var runErr error
@@ -36,8 +36,12 @@ func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, hand
 		runErr = c.markRunning(root)
 		if runErr == nil && c.canExecute(root) {
 			opts := c.turnOptions(root)
-			if driverID == driver.NativeID || driverID == codex.ID {
+			if driverID == driver.NativeID || driverID == codex.ID || handoff != nil {
 				opts.RulesApplied = c.ruleReceipt(root, root.ref.Seq)
+			}
+			if handoff != nil {
+				opts.Handoff = handoff
+				opts.HandoffApplied = c.handoffReceipt(root, handle.Ref())
 			}
 			_, runErr = handle.RunTurn(root.ctx, input, opts)
 		}
@@ -59,6 +63,9 @@ func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, hand
 		}
 		finish.Error = boundedTurnError(runErr)
 	}
+	if handoff != nil {
+		finish.Error = handoffFinishError(runErr)
+	}
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -67,6 +74,10 @@ func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, hand
 	if t.problem == nil {
 		if state == completed && t.state.calls[root.ref.TaskID].state != running {
 			state = failed
+		}
+		if state == completed && !t.state.handoffReady() {
+			state = failed
+			finish.Error = string(driver.HandoffUnconfirmed)
 		}
 		finish.State = state
 		err := c.commitWithConfirmation(root.cleanup, root.cleanup, t, runFinished, finish)
@@ -88,6 +99,34 @@ func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, hand
 }
 
 const maxTurnErrorBytes = 1024
+
+const handoffTurnFailed = "handoff_turn_failed"
+
+func handoffFinishError(err error) string {
+	switch {
+	case errors.Is(err, driver.HandoffUnconfirmed):
+		return string(driver.HandoffUnconfirmed)
+	case errors.Is(err, driver.HandoffContextOverflow):
+		return string(driver.HandoffContextOverflow)
+	case err == nil, errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return ""
+	default:
+		return handoffTurnFailed
+	}
+}
+
+func validHandoffFinishError(state, detail string, applied bool) bool {
+	switch detail {
+	case "":
+		return true
+	case string(driver.HandoffContextOverflow), string(driver.HandoffUnconfirmed):
+		return state != completed && !applied
+	case handoffTurnFailed:
+		return state != completed
+	default:
+		return false
+	}
+}
 
 func boundedTurnError(err error) string {
 	if err == nil {
@@ -223,6 +262,17 @@ func (c *Core) ruleReceipt(call *scheduledCall, startSeq int64) driver.RuleRecei
 			return commandError(errStorage, err)
 		}
 		return c.commitRunning(call, rulesApplied, row)
+	}
+}
+
+func (c *Core) handoffReceipt(call *scheduledCall, backendRef string) driver.HandoffReceipt {
+	return func(sha256 string) error {
+		t, ref := call.run.tree, call.ref
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		return c.commitRunning(call, handoffApplied, handoffReceiptRecord{
+			RunID: ref.RunID, TaskID: ref.TaskID, StartSeq: ref.Seq, BackendRef: backendRef, SHA256: sha256,
+		})
 	}
 }
 

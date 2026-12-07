@@ -72,7 +72,7 @@ func (s *treeState) checkTaskCancel(row taskCancelRecord) error {
 			return errors.New("root cancellation requires the root call")
 		}
 	case cancelBackendInterrupted:
-		if call.selection.Driver != codex.ID || !call.started || !s.codexRulesReady(row.TaskID) {
+		if call.selection.Driver != codex.ID || !call.started || !s.rulesReady(row.TaskID) {
 			return errors.New("backend interruption requires a started Codex turn with confirmed rules")
 		}
 	case cancelSubtree, cancelDeadline, cancelFailure:
@@ -176,6 +176,9 @@ func (s *treeState) validTaskTerminal(id, state string) bool {
 }
 
 func (s *treeState) checkScheduledOutput(row outputRecord) error {
+	if !s.handoffReady() {
+		return errors.New("driver output requires a committed handoff receipt")
+	}
 	event := row.Event
 	id := event.TaskID
 	if id == "" {
@@ -207,7 +210,7 @@ func (s *treeState) checkScheduledOutput(row outputRecord) error {
 		switch admitted.Driver {
 		case codex.ID:
 			if !codex.ValidThreadID(actual.BackendRef) || (admitted.BackendRef != "" && admitted.BackendRef != actual.BackendRef) ||
-				s.boundToAnotherTask(id, actual) {
+				s.backendRefUsed(id, actual) {
 				return errors.New("task start has an incompatible Codex thread binding")
 			}
 			admitted.BackendRef = actual.BackendRef
@@ -227,16 +230,6 @@ func (s *treeState) checkScheduledOutput(row outputRecord) error {
 		return errors.New("question tool event contains private text")
 	}
 	return nil
-}
-
-func (s *treeState) boundToAnotherTask(id string, actual driver.Selection) bool {
-	for taskID, node := range s.nodes {
-		if taskID != id && node.selection.Driver == codex.ID && node.selection.Provider == actual.Provider &&
-			node.selection.BackendRef == actual.BackendRef {
-			return true
-		}
-	}
-	return false
 }
 
 // A terminal child advances its waiting parent in the same publication.

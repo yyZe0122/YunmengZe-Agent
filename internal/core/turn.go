@@ -43,6 +43,17 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (_ localipc.StartTurnR
 	if err := checkRootSelection(params); err != nil {
 		return noRun, selectionFailure(err)
 	}
+	var payload *driver.Handoff
+	if h := params.Handoff; h != nil {
+		if params.SessionID == nil || !h.Confirmed {
+			return noRun, selectionFailure(driver.InvalidHandoff)
+		}
+		confirmed, err := driver.NewHandoff(h.Body)
+		if err != nil {
+			return noRun, selectionFailure(err)
+		}
+		payload = &confirmed
+	}
 	path, info, id, err := resolveWorkspace(params.Workspace)
 	if err != nil {
 		return noRun, commandError(errInvalidWorkspace, err)
@@ -58,6 +69,7 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (_ localipc.StartTurnR
 		rules     rulesRecord
 		limits    treeLimits
 		budget    budgetRecord
+		handoff   *handoffRecord
 		accepted  bool
 	)
 	defer func() {
@@ -80,7 +92,7 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (_ localipc.StartTurnR
 	}()
 	fresh := params.SessionID == nil
 	if fresh {
-		choice, err := c.chooseRoot(params, path, driver.Selection{}, nil, treeLimits{})
+		choice, err := c.chooseRoot(params, path, driver.Selection{}, nil, treeLimits{}, false)
 		if err != nil {
 			return noRun, err
 		}
@@ -126,51 +138,41 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (_ localipc.StartTurnR
 	if err != nil {
 		return noRun, err
 	}
-	if !fresh {
-		limits = t.state.limits
+	var root session.Session
+	if !fresh && payload == nil {
+		state := t.state
+		limits = state.limits
 		if limits == (treeLimits{}) {
 			snapshot, err := c.loadSnapshot()
 			if err != nil {
 				return noRun, err
 			}
 			limits.MaxDepth, limits.MaxTreeNodes = snapshot.Chat.TaskLimits()
-			if err := t.state.checkTreeFit(limits); err != nil {
-				return noRun, selectionFailure(err)
+		}
+		if err := state.checkTreeFit(limits); err != nil {
+			return noRun, selectionFailure(err)
+		}
+		if previous := state.selection; previous.Driver == "" || previous.Driver == driver.NativeID {
+			w, err = c.workspace(r.workspace, info, id)
+			if errors.Is(err, errInvalidWorkspace) {
+				return noRun, errWorkspaceMismatch
+			}
+			if err != nil {
+				return noRun, err
+			}
+			root, err = c.readNativeRoot(w, nativeRootRef(treeID, previous), info, id)
+			if err != nil {
+				return noRun, err
 			}
 		}
 	}
-	var root session.Session
-	if !fresh && (t.state.selection.Driver == "" || t.state.selection.Driver == driver.NativeID) {
-		w, err = c.workspace(path, info, id)
-		if errors.Is(err, errInvalidWorkspace) {
-			return noRun, errWorkspaceMismatch
-		}
-		if err != nil {
-			return noRun, err
-		}
-		root, err = w.engine.GetSession(c.life, treeID)
-		if errors.Is(err, fs.ErrNotExist) {
-			return noRun, errNotFound
-		}
-		if err != nil {
-			return noRun, commandError(errStorage, err)
-		}
-		if root.ID != treeID || root.ParentID != "" {
-			return noRun, errUnsupportedTree
-		}
-		if !workspaceMatches(root.Workspace, info, id) {
-			return noRun, errWorkspaceMismatch
-		}
-	}
-
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	state := t.state
 	if !fresh {
 		if t.problem != nil {
 			return noRun, t.problem
 		}
-		state, err = c.syncTree(t)
+		state, err := c.syncTree(t)
 		if err != nil {
 			return noRun, err
 		}
@@ -183,25 +185,51 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (_ localipc.StartTurnR
 		if state.limits != (treeLimits{}) {
 			limits = state.limits
 		}
+		previous := state.selection
+		var choice rootChoice
+		if payload != nil {
+			if params.Handoff.BaseSeq != state.view.Seq {
+				return noRun, selectionFailure(driver.InvalidHandoff)
+			}
+			choice, err = c.chooseHandoff(state, params)
+			if err != nil {
+				return noRun, err
+			}
+			record := c.prepareHandoffRecord(state, choice.spec.Selection, *payload)
+			if record.ConfirmationSHA256 != params.Handoff.ConfirmationSHA256 {
+				return noRun, selectionFailure(driver.InvalidHandoff)
+			}
+			handoff = &record
+		} else {
+			if (previous.Driver == "" || previous.Driver == driver.NativeID) && root.ID != nativeRootRef(treeID, previous) {
+				return noRun, selectionFailure(driver.BindingMismatch)
+			}
+			if previous.Driver == "" {
+				previous, err = legacyRoot(root)
+				if err != nil {
+					return noRun, commandError(errStorage, err)
+				}
+			}
+			choice, err = c.chooseRoot(params, state.workspace, previous, state.rootPermissionLimit(), limits, false)
+			if err != nil {
+				return noRun, err
+			}
+		}
+		limits, budget = choice.limits, choice.budget
 		if err := state.checkTreeFit(limits); err != nil {
 			return noRun, selectionFailure(err)
 		}
-		previous := state.selection
-		if previous.Driver == "" {
-			previous, err = legacyRoot(root)
-			if err != nil {
-				return noRun, commandError(errStorage, err)
+		selection = choice.spec.Selection
+		if handoff != nil && selection.Driver == driver.NativeID {
+			w, err = c.workspace(state.workspace, info, id)
+			if errors.Is(err, errInvalidWorkspace) {
+				return noRun, errWorkspaceMismatch
 			}
+			if err != nil {
+				return noRun, err
+			}
+			choice.spec.Workspace = w.path
 		}
-		var limit *driver.Permission
-		if state.firstRoot.Driver != "" && state.firstRoot.Role == driver.RoleExplore {
-			limit = &state.firstRoot.Permission
-		}
-		choice, err := c.chooseRoot(params, state.workspace, previous, limit, limits)
-		if err != nil {
-			return noRun, err
-		}
-		limits, budget = choice.limits, choice.budget
 		backend, err := choice.backend(w)
 		if err != nil {
 			return noRun, selectionFailure(err)
@@ -209,16 +237,25 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (_ localipc.StartTurnR
 		if c.life.Err() != nil {
 			return noRun, errClosing
 		}
-		choice.spec.PriorUsage = state.nodes[treeID].usage
-		choice.spec.TaskRegistered = state.firstRoot.Permission&driver.Task != 0
-		handle, err = backend.Resume(c.life, previous.BackendRef, choice.spec)
+		if handoff != nil {
+			handle, err = backend.Open(c.life, choice.spec)
+		} else {
+			bound := state.rootBackends[identityOf(previous)]
+			choice.spec.PriorUsage = bound.usage
+			choice.spec.TaskRegistered = bound.permission&driver.Task != 0
+			handle, err = backend.Resume(c.life, previous.BackendRef, choice.spec)
+		}
 		if err != nil {
 			return noRun, c.driverFailure(err)
 		}
-		if handle.Ref() != previous.BackendRef {
+		selection.BackendRef = handle.Ref()
+		if handoff != nil {
+			if !validRootReference(selection) || state.backendRefUsed("", selection) {
+				return noRun, selectionFailure(driver.BindingMismatch)
+			}
+		} else if selection.BackendRef != previous.BackendRef {
 			return noRun, c.driverFailure(errors.New("driver changed the backend reference on resume"))
 		}
-		selection = choice.spec.Selection
 		rules = rulesRecord(choice.spec.Rules.Summary())
 	}
 	if !workspaceMatches(path, info, id) || (w != nil && !workspaceMatches(w.path, info, id)) {
@@ -238,7 +275,7 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (_ localipc.StartTurnR
 	}
 	started := startRecord{
 		RunID: r.id, InstanceID: c.instance, Workspace: r.workspace, WorkspaceID: r.workspaceID,
-		Selection: selectionRecord(selection), Rules: &rules, Limits: &limits, Budget: &budget, SchedulerVersion: schedulerVersion,
+		Selection: selectionRecord(selection), Handoff: handoff, Rules: &rules, Limits: &limits, Budget: &budget, SchedulerVersion: schedulerVersion,
 		WorktreeVersion: worktreeVersion, InteractionVersion: interactionVersion,
 	}
 	at := time.Now()
@@ -265,9 +302,33 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (_ localipc.StartTurnR
 	}
 	r.engine = w
 	accepted = true
-	c.startScheduled(r, t.state.view.Seq, at, budget, handle, params.Input, selection.Driver)
+	c.startScheduled(r, t.state.view.Seq, at, budget, handle, params.Input, selection.Driver, payload)
 	handle = nil
 	return localipc.StartTurnResult{TreeID: treeID, RunID: r.id}, nil
+}
+
+func nativeRootRef(treeID string, selection driver.Selection) string {
+	if selection.BackendRef == "" {
+		return treeID
+	}
+	return selection.BackendRef
+}
+
+func (c *Core) readNativeRoot(w *workspace, ref string, info os.FileInfo, workspaceID string) (session.Session, error) {
+	root, err := w.engine.GetSession(c.life, ref)
+	if errors.Is(err, fs.ErrNotExist) {
+		return session.Session{}, errNotFound
+	}
+	if err != nil {
+		return session.Session{}, commandError(errStorage, err)
+	}
+	if root.ID != ref || root.ParentID != "" {
+		return session.Session{}, errUnsupportedTree
+	}
+	if !workspaceMatches(root.Workspace, info, workspaceID) {
+		return session.Session{}, errWorkspaceMismatch
+	}
+	return root, nil
 }
 
 func legacyRoot(root session.Session) (driver.Selection, error) {

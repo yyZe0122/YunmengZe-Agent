@@ -85,10 +85,11 @@ func validateRecordedSelection(s driver.Selection) error {
 	return nil
 }
 
-func (s *treeState) checkRootSelection(next driver.Selection) error {
+func (s *treeState) checkRootSelection(row startRecord, drivers map[string]registeredDriver) error {
+	next := driver.Selection(row.Selection)
 	previous := s.selection
 	if next == (driver.Selection{}) {
-		if previous.Driver != "" {
+		if previous.Driver != "" || row.Handoff != nil {
 			return errors.New("committed root selection disappeared")
 		}
 		return nil // Older Core records predate selection.
@@ -96,23 +97,26 @@ func (s *treeState) checkRootSelection(next driver.Selection) error {
 	if err := validateRecordedSelection(next); err != nil {
 		return err
 	}
-	if next.Role == driver.RoleWeb || (next.Mode != next.RequestedMode && next.Role != driver.RoleExplore) ||
-		(next.Driver == driver.NativeID && next.BackendRef != s.view.TreeID) ||
+	if !validRootReference(next) || next.Role == driver.RoleWeb || (next.Mode != next.RequestedMode && next.Role != driver.RoleExplore) ||
+		(next.Driver == driver.NativeID && previous.Driver == "" && next.BackendRef != s.view.TreeID) ||
 		(s.workspace != "" && previous.Driver == "" && next.Driver != driver.NativeID) {
 		return errors.New("invalid committed root binding")
 	}
-	if next.Driver == codex.ID && (!codex.ValidThreadID(next.BackendRef) || codex.CheckSelection(next) != nil) {
+	if next.Driver == codex.ID && codex.CheckSelection(next) != nil {
 		return errors.New("invalid committed Codex thread binding or permission")
 	}
-	if next.Driver == codex.ID && s.firstRoot.Driver != "" && next.Permission != s.firstRoot.Permission {
-		return errors.New("committed Codex root changed its registered tool permissions")
+	if limit := s.rootPermissionLimit(); limit != nil && next.Permission&^*limit != 0 {
+		return errors.New("committed explore root exceeded its permission ceiling")
 	}
-	if previous.Driver != "" && (previous.Driver != next.Driver || previous.Role != next.Role || previous.BackendRef != next.BackendRef ||
+	if row.Handoff != nil {
+		return s.checkHandoffStart(row, next, drivers)
+	}
+	if previous.Driver != "" && (identityOf(previous) != identityOf(next) || previous.Role != next.Role ||
 		(previous.Driver != driver.NativeID && previous.Model != next.Model)) {
 		return errors.New("committed root binding changed")
 	}
-	if s.firstRoot.Driver != "" && s.firstRoot.Role == driver.RoleExplore && next.Permission&^s.firstRoot.Permission != 0 {
-		return errors.New("committed explore root exceeded its permission ceiling")
+	if next.Driver == codex.ID && previous.Driver != "" && next.Permission != s.rootBackends[identityOf(next)].permission {
+		return errors.New("committed Codex root changed its registered tool permissions")
 	}
 	return nil
 }

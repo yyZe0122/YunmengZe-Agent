@@ -60,6 +60,7 @@ func NewDriver(instance providerconfig.OfficialInstance, configDir string, ephem
 func (Driver) Describe() driver.Capabilities {
 	return driver.Capabilities{
 		Modes: []driver.Mode{driver.Agent}, Effects: driver.AllEffects, HostTasks: true, NativeResume: true, NeedsApprovalBridge: true,
+		SupportsHandoff: true,
 	}
 }
 

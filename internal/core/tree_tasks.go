@@ -124,7 +124,7 @@ func (s *treeState) checkRootBudget(row startRecord) error {
 // parentPath follows this run's admissions, as opposed to the permanent
 // parent edges alone. A completed or superseded invocation cannot be reused.
 func (s *treeState) parentPath(p ParentRef) ([]string, error) {
-	if p.TreeID != s.view.TreeID || s.active == "" || p.RunID != s.active || p.Seq <= 0 {
+	if p.TreeID != s.view.TreeID || s.active == "" || p.RunID != s.active || p.Seq <= 0 || !s.handoffReady() {
 		return nil, driver.TaskParentMismatch
 	}
 	var path []string
@@ -144,7 +144,7 @@ func (s *treeState) parentPath(p ParentRef) ([]string, error) {
 		}
 		id, seq = node.parent, call.parentSeq
 	}
-	if s.calls[p.TaskID].selection.Driver == codex.ID && !s.codexRulesReady(p.TaskID) {
+	if s.calls[p.TaskID].selection.Driver == codex.ID && !s.rulesReady(p.TaskID) {
 		return nil, errors.New("Codex task admission requires confirmed per-turn rules")
 	}
 	slices.Reverse(path)
@@ -219,6 +219,8 @@ func (s *treeState) checkAdmission(row taskAdmissionRecord, drivers map[string]r
 		}
 	} else if next.BackendRef != row.TaskID {
 		return errors.New("invalid committed child backend reference")
+	} else if next.Driver == driver.NativeID && s.backendRefUsed(row.TaskID, next) {
+		return errors.New("committed Native child reuses a root backend reference")
 	}
 	if err := s.checkWorktreeAdmission(row, first, next); err != nil {
 		return err
@@ -330,7 +332,7 @@ func (c *Core) admitLocked(t *turnTree, r *turn, parent ParentRef, req NodeSpec,
 	if id == "" {
 		for {
 			id = session.NewID()
-			if _, exists := s.nodes[id]; !exists {
+			if _, exists := s.nodes[id]; !exists && !s.backendRefUsed("", driver.Selection{Driver: driver.NativeID, BackendRef: id}) {
 				break
 			}
 		}
@@ -487,11 +489,11 @@ func (c *Core) chooseChild(req NodeSpec, parent driver.Selection, first taskNode
 	if !ok {
 		return driver.Selection{}, driver.UnknownDriver
 	}
-	if first.source == nativeTask && selected.Driver != driver.NativeID {
-		return driver.Selection{}, driver.InvalidSelection
-	}
 	if first.selection.Driver != "" && !sameTaskBinding(first.selection, selected) {
 		return driver.Selection{}, driver.BindingMismatch
+	}
+	if first.source == nativeTask && selected.Driver != driver.NativeID {
+		return driver.Selection{}, driver.InvalidSelection
 	}
 	if !snapshot.HasRole(selected.Role) {
 		return driver.Selection{}, driver.UnknownRole
@@ -543,6 +545,9 @@ func (c *Core) chooseChild(req NodeSpec, parent driver.Selection, first taskNode
 		return driver.Selection{}, err
 	}
 	if selected.Driver != codex.ID {
+		if req.Selection.BackendRef != "" && req.Selection.BackendRef != selected.BackendRef {
+			return driver.Selection{}, driver.BindingMismatch
+		}
 		resolved, err := snapshot.Resolve(selected.Model)
 		if err != nil {
 			return driver.Selection{}, err

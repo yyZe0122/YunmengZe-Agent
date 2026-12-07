@@ -11,7 +11,7 @@ import (
 
 const (
 	ProtocolMajor     = 1
-	ProtocolMinor     = 4
+	ProtocolMinor     = 5
 	TurnSelection     = "turn_selection"
 	TurnRules         = "turn_rules"
 	TurnDeadline      = "turn_deadline"
@@ -49,6 +49,10 @@ func (h HelloAck) supportsTurnDeadline() bool {
 
 func (h HelloAck) supportsHumanInteractions() bool {
 	return h.Minor >= 4 && slices.Contains(h.Capabilities, HumanInteractions)
+}
+
+func (h HelloAck) supportsTurnHandoff() bool {
+	return h.Minor >= 5 && slices.Contains(h.Capabilities, TurnHandoff)
 }
 
 func (Hello) frameKind() string    { return "hello" }
@@ -140,6 +144,7 @@ type Server struct {
 	host         Host
 	rules        turnRulesHost
 	interactions interactionHost
+	handoffs     handoffHost
 	now          func() time.Time
 
 	writeMu sync.Mutex
@@ -166,6 +171,10 @@ func NewServer(instanceID string, capabilities []string, host Host) (*Server, er
 	if slices.Contains(capabilities, HumanInteractions) && !hasInteractions {
 		return nil, errors.New("localipc: human_interactions requires an interaction query host")
 	}
+	handoffs, hasHandoffs := host.(handoffHost)
+	if slices.Contains(capabilities, TurnHandoff) && !hasHandoffs {
+		return nil, errors.New("localipc: turn_handoff requires a handoff query host")
+	}
 	// The host's advertised set must fit even when the peer offers all of it.
 	if _, err := EncodeFrame(HelloAck{
 		Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: capabilities, InstanceID: instanceID,
@@ -173,7 +182,7 @@ func NewServer(instanceID string, capabilities []string, host Host) (*Server, er
 		return nil, err
 	}
 	return &Server{
-		instanceID: instanceID, capabilities: capabilities, host: host, rules: rules, interactions: interactions, now: time.Now,
+		instanceID: instanceID, capabilities: capabilities, host: host, rules: rules, interactions: interactions, handoffs: handoffs, now: time.Now,
 		writes: make(map[string]*receipt),
 	}, nil
 }
@@ -229,7 +238,7 @@ func (s *Server) Serve(conn net.Conn) error {
 	}
 	c := &serverConn{
 		server: s, wire: wire, selection: ack.supportsTurnSelection(), rules: ack.supportsTurnRules(),
-		deadline: ack.supportsTurnDeadline(), interactions: ack.supportsHumanInteractions(),
+		deadline: ack.supportsTurnDeadline(), interactions: ack.supportsHumanInteractions(), handoff: ack.supportsTurnHandoff(),
 		subscriptions: make(map[string]*tree), requests: make(map[string]localReceipt),
 		wake: make(chan struct{}, 1), done: make(chan struct{}),
 	}
@@ -257,7 +266,8 @@ func (s *Server) handshake(wire frameConn) (HelloAck, error) {
 		}
 		ack.Capabilities = slices.DeleteFunc(ack.Capabilities, func(name string) bool {
 			return name == TurnSelection && ack.Minor < 1 || name == TurnRules && ack.Minor < 2 ||
-				name == TurnDeadline && ack.Minor < 3 || name == HumanInteractions && ack.Minor < 4
+				name == TurnDeadline && ack.Minor < 3 || name == HumanInteractions && ack.Minor < 4 ||
+				name == TurnHandoff && ack.Minor < 5
 		})
 		return ack, wire.write(fixedFrame(ack), deadline)
 	}
@@ -290,6 +300,7 @@ type serverConn struct {
 	rules        bool
 	deadline     bool
 	interactions bool
+	handoff      bool
 
 	// Only the reader changes the connection's subscription and request maps.
 	subscriptions map[string]*tree
@@ -365,6 +376,18 @@ func (c *serverConn) dispatch(req Request) error {
 		c.reply(errorReply(req.RequestID, "unsupported_command"))
 		return nil
 	}
+	raw, deferred := req.Params.(object)
+	if handoffQuery(req.Method) || req.Method == methodStartTurn && deferred {
+		if !c.handoff || req.Method == PrepareHandoff && !c.selection {
+			c.reply(errorReply(req.RequestID, "unsupported_command"))
+			return nil
+		}
+		params, err := decodeParams(req.Method, raw, nil)
+		if err != nil {
+			return err
+		}
+		req.Params = params
+	}
 	switch req.Method {
 	case methodPing:
 		c.reply(fixedFrame(Result{RequestID: req.RequestID, Value: Empty{}}))
@@ -382,6 +405,14 @@ func (c *serverConn) dispatch(req Request) error {
 			return err
 		}
 		c.readCommand(req.RequestID, func() (any, error) { return c.server.interactions.GetInteraction(params) })
+	case PrepareHandoff:
+		c.readCommand(req.RequestID, func() (any, error) {
+			return c.server.handoffs.PrepareHandoff(req.Params.(PrepareHandoffParams))
+		})
+	case GetTurnHandoff:
+		c.readCommand(req.RequestID, func() (any, error) {
+			return c.server.handoffs.GetTurnHandoff(req.Params.(RunParams))
+		})
 	case methodStartTurn, methodCancelRun, methodApproval, methodQuestion:
 		if p, ok := req.Params.(StartTurnParams); ok && (p.hasSelection() && !c.selection || p.TimeoutMS != nil && !c.deadline) {
 			c.reply(errorReply(req.RequestID, "unsupported_command"))
@@ -684,9 +715,13 @@ func (c *Client) Send(id, method string, params any) error {
 	if interactionMethod(method) && !c.ack.supportsHumanInteractions() {
 		return Error{RequestID: id, Code: "unsupported_command"}
 	}
+	if handoffQuery(method) && (!c.ack.supportsTurnHandoff() || method == PrepareHandoff && !c.ack.supportsTurnSelection()) {
+		return Error{RequestID: id, Code: "unsupported_command"}
+	}
 	if method == methodStartTurn {
 		if err := checkTypedRequestParams(params, func(p StartTurnParams) error {
-			if p.hasSelection() && !c.ack.supportsTurnSelection() || p.TimeoutMS != nil && !c.ack.supportsTurnDeadline() {
+			if p.hasSelection() && !c.ack.supportsTurnSelection() || p.TimeoutMS != nil && !c.ack.supportsTurnDeadline() ||
+				p.Handoff != nil && !c.ack.supportsTurnHandoff() {
 				return Error{RequestID: id, Code: "unsupported_command"}
 			}
 			return nil

@@ -66,15 +66,17 @@ type RunOptions struct {
 	Ask   func(context.Context, Question) (string, error)
 	Inbox <-chan string
 
-	Selection     *driver.Selection
-	Tasks         driver.TaskHooks
-	Rules         *driver.RuleBundle
-	RulesApplied  driver.RuleReceipt
-	taskStart     func() (driver.RuleReceipt, error)
-	taskEnd       func(error)
-	taskParentID  string
-	taskWorkspace string
-	worktree      *os.Root
+	Selection      *driver.Selection
+	Tasks          driver.TaskHooks
+	Rules          *driver.RuleBundle
+	RulesApplied   driver.RuleReceipt
+	Handoff        *driver.Handoff
+	HandoffApplied driver.HandoffReceipt
+	taskStart      func() (driver.RuleReceipt, error)
+	taskEnd        func(error)
+	taskParentID   string
+	taskWorkspace  string
+	worktree       *os.Root
 }
 
 type OpenOptions struct {

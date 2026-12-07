@@ -63,7 +63,7 @@ func TestHumanInteractionsNegotiationGatesReadsAndWriteReceipts(t *testing.T) {
 			peer, _ := startPeer(t, server, nil)
 			wire := &byteCountingConn{Conn: peer}
 			offer := []string{HumanInteractions}
-			if minor == ProtocolMinor {
+			if minor >= 4 {
 				offer = nil
 			}
 			client, err := NewClient(wire, Hello{Major: 1, Minor: minor, Capabilities: offer})

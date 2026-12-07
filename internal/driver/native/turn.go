@@ -46,15 +46,21 @@ func NewDriver(engine Engine) Driver { return Driver{engine: engine} }
 func (Driver) Describe() driver.Capabilities {
 	caps := agent.NativeCapabilities()
 	caps.HostTasks = true
+	caps.SupportsHandoff = true
 	return caps
 }
 
 func (d Driver) Open(ctx context.Context, spec driver.TurnSpec) (driver.Handle, error) {
+	if spec.Selection.BackendRef != "" {
+		return nil, driver.BindingMismatch
+	}
 	ref, err := d.engine.NewSelectedSession(ctx, spec.Selection)
 	if err != nil {
 		return nil, err
 	}
-	return d.handle(ref, spec), nil
+	handle := d.handle(ref, spec)
+	handle.opened = true
+	return handle, nil
 }
 
 func (d Driver) Resume(ctx context.Context, ref string, spec driver.TurnSpec) (driver.Handle, error) {
@@ -75,13 +81,18 @@ type turnHandle struct {
 	engine    Engine
 	selection driver.Selection
 	rules     driver.RuleBundle
+	opened    bool
 }
 
 func (h turnHandle) Ref() string { return h.selection.BackendRef }
 
 func (h turnHandle) RunTurn(ctx context.Context, input string, opts driver.TurnOptions) (string, error) {
+	if opts.Handoff != nil && !h.opened {
+		return "", driver.InvalidHandoff
+	}
 	return h.engine.Run(ctx, h.Ref(), input, agent.RunOptions{
-		Emit: opts.Emit, Ask: nativeAsk(opts.Ask), Selection: &h.selection, Tasks: opts.Tasks, Rules: &h.rules, RulesApplied: opts.RulesApplied,
+		Emit: opts.Emit, Ask: nativeAsk(opts.Ask), Selection: &h.selection, Tasks: opts.Tasks, Rules: &h.rules,
+		RulesApplied: opts.RulesApplied, Handoff: opts.Handoff, HandoffApplied: opts.HandoffApplied,
 	})
 }
 

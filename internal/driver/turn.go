@@ -27,10 +27,12 @@ type TurnOptions struct {
 	// Approve returns the decision for the operation that made this request.
 	Approve func(context.Context, ApprovalRequest) (ApprovalDecision, error)
 	// Ask returns the response to this invocation's question.
-	Ask          func(context.Context, Question) (string, error)
-	Tasks        TaskHooks
-	RulesApplied RuleReceipt
-	TaskStarted  func(RuleSummary) (RuleReceipt, error)
+	Ask            func(context.Context, Question) (string, error)
+	Tasks          TaskHooks
+	RulesApplied   RuleReceipt
+	TaskStarted    func(RuleSummary) (RuleReceipt, error)
+	Handoff        *Handoff
+	HandoffApplied HandoffReceipt
 }
 
 type ApprovalRequest struct {

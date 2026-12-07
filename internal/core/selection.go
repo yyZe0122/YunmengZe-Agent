@@ -84,11 +84,14 @@ func checkRootSelection(p localipc.StartTurnParams) error {
 	return nil
 }
 
-func (c *Core) chooseRoot(params localipc.StartTurnParams, workspace string, previous driver.Selection, limit *driver.Permission, limits treeLimits) (rootChoice, error) {
-	resuming := previous.Driver != ""
+func (c *Core) chooseRoot(params localipc.StartTurnParams, workspace string, previous driver.Selection, limit *driver.Permission, limits treeLimits, handoff bool) (rootChoice, error) {
+	resuming := previous.Driver != "" && !handoff
 	selected := previous
-	if !resuming {
+	if previous.Driver == "" {
 		selected = driver.Selection{Driver: driver.NativeID, Role: driver.RoleGeneral, RequestedMode: driver.Agent}
+	}
+	if handoff {
+		selected.BackendRef = ""
 	}
 	if params.Driver != nil {
 		selected.Driver = *params.Driver
@@ -96,7 +99,7 @@ func (c *Core) chooseRoot(params localipc.StartTurnParams, workspace string, pre
 	if params.Role != nil {
 		selected.Role = *params.Role
 	}
-	if resuming && (selected.Driver != previous.Driver || selected.Role != previous.Role) {
+	if (resuming && selected.Driver != previous.Driver) || (previous.Driver != "" && selected.Role != previous.Role) {
 		return rootChoice{}, selectionFailure(driver.BindingMismatch)
 	}
 	adapter, known := c.drivers[selected.Driver]

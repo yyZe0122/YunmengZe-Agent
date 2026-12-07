@@ -62,6 +62,7 @@ type Capabilities struct {
 	NeedsApprovalBridge bool
 	HostTasks           bool
 	NativeResume        bool
+	SupportsHandoff     bool
 }
 
 // Selection is the non-sensitive binding recorded for a committed turn.

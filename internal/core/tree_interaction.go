@@ -50,7 +50,7 @@ type interactionAnswerRecord struct {
 // owns each edge, then derives the lineage and effect ceiling from admissions.
 func (s *treeState) interactionPath(ref driver.ParentRef) ([]localipc.LineageEntry, driver.Permission, error) {
 	if ref.TreeID != s.view.TreeID || ref.RunID != s.active || s.active == "" || ref.Seq <= 0 ||
-		s.interactionVersion != interactionVersion || s.cancelledScope(ref.TaskID) {
+		s.interactionVersion != interactionVersion || s.cancelledScope(ref.TaskID) || !s.handoffReady() {
 		return nil, 0, driver.TaskParentMismatch
 	}
 	effects := driver.AllEffects

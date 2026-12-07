@@ -72,6 +72,12 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 	if opts.Approve == nil || opts.Ask == nil {
 		return "", driver.ApprovalUnavailable
 	}
+	if opts.Handoff != nil {
+		if h.resuming || opts.HandoffApplied == nil || opts.Handoff.Bytes() == 0 {
+			return "", driver.InvalidHandoff
+		}
+		input = opts.Handoff.UserMessage(input)
+	}
 	h.rpc.failTurn = opts.Tasks.Cancel
 	h.rpc.bindTurnCleanup(ctx)
 	work, cancelWork := context.WithCancelCause(ctx)
@@ -113,7 +119,13 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 		pending = append(pending, message)
 		return nil
 	}
-	raw, err := h.rpc.call(ctx, "turn/start", map[string]any{
+	startCtx := ctx
+	if opts.Handoff != nil {
+		var cancel context.CancelFunc
+		startCtx, cancel = context.WithTimeout(ctx, startupWait)
+		defer cancel()
+	}
+	raw, err := h.rpc.call(startCtx, "turn/start", map[string]any{
 		"threadId": h.ref, "input": []inputText{{Type: "text", Text: input}},
 	}, func(message rpcMessage) error {
 		earlyStart := message.Method == "turn/started"
@@ -145,19 +157,31 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 		return buffer(message)
 	}, buffer)
 	if err != nil {
+		if opts.Handoff != nil {
+			return "", fmt.Errorf("%w: %w", driver.HandoffUnconfirmed, err)
+		}
 		return "", err
 	}
 	var reply struct {
 		Turn turnState `json:"turn"`
 	}
 	if json.Unmarshal(raw, &reply) != nil || !validItemID(reply.Turn.ID) || reply.Turn.Status != "inProgress" {
-		return "", errors.New("invalid Codex turn/start response")
+		return "", turnStartFailure(opts.Handoff, "invalid Codex turn/start response")
 	}
 	if earlyTurn != "" && reply.Turn.ID != earlyTurn {
 		h.active.Store(nil)
-		return "", errors.New("Codex turn/start disagrees with its start notification")
+		return "", turnStartFailure(opts.Handoff, "Codex turn/start disagrees with its start notification")
 	}
 	h.active.Store(&reply.Turn.ID)
+	if opts.Handoff != nil {
+		ref := turnRef{h.ref, reply.Turn.ID}
+		if !handoffNoticesMatch(pending, ref) {
+			return "", turnStartFailure(opts.Handoff, "early Codex messages disagree with the started turn")
+		}
+		if err := opts.HandoffApplied(opts.Handoff.SHA256()); err != nil {
+			return "", fmt.Errorf("Codex handoff receipt commit: %w", err)
+		}
+	}
 	emit := opts.Emit
 	if emit == nil {
 		emit = func(driver.Event) {}
@@ -167,6 +191,35 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 	workerDone = done
 	err = h.receiveTurn(work, &turn, pending, jobs, answers, opts.Tasks)
 	return turn.text.String(), err
+}
+
+func turnStartFailure(handoff *driver.Handoff, detail string) error {
+	if handoff != nil {
+		return fmt.Errorf("%w: %s", driver.HandoffUnconfirmed, detail)
+	}
+	return errors.New(detail)
+}
+
+func handoffNoticesMatch(pending []rpcMessage, ref turnRef) bool {
+	for _, message := range pending {
+		if message.Method == requestResolved {
+			continue // Resolution notices identify a request, not a turn.
+		}
+		var owner struct {
+			turnRef
+			Turn turnState `json:"turn"`
+		}
+		if json.Unmarshal(message.Params, &owner) != nil {
+			return false
+		}
+		if message.Method == "turn/completed" {
+			owner.TurnID = owner.Turn.ID
+		}
+		if owner.turnRef != ref {
+			return false
+		}
+	}
+	return true
 }
 
 func validItemID(id string) bool { return len(id) <= 128 && driver.SelectionValue(id) }

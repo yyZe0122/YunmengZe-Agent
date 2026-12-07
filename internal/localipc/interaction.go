@@ -8,9 +8,9 @@ import (
 	"unicode/utf8"
 )
 
-type answerText string
+type unicodeText string
 
-func (a *answerText) UnmarshalJSON(raw []byte) error {
+func (a *unicodeText) UnmarshalJSON(raw []byte) error {
 	var text string
 	if err := json.Unmarshal(raw, &text); err != nil {
 		return err
@@ -18,9 +18,9 @@ func (a *answerText) UnmarshalJSON(raw []byte) error {
 	// The legacy JSON decoder substitutes U+FFFD for a lone surrogate.
 	// Preserve literal U+FFFD, but reject malformed Unicode escapes.
 	if strings.ContainsRune(text, utf8.RuneError) && !pairedSurrogates(raw) {
-		return errors.New("localipc: invalid Unicode escape in answer")
+		return errors.New("localipc: invalid Unicode escape in text")
 	}
-	*a = answerText(text)
+	*a = unicodeText(text)
 	return nil
 }
 

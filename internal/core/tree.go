@@ -32,6 +32,7 @@ const (
 	taskCancel        = "task.cancel_requested"
 	driverOutput      = "driver.event"
 	rulesApplied      = "rules.applied"
+	handoffApplied    = "handoff.applied"
 	runFinished       = "run.finished"
 
 	running   = "running"
@@ -102,7 +103,10 @@ type treeState struct {
 	lastRun            string
 	runs               map[string]string
 	selection          driver.Selection
+	selectionSeq       int64
 	firstRoot          driver.Selection
+	rootBackends       map[backendIdentity]rootBackend
+	handoffs           map[string]handoffAttempt
 	limits             treeLimits
 	nodes              map[string]taskNode        // permanent parent edges and first ceilings
 	calls              map[string]taskCall        // current run only
@@ -119,6 +123,7 @@ type startRecord struct {
 	Workspace          string          `json:"workspace"`
 	WorkspaceID        string          `json:"workspace_id"`
 	Selection          selectionRecord `json:"selection,omitzero"`
+	Handoff            *handoffRecord  `json:"handoff,omitempty"`
 	Rules              *rulesRecord    `json:"rules,omitempty"`
 	Limits             *treeLimits     `json:"tree_limits,omitempty"`
 	Budget             *budgetRecord   `json:"budget,omitempty"`
@@ -199,7 +204,8 @@ func (c *Core) stopTree(t *turnTree, err error) error {
 func emptyTree(id string) *treeState {
 	return &treeState{
 		view: localipc.TreeView{TreeID: id}, runs: make(map[string]string), nodes: make(map[string]taskNode),
-		ruleStarts: make(map[string][]turnRuleStart),
+		ruleStarts: make(map[string][]turnRuleStart), rootBackends: make(map[backendIdentity]rootBackend),
+		handoffs: make(map[string]handoffAttempt),
 	}
 }
 
@@ -249,6 +255,8 @@ func (c *Core) syncTree(t *turnTree) (*treeState, error) {
 			draft.nodes = maps.Clone(state.nodes)
 			draft.calls = maps.Clone(state.calls)
 			draft.ruleStarts = maps.Clone(state.ruleStarts)
+			draft.rootBackends = maps.Clone(state.rootBackends)
+			draft.handoffs = maps.Clone(state.handoffs)
 			// Receipts and task ends can mutate starts only in the active run.
 			if state.active != "" {
 				draft.ruleStarts[state.active] = slices.Clone(state.ruleStarts[state.active])
@@ -352,7 +360,7 @@ func decodeVersionedTreeRecord(row session.TreeEvent, interactions int) (any, er
 			"workspace": &record.Workspace, "workspace_id": &record.WorkspaceID,
 		}, map[string]any{"selection": &record.Selection, "rules": &record.Rules, "tree_limits": &record.Limits,
 			"budget": &record.Budget, "scheduler_version": &version, "worktree_version": &worktrees,
-			"interaction_version": &interactions})
+			"interaction_version": &interactions, "handoff": &record.Handoff})
 		if err == nil && version != nil {
 			record.SchedulerVersion = *version
 			if *version != schedulerVersion {
@@ -419,6 +427,13 @@ func decodeVersionedTreeRecord(row session.TreeEvent, interactions int) (any, er
 		var record rulesReceiptRecord
 		err := decodeRecordFields(row.Payload, map[string]any{
 			"run_id": &record.RunID, "task_id": &record.TaskID, "start_seq": &record.StartSeq, "sha256": &record.SHA256,
+		}, nil)
+		return record, err
+	case handoffApplied:
+		var record handoffReceiptRecord
+		err := decodeRecordFields(row.Payload, map[string]any{
+			"run_id": &record.RunID, "task_id": &record.TaskID, "start_seq": &record.StartSeq,
+			"backend_ref": &record.BackendRef, "sha256": &record.SHA256,
 		}, nil)
 		return record, err
 	case runFinished:
@@ -521,6 +536,9 @@ func (c *Core) commitTreeRecord(ctx context.Context, t *turnTree, typ string, re
 				errors.Is(stopped, context.DeadlineExceeded) && errors.Is(err, context.DeadlineExceeded)) {
 				return false, stopped
 			}
+			if typ == handoffApplied {
+				return false, err
+			}
 		}
 		return false, stop(err, false)
 	}
@@ -584,7 +602,7 @@ func (s *treeState) project(seq int64, record any, drivers map[string]registered
 			(s.workspace != "" && (row.Workspace != s.workspace || row.WorkspaceID != s.workspaceID)) {
 			return bad, errors.New("invalid run start")
 		}
-		if err := s.checkRootSelection(driver.Selection(row.Selection)); err != nil {
+		if err := s.checkRootSelection(row, drivers); err != nil {
 			return bad, err
 		}
 		if err := s.checkRootRules(row); err != nil {
@@ -662,17 +680,17 @@ func (s *treeState) project(seq int64, record any, drivers map[string]registered
 			if len(e.Text) > maxTurnErrorBytes || e.Tool != "" || e.Purpose != "" || e.Usage != nil ||
 				(e.State == driver.TaskCompleted && e.Text != completed) ||
 				(e.State != driver.TaskCompleted && e.Text == completed) ||
-				((e.State == driver.TaskCompleted || row.BackendInterrupted) && !s.codexRulesReady(id)) {
+				((e.State == driver.TaskCompleted || row.BackendInterrupted) && !s.rulesReady(id)) {
 				return bad, errors.New("invalid committed Codex child finish details")
 			}
 		} else if row.ReclaimScope != "" || row.ReclaimError != "" || row.BackendInterrupted {
 			return bad, errors.New("unexpected Codex child finish details")
 		} else if s.calls[id].selection.Driver == codex.ID && e.Type != "task_start" {
-			if !s.codexRulesReady(id) {
+			if !s.rulesReady(id) {
 				return bad, errors.New("Codex output requires confirmed per-turn rules")
 			}
 			if e.Type == "usage" {
-				if _, ok := addCodexUsage(s.nodes[id].usage, e.Usage); !ok {
+				if _, ok := addCodexUsage(s.codexUsage(id), e.Usage); !ok {
 					return bad, errors.New("invalid committed Codex usage")
 				}
 			}
@@ -680,6 +698,10 @@ func (s *treeState) project(seq int64, record any, drivers map[string]registered
 		view = s.projectOutput(view, e)
 	case rulesReceiptRecord:
 		if err := s.checkRulesReceipt(row); err != nil {
+			return bad, err
+		}
+	case handoffReceiptRecord:
+		if err := s.checkHandoffReceipt(row); err != nil {
 			return bad, err
 		}
 	case finishRecord:
@@ -703,8 +725,15 @@ func (s *treeState) project(seq int64, record any, drivers map[string]registered
 }
 
 func (s *treeState) checkRunFinishDetails(row finishRecord) error {
-	if s.selection.Driver != codex.ID {
-		if row.Error != "" || row.ReclaimScope != "" || row.ReclaimError != "" || row.BackendInterrupted {
+	if (row.State == completed || row.BackendInterrupted) && !s.handoffReady() {
+		return errors.New("completed or backend-interrupted handoff run requires a delivery receipt")
+	}
+	_, handoff := s.handoffs[row.RunID]
+	if handoff && !validHandoffFinishError(row.State, row.Error, s.handoffReady()) {
+		return errors.New("invalid committed handoff error")
+	}
+	if s.calls[s.view.TreeID].selection.Driver != codex.ID {
+		if (!handoff && row.Error != "") || row.ReclaimScope != "" || row.ReclaimError != "" || row.BackendInterrupted {
 			return errors.New("unexpected Codex run finish details")
 		}
 		return nil
@@ -713,7 +742,7 @@ func (s *treeState) checkRunFinishDetails(row finishRecord) error {
 		return err
 	}
 	if len(row.Error) > maxTurnErrorBytes || (row.State == completed && row.Error != "") ||
-		((row.State == completed || row.BackendInterrupted) && !s.codexRulesReady(s.view.TreeID)) {
+		((row.State == completed || row.BackendInterrupted) && !s.rulesReady(s.view.TreeID)) {
 		return errors.New("invalid Codex run finish details")
 	}
 	return nil
@@ -768,23 +797,26 @@ func (s *treeState) apply(view localipc.TreeView, record any) {
 		s.instance = row.InstanceID
 		s.lastRun = row.RunID
 		s.runs[row.RunID] = running
-		s.selection = driver.Selection(row.Selection)
+		selected := driver.Selection(row.Selection)
+		s.rememberRootBackend(selected)
+		if row.Handoff != nil {
+			s.handoffs[row.RunID] = handoffAttempt{record: *row.Handoff, target: selected}
+		} else {
+			s.setRootBinding(view.Seq, selected)
+		}
 		s.schedulerVersion = row.SchedulerVersion
 		s.worktreeVersion = row.WorktreeVersion
 		s.interactionVersion = row.InteractionVersion
 		s.recordedRules = row.Rules != nil
 		s.ruleStarts[row.RunID] = []turnRuleStart{{seq: view.Seq, taskID: view.TreeID, rules: row.Rules}}
-		node := s.nodes[view.TreeID]
-		node.selection = s.selection
-		s.nodes[view.TreeID] = node
-		root := taskCall{seq: view.Seq, state: view.TreeState[0].State, selection: s.selection}
+		root := taskCall{seq: view.Seq, state: view.TreeState[0].State, selection: selected}
 		if row.Limits != nil {
 			s.limits = *row.Limits
 			root.budget = *row.Budget
 		}
 		s.calls = map[string]taskCall{view.TreeID: root}
 		if s.firstRoot.Driver == "" && row.Selection.Driver != "" {
-			s.firstRoot = s.selection
+			s.firstRoot = selected
 		}
 	case taskAdmissionRecord:
 		node := s.nodes[row.TaskID]
@@ -846,9 +878,7 @@ func (s *treeState) apply(view localipc.TreeView, record any) {
 	case outputRecord:
 		id := s.outputTaskID(row.Event)
 		if s.calls[id].selection.Driver == codex.ID && row.Event.Type == "usage" {
-			node := s.nodes[id]
-			node.usage, _ = addCodexUsage(node.usage, row.Event.Usage)
-			s.nodes[id] = node
+			s.recordCodexUsage(id, row.Event.Usage)
 		}
 		if event := row.Event; event.Type == "task_start" && s.schedulerVersion != 0 || s.nativeTaskStart(event) {
 			call := s.calls[event.TaskID]
@@ -886,6 +916,11 @@ func (s *treeState) apply(view localipc.TreeView, record any) {
 		starts := s.ruleStarts[row.RunID]
 		i := nextRuleStart(starts, row.StartSeq-1)
 		starts[i].applied = true
+	case handoffReceiptRecord:
+		attempt := s.handoffs[row.RunID]
+		attempt.appliedSeq = view.Seq
+		s.handoffs[row.RunID] = attempt
+		s.setRootBinding(view.Seq, attempt.target)
 	case finishRecord:
 		s.active = ""
 		s.runs[row.RunID] = row.State

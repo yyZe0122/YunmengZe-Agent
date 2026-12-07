@@ -34,11 +34,13 @@ const (
 )
 
 type Scenario struct {
-	Config      string
-	Behavior    string
-	Child       string
-	UsageReplay string
-	HostTurns   map[string]HostTurn
+	Config            string
+	Behavior          string
+	Child             string
+	UsageReplay       string
+	HostTurns         map[string]HostTurn
+	RecordTurnHistory bool
+	ReuseThread       string
 }
 
 type Record struct {
@@ -50,6 +52,7 @@ type Record struct {
 	Text         string
 	ID           string
 	DynamicTools string `json:",omitempty"`
+	WireBytes    int    `json:",omitempty"`
 }
 
 func Run(exe string, args []string) error {
@@ -153,12 +156,13 @@ func AppendRecord(path string, entry Record) error {
 }
 
 type fakeCodexRPC struct {
-	Method  string          `json:"method"`
-	ID      json.RawMessage `json:"id"`
-	Params  json.RawMessage `json:"params"`
-	Result  json.RawMessage `json:"result"`
-	Error   json.RawMessage `json:"error"`
-	JSONRPC json.RawMessage `json:"jsonrpc"`
+	Method    string          `json:"method"`
+	ID        json.RawMessage `json:"id"`
+	Params    json.RawMessage `json:"params"`
+	Result    json.RawMessage `json:"result"`
+	Error     json.RawMessage `json:"error"`
+	JSONRPC   json.RawMessage `json:"jsonrpc"`
+	wireBytes int
 }
 
 type fakeCodexServer struct {
@@ -181,6 +185,7 @@ func (f *fakeCodexServer) receive() (fakeCodexRPC, error) {
 	if err := json.Unmarshal(line, &msg); err != nil || msg.JSONRPC != nil {
 		return msg, errors.New("fixture expected one JSONL message with no jsonrpc field")
 	}
+	msg.wireBytes = len(line)
 	return msg, nil
 }
 
@@ -264,6 +269,7 @@ func (f *fakeCodexServer) serve() error {
 				return errors.New("fixture expected one text turn input")
 			}
 			entry.Text = params.Input[0].Text
+			entry.WireBytes = msg.wireBytes
 		}
 		if err := f.record(entry); err != nil {
 			return err
@@ -311,6 +317,13 @@ func (f *fakeCodexServer) serve() error {
 			}
 			if f.setup.Behavior == "request-during-bind" {
 				return f.demandApproval("fixture/unknown", json.RawMessage(`"during-bind"`))
+			}
+			if f.setup.ReuseThread != "" {
+				f.ref = f.setup.ReuseThread
+				if err := f.bind(msg, params.Model); err != nil {
+					return err
+				}
+				continue
 			}
 			if f.setup.HostTurns != nil {
 				f.ref = newFixtureThread()
@@ -425,6 +438,11 @@ func (f *fakeCodexServer) serve() error {
 		case "turn/start":
 			if params.Thread != f.ref {
 				return errors.New("turn started on another thread")
+			}
+			if f.setup.RecordTurnHistory {
+				if err := AppendRecord(f.threadPath()+".history", entry); err != nil {
+					return err
+				}
 			}
 			if err := f.startTurn(msg, params.Input[0].Text); err != nil {
 				return err
@@ -564,6 +582,19 @@ func (f *fakeCodexServer) startTurn(msg fakeCodexRPC, input string) error {
 		return f.record(Record{Method: "early-turn-id"})
 	case "early-approval", "early-valid", "early-overflow", "early-overflow-count":
 		return f.earlyInteractions(msg)
+	case "handoff-lost-ack":
+		if err := f.announce("turn/started", map[string]any{"turn": map[string]string{"id": f.turnID, "status": "inProgress"}}); err != nil {
+			return err
+		}
+		return os.Stdout.Close()
+	case "handoff-early-output", "handoff-early-mismatch":
+		id := f.turnID
+		if f.setup.Behavior == "handoff-early-mismatch" {
+			id = "unrelated-turn"
+		}
+		if err := f.announce("item/agentMessage/delta", map[string]any{"turnId": id, "itemId": "handoff-result", "delta": "early reply"}); err != nil {
+			return err
+		}
 	case "events":
 		if err := fakeCodexAwaitFile(".allow-events"); err != nil {
 			return err

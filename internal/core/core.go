@@ -140,7 +140,9 @@ func start(ctx context.Context, configDir string, options startOptions) (*Core, 
 		worktreeTests: options.worktreeTests, codexPolicy: options.codexPolicy,
 	}
 	c.bindInteractions = c.interactionOptions
-	c.server, err = localipc.NewServer(c.instance, []string{"tree", localipc.TurnSelection, localipc.TurnRules, localipc.TurnDeadline, localipc.HumanInteractions}, c)
+	c.server, err = localipc.NewServer(c.instance, []string{
+		"tree", localipc.TurnSelection, localipc.TurnRules, localipc.TurnDeadline, localipc.HumanInteractions, localipc.TurnHandoff,
+	}, c)
 	if err != nil {
 		_ = listener.Close()
 		return nil, err

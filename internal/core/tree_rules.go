@@ -187,7 +187,7 @@ func (s *treeState) checkRulesReceipt(row rulesReceiptRecord) error {
 		return errors.New("rules receipt requires a running task")
 	}
 	method := driver.NativeSystemPrompt
-	if s.calls[row.TaskID].selection.Driver == codex.ID {
+	if selected := s.calls[row.TaskID].selection.Driver; selected != "" && selected != driver.NativeID {
 		method = driver.DriverInput
 	}
 	for _, start := range slices.Backward(s.ruleStarts[row.RunID]) {
@@ -203,10 +203,10 @@ func (s *treeState) checkRulesReceipt(row rulesReceiptRecord) error {
 	return errors.New("rules receipt does not match an active, unapplied start")
 }
 
-func (s *treeState) codexRulesReady(taskID string) bool {
+func (s *treeState) rulesReady(taskID string) bool {
 	for _, start := range slices.Backward(s.ruleStarts[s.active]) {
 		if start.taskID == taskID {
-			return start.rules != nil && (start.applied || start.rules.Delivery.State == driver.RulesEmpty)
+			return start.rules != nil && (start.applied || start.rules.Bytes == 0)
 		}
 	}
 	return false
