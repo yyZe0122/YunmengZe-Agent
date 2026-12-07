@@ -164,9 +164,11 @@ TUI 要求输入和输出都连接到终端。脚本调用使用 `starscode run`
 
 内部 `session.History` 只读访问 v1 会话，首次续写旧根会话时在校验过的日志末端建立唯一的 v2 分支。`session.TreeLog` 支持在磁盘或内存中按预期序号追加 v2 事件，并提供快照分页。CLI 和 TUI 仍使用 v1 Store。[会话存储](docs/wiki/database.md#v1-历史与续写分支)
 
-本机 IPC 1.4 支持有界 JSON 帧、版本协商、幂等命令以及可恢复的树订阅。协商 `turn_deadline` 后可用可选的 `start_turn.timeout_ms`（1–86400000 毫秒）设置服务端墙钟截止。`turn_rules` 支持分页查询已提交的规则摘要和投递状态。[本机 IPC 线协议](docs/wiki/architecture.md#本机-ipc-线协议)
+本机 IPC 1.5 支持有界 JSON 帧、版本协商、幂等命令以及可恢复的树订阅。协商 `turn_deadline` 后可用可选的 `start_turn.timeout_ms`（1–86400000 毫秒）设置服务端墙钟截止。`turn_rules` 支持分页查询已提交的规则摘要和投递状态。[本机 IPC 线协议](docs/wiki/architecture.md#本机-ipc-线协议)
 
-Core 用 M2.6 统一账本记录 Codex 审批（`approval`）、Codex 普通提问和 Native `ask_user` 问答（`question`），附上从根到发起调用的完整 `lineage`。混合任务树中的孙节点发起交互时，客户端可查到三段 `lineage`。Codex 审批涵盖命令执行、文件变更及可归属到当前轮的 MCP 工具调用。`allow` 只授权当前操作。通过 IPC 1.4 协商 `human_interactions` 的客户端可用 `get_interaction` 获取待项详情，再用 `answer_approval` 或 `answer_question` 应答，实现跨端接管。Core 对每个待项最多原子消费一次。确认请求后，发起调用让槽并暂停自身的有效耗时，重新获槽时恢复计时，随后接收应答。仍在运行的兄弟调用继续计时，服务端绝对截止继续按墙钟计算。[Core 人工交互](docs/wiki/architecture.md#core-人工交互)
+协商 `turn_handoff` 和 `turn_selection` 的 Core 客户端可在空闲根轮边界切换同一棵任务树的后端。用 `prepare_handoff` 预览草稿或准备编辑后的正文，在下一次 `start_turn.handoff` 中确认，并用 `get_turn_handoff` 查询投递状态。目标打开新的 Native 私有会话或 Codex 线程，`handoff.applied` 提交后根绑定才切换。Core 在树日志中只记录交接元数据及 SHA-256 散列。[根轮交接与后端切换](docs/wiki/architecture.md#根轮交接与后端切换)
+
+Core 用 M2.6 统一账本记录 Codex 审批（`approval`）、Codex 普通提问和 Native `ask_user` 问答（`question`），附上从根到发起调用的完整 `lineage`。混合任务树中的孙节点发起交互时，客户端可查到三段 `lineage`。Codex 审批涵盖命令执行、文件变更及可归属到当前轮的 MCP 工具调用。`allow` 只授权当前操作。通过 IPC 1.4 或更高版本协商 `human_interactions` 的客户端可用 `get_interaction` 获取待项详情，再用 `answer_approval` 或 `answer_question` 应答，实现跨端接管。Core 对每个待项最多原子消费一次。确认请求后，发起调用让槽并暂停自身的有效耗时，重新获槽时恢复计时，随后接收应答。仍在运行的兄弟调用继续计时，服务端绝对截止继续按墙钟计算。[Core 人工交互](docs/wiki/architecture.md#core-人工交互)
 
 `internal/core` 通过本机 IPC 执行 Native 和 Codex 任务树。打开或续接后端会话前，Core 确定轮次选择并校验有效工具权限。每棵树同时保有一份运行租约，由已提交的树事件推进订阅游标。Core 为 Native 调用按需装配工作区 Engine，对话保存在 `platform/v2/native-sessions/`。Core 连续空闲 60 秒后撤下端点，关停过程共用一次 3 秒截止时间。[Core 生命周期](docs/wiki/architecture.md#core-生命周期)
 

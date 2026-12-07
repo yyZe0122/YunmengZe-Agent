@@ -2,7 +2,7 @@
 
 常规 CLI 和 TUI 将每个会话保存在 `<config>/sessions/<sha256_hex(session_id)>/`。目录名是完整会话 ID 的小写 SHA-256。按完整 ID 恢复时直接定位文件，并使用会话保存的工作目录。列表按更新时间倒序排列，时间相同时按 ID 升序。CLI 和 TUI 的工作区列表最多显示 200 条主会话，子会话由父会话通过 `task_id` 续接。
 
-Core 的私有 Native Store 使用同一会话文件格式，目录为 `<config>/platform/v2/native-sessions/<sha256_hex(session_id)>/`。Core 换代时从该目录恢复模型上下文，从 `platform/v2/trees/` 重放运行状态。新平台通过只读历史接口访问既有 `sessions/`。[Core 生命周期](architecture.md#core-生命周期)
+Core 的私有 Native Store 使用同一会话文件格式，目录为 `<config>/platform/v2/native-sessions/<sha256_hex(session_id)>/`。Core 换代时从 `platform/v2/trees/` 重放运行状态与生效绑定，续接 Native 时以绑定的私有会话 ID 恢复模型上下文。新平台通过只读历史接口访问既有 `sessions/`。[Core 生命周期](architecture.md#core-生命周期)
 
 | 文件 | 用途 |
 | --- | --- |
@@ -59,7 +59,7 @@ Core 在根节点的 `run.started` 和子任务的 `driver.event`（`event.type`
 
 Codex 的宿主 `tree_id` 与子节点 `task_id` 由 Core 分配，`backend_ref` 保存独立的官方线程 UUID。新 Codex 子节点的 `task.admitted` 中 `backend_ref` 为空字符串。后续以同一条 `task_start` 确认实际 UUID 并将子调用投影为 `running`。续接用已提交的实例、模型和 UUID 恢复官方会话，模型上下文由对应的 Codex 实例保存。冷重放直接从树日志恢复绑定、各线程的用量基线、规则状态和终态。[Codex 线程绑定](architecture.md#codex-宿主子任务) · [冷重放](../../internal/core/tree.go)
 
-冷重放按已提交选择恢复根节点最近的选择及子节点的初始权限上限，并校验节点绑定、角色、模式及父子权限。部分字段缺失、已记录的选择在后续起始事件中消失，或绑定与权限违反约束时，Core 返回 `storage_error`。[树记录校验](../../internal/core/tree_selection.go)
+冷重放按已提交的起始事件与交接回执恢复根节点的生效绑定，按子节点的记录恢复初始权限上限，并校验节点绑定、角色、模式及父子权限。部分字段缺失、已记录的选择在后续起始事件中消失，或绑定与权限违反约束时，Core 返回 `storage_error`。[树记录校验](../../internal/core/tree_selection.go)
 
 早期 Core（M1.3）记录可以整体缺少 `selection`。状态查询可直接重放旧树日志，首次实际续接从同工作区的 Native 私有根会话读取已存模式、模型和角色，并在新提交的 `run.started` 补齐选择。[旧根续接](../../internal/core/turn.go)
 
@@ -70,6 +70,16 @@ Native 的 `delivery.method` 为 `native_system_prompt`，Codex 为 `driver_inpu
 M1.3 的历史起始记录可同时缺少 `selection` 和 `rules`，M2.1 的历史记录带 `selection` 但没有 `rules`。两类记录均可冷重放，`turn_rules` 返回 `unrecorded` 状态。从首个带规则摘要的根轮起，根及其子任务的每条起始记录都须带完整摘要。
 
 冷重放从已提交日志验证 CRC32C。Core 在提交和重放时共用校验，检查摘要字段、层级与覆盖链、码点预算、截断标记、字节数和哈希格式，并将回执与当次起始事件的运行、节点、序号和哈希核对。摘要残缺、格式回退及错绑或重复回执均返回 `storage_error`。历史校验只使用当时已提交的记录。[树记录重放](../../internal/core/tree.go)
+
+### 轮次交接记录
+
+交接轮的 `run.started.selection` 记录目标选择及新 `backend_ref`。同条事件的 `handoff` 对象保存源绑定 `source`（`seq` 和 `selection`）、启动前的树头 `base_seq`、正文长度 `bytes`、正文散列 `sha256` 及确认散列 `confirmation_sha256`。`source.seq` 指向源绑定生效的事件，`base_seq` 指向启动前最后一条提交。树日志中的序号为 JSON 整数。[起始记录](../../internal/core/turn.go) · [交接元数据](../../internal/core/tree_handoff.go)
+
+`handoff.applied` 记录 `run_id`、根 `task_id`、对应 `run.started` 的 `start_seq`、目标 `backend_ref` 和正文 `sha256`。热提交与冷重放都校验源绑定、序号与确认散列，并拒绝目标复用已记录的根或子节点后端标识。每次交接只接受一条匹配活动根调用的投递回执，且非空规则包须先有 `rules.applied`。回执的提交序号成为目标绑定的生效序号。若本轮结束时仍无回执，则源绑定继续生效。[回执校验](../../internal/core/tree_handoff.go) · [根绑定投影](../../internal/core/tree.go)
+
+Core 的树事件、快照及 `get_turn_handoff` 对交接只承载元数据。正文经 `prepare_handoff` 响应、确认请求和当轮内存传递至目标后端。Native 将合成用户消息按普通消息保存到目标私有会话，再检查首个请求的窗口准入。Codex 正文随 `turn/start` 进入目标官方线程的输入历史。交接轮的 `run.finished.error` 使用固定错误码或空值，例如 `handoff_context_overflow`、`handoff_delivery_unconfirmed` 和 `handoff_turn_failed`。[Native 消息保存](../../internal/agent/loop.go) · [Codex 首轮输入](../../internal/driver/codex/turn.go) · [交接轮终态](../../internal/core/scheduler_turn.go)
+
+重放已提交的起始、回执和终态即可重建该轮的投递状态。后续普通轮读取仍生效的根会话或官方线程。Native 根的私有会话 ID 由绑定确定，Codex 的续接标识、用量基线和宿主任务注册均按官方实例与线程确定。历史子节点继续按自己的绑定与父边续接。[绑定与用量](../../internal/core/tree_handoff.go) · [普通续轮](../../internal/core/turn.go) · [IPC 交接查询](architecture.md#轮次交接请求)
 
 ### 任务树准入与重放
 

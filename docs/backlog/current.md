@@ -12,10 +12,11 @@ M3.4A 将 Codex 原生审批和提问接入 Core 账本与 IPC 1.4，并在新�
 
 M3.4T 接入 Codex 宿主子任务和等待让槽，支持原节点续接及单槽 `Native → Codex → Native` 三层混合任务树。[Codex 宿主子任务](../wiki/architecture.md#codex-宿主子任务) · [Core 执行槽调度](../wiki/architecture.md#core-执行槽调度)
 
+M4.1 通过本机 IPC 1.5 支持在空闲根轮边界确认交接摘要并切换后端。[根轮交接与后端切换](../wiki/architecture.md#根轮交接与后端切换)
+
 | 范围 | 待实现 |
 | --- | --- |
 | Core 客户端接入 | 将 CLI、TUI 与桌面端接入本机线协议，支持按需启动 Core、订阅并接管活动轮次，通过已实现的 [IPC 1.4 人工交互能力](../wiki/architecture.md#本机-ipc-线协议) 查看和应答待项。 |
-| 轮次交接（M4.1） | 在轮次边界由用户确认交接摘要后切换后端。 |
 | Claude Code Driver（M4.2） | 接入 Claude Code 官方运行时，使用受支持的规则、审批与权限入口。 |
 | ACP Driver（M4.3） | 接入 ACP 官方运行时并核验具体实现的认证目录映射、规则入口及权限能力。 |
 | Windows 桌面端 | 用 Tauri 2 提供桌面薄壳，通过本机 IPC 查看活动轮次并应答人工待项。桌面端与 TUI 可接管同一轮次。 |
