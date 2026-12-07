@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -35,14 +36,30 @@ type event struct {
 	Args, EnvKeys                            []string
 	AuthRoot, Home, UserProfile, Lang        string
 	Leaked, WorkspaceOnPath                  bool
+	AppendSystemPrompt                       *string         `json:",omitempty"`
+	SystemPromptSnapshot                     *bool           `json:",omitempty"`
+	UUID, Role, Content, RequestSubtype      string          `json:",omitempty"`
+	RuleReceipt                              string          `json:",omitempty"`
+	ParentToolUseID                          json.RawMessage `json:",omitempty"`
+	ClientComposed                           bool            `json:",omitempty"`
 }
 
 type inputFrame struct {
-	Type      string `json:"type"`
-	RequestID string `json:"request_id"`
-	Request   struct {
-		Subtype string `json:"subtype"`
-		Hooks   map[string][]struct {
+	Type            string          `json:"type"`
+	RequestID       string          `json:"request_id"`
+	SessionID       string          `json:"session_id"`
+	UUID            string          `json:"uuid"`
+	ParentToolUseID json.RawMessage `json:"parent_tool_use_id"`
+	ClientComposed  bool            `json:"client_composed"`
+	Message         struct {
+		Role    string `json:"role"`
+		Content string `json:"content"`
+	} `json:"message"`
+	Request struct {
+		Subtype              string  `json:"subtype"`
+		AppendSystemPrompt   *string `json:"appendSystemPrompt"`
+		SystemPromptSnapshot *bool   `json:"systemPromptSnapshot"`
+		Hooks                map[string][]struct {
 			CallbackIDs []string `json:"hookCallbackIds"`
 		} `json:"hooks"`
 	} `json:"request"`
@@ -132,7 +149,10 @@ func run(args []string) error {
 		len(hooks) != 1 || len(hooks[0].CallbackIDs) != 1 || hooks[0].CallbackIDs[0] == "" {
 		return errors.New("fixture expected initialize with a SessionStart callback")
 	}
-	if err := record(event{Kind: "initialize", PID: pid, SessionID: ref, Source: source}); err != nil {
+	if err := record(event{
+		Kind: "initialize", PID: pid, SessionID: ref, Source: source,
+		AppendSystemPrompt: init.Request.AppendSystemPrompt, SystemPromptSnapshot: init.Request.SystemPromptSnapshot,
+	}); err != nil {
 		return err
 	}
 	if test.Mode == "stall" {
@@ -246,13 +266,10 @@ func run(args []string) error {
 		callbackID, hookEvent = "unregistered", "PreToolUse"
 	case "blocked-stdin":
 		hookID = strings.Repeat("x", 768<<10)
-	case "descendant":
-		child := exec.Command(exe, "--fixture-descendant")
-		child.Stdout, child.Stderr = os.Stdout, os.Stderr
-		if err := child.Start(); err != nil {
+	case "descendant", "turn-hold", "turn-blocked-stdin":
+		if err := startDescendant(exe); err != nil {
 			return err
 		}
-		go func() { _ = child.Wait() }()
 	}
 	if err := writeFrame(map[string]any{
 		"type": "control_request", "request_id": hookID, "request": map[string]any{
@@ -310,7 +327,20 @@ func run(args []string) error {
 			return err
 		}
 	}
+	if strings.HasPrefix(test.Mode, "turn-") {
+		return runTurn(in, test.Mode, ref, slices.Contains(args, "--replay-user-messages"))
+	}
 	return collectInput(in)
+}
+
+func startDescendant(exe string) error {
+	child := exec.Command(exe, "--fixture-descendant")
+	child.Stdout, child.Stderr = os.Stdout, os.Stderr
+	if err := child.Start(); err != nil {
+		return err
+	}
+	go func() { _ = child.Wait() }()
+	return nil
 }
 
 func readScenario(out *scenario) error {
@@ -358,7 +388,18 @@ func readInput(in *bufio.Reader) (inputFrame, error) {
 	if err := json.Unmarshal(line, &frame); err != nil {
 		return frame, errors.New("invalid input to fixture")
 	}
-	if err := record(event{Kind: "input:" + frame.Type, PID: os.Getpid()}); err != nil {
+	item := event{Kind: "input:" + frame.Type, PID: os.Getpid(), RequestSubtype: frame.Request.Subtype}
+	if frame.Type == "user" {
+		item.SessionID, item.UUID = frame.SessionID, frame.UUID
+		item.Role, item.Content = frame.Message.Role, frame.Message.Content
+		item.ParentToolUseID, item.ClientComposed = frame.ParentToolUseID, frame.ClientComposed
+		data, err := os.ReadFile("fixture-rules-receipt")
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return frame, err
+		}
+		item.RuleReceipt = string(data)
+	}
+	if err := record(item); err != nil {
 		return frame, err
 	}
 	return frame, nil

@@ -76,6 +76,12 @@ type fixtureEvent struct {
 	Args, EnvKeys                            []string
 	AuthRoot, Home, UserProfile, Lang        string
 	Leaked, WorkspaceOnPath                  bool
+	AppendSystemPrompt                       *string
+	SystemPromptSnapshot                     *bool
+	UUID, Role, Content, RequestSubtype      string
+	RuleReceipt                              string
+	ParentToolUseID                          json.RawMessage
+	ClientComposed                           bool
 }
 
 func newFixture(t *testing.T, mode string) fixture {
@@ -357,9 +363,6 @@ func TestOpenCloseAndResumeEmptySession(t *testing.T) {
 			ref := h.Ref()
 			if !sessionIDPattern.MatchString(ref) || ref[14] != '4' {
 				t.Fatalf("Open ref = %q, want canonical UUIDv4", ref)
-			}
-			if text, err := h.RunTurn(t.Context(), "this must stay in the host", driver.TurnOptions{}); text != "" || !errors.Is(err, ErrTurnUnavailable) {
-				t.Fatalf("RunTurn returned %q, %v", text, err)
 			}
 			closeTree(t, h)
 			file := filepath.Join(f.authRoot, "fixture-sessions", ref)

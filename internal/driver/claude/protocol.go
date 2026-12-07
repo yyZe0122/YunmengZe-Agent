@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
+
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 )
 
 const (
@@ -15,10 +17,24 @@ const (
 )
 
 type streamFrame struct {
-	Type      string          `json:"type"`
-	RequestID string          `json:"request_id"`
-	Request   json.RawMessage `json:"request"`
-	Response  json.RawMessage `json:"response"`
+	Type            string          `json:"type"`
+	RequestID       string          `json:"request_id"`
+	Request         json.RawMessage `json:"request"`
+	Response        json.RawMessage `json:"response"`
+	SessionID       string          `json:"session_id"`
+	ParentToolUseID *string         `json:"parent_tool_use_id"`
+	UUID            string          `json:"uuid"`
+	IsReplay        bool            `json:"isReplay"`
+	Message         json.RawMessage `json:"message"`
+	Event           json.RawMessage `json:"event"`
+	Subtype         string          `json:"subtype"`
+	IsError         *bool           `json:"is_error"`
+	TerminalReason  string          `json:"terminal_reason"`
+	Usage           json.RawMessage `json:"usage"`
+}
+
+func (f streamFrame) rootOf(ref string) bool {
+	return f.SessionID == ref && f.ParentToolUseID == nil
 }
 
 type initializeResponse struct {
@@ -40,12 +56,13 @@ type hookCallback struct {
 	} `json:"input"`
 }
 
-func bindSession(work, startup context.Context, cmd *exec.Cmd, ref, cwd, source string) (*Handle, error) {
+func bindSession(work, startup context.Context, cmd *exec.Cmd, ref, cwd, source string, rules driver.RuleBundle) (*Handle, error) {
 	p, err := startManaged(cmd)
 	if err != nil {
 		return nil, err
 	}
 	h := newHandle(work, p, ref)
+	h.rules, h.resuming = rules, source == "resume"
 	frames, bound := make(chan streamFrame), make(chan struct{})
 	go h.readStdout(frames, bound)
 	if err := h.initialize(startup, frames, cwd, source); err != nil {
@@ -64,13 +81,13 @@ func (h *Handle) initialize(ctx context.Context, frames <-chan streamFrame, cwd,
 	request := map[string]any{
 		"type": "control_request", "request_id": initializeID,
 		"request": map[string]any{
-			"subtype": "initialize",
+			"subtype": "initialize", "appendSystemPrompt": h.rules.Text, "systemPromptSnapshot": false,
 			"hooks": map[string][]map[string]any{
 				"SessionStart": {{"hookCallbackIds": []string{sessionStartHook}}},
 			},
 		},
 	}
-	if err := h.send(ctx, request); err != nil {
+	if err := h.send(ctx, request, false); err != nil {
 		return err
 	}
 	var initialized, identified bool
@@ -105,7 +122,7 @@ func (h *Handle) initialize(ctx context.Context, frames <-chan streamFrame, cwd,
 				"response": map[string]any{
 					"subtype": "success", "request_id": frame.RequestID, "response": struct{}{},
 				},
-			}); err != nil {
+			}, false); err != nil {
 				return err
 			}
 			identified = true

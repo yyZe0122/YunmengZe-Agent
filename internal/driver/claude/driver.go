@@ -4,7 +4,6 @@ package claude
 import (
 	"context"
 	"crypto/rand"
-	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -22,10 +21,7 @@ const (
 	startupWait   = 10 * time.Second
 )
 
-var (
-	sessionIDPattern   = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
-	ErrTurnUnavailable = errors.New("Claude Code turn execution is unavailable")
-)
+var sessionIDPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 
 type Driver struct {
 	instance  providerconfig.OfficialInstance
@@ -42,7 +38,7 @@ func NewDriver(instance providerconfig.OfficialInstance, configDir string, ephem
 func (Driver) Describe() driver.Capabilities {
 	return driver.Capabilities{
 		Modes: []driver.Mode{driver.Agent}, Effects: driver.MutatingEffects,
-		NativeResume: true, NeedsApprovalBridge: true,
+		NativeResume: true, NeedsApprovalBridge: true, SupportsHandoff: true,
 	}
 }
 
@@ -119,7 +115,7 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (dri
 		"--verbose", "--include-partial-messages", "--replay-user-messages",
 		"--setting-sources=", "--strict-mcp-config", "--model", model, sessionFlag+ref,
 	)
-	h, err := bindSession(ctx, startup, launchCommand(launch, args...), ref, launch.Dir, source)
+	h, err := bindSession(ctx, startup, launchCommand(launch, args...), ref, launch.Dir, source, spec.Rules)
 	if err != nil {
 		return nil, err
 	}

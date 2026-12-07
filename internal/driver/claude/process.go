@@ -24,7 +24,10 @@ const (
 	teardownWait    = 3 * time.Second
 )
 
-var errProcessExit = errors.New("unexpected exit or EOF from Claude Code")
+var (
+	errProcessExit = errors.New("unexpected exit or EOF from Claude Code")
+	errClosing     = errors.New("Claude Code session is closing")
+)
 
 func launchCommand(launch agentenv.Launch, args ...string) *exec.Cmd {
 	cmd := exec.Command(launch.Path, args...)
@@ -94,10 +97,19 @@ func probeVersion(ctx context.Context, launch agentenv.Launch) (err error) {
 
 type Handle struct {
 	ref          string
+	rules        driver.RuleBundle
+	resuming     bool
 	process      *proctree.InteractiveProcess
+	work         context.Context
 	stopping     chan struct{}
 	stopOnce     sync.Once
 	stopWork     func() bool
+	ran          atomic.Bool
+	userStarted  atomic.Bool
+	turnUser     atomic.Pointer[userFrame]
+	turnDone     chan struct{}
+	turnFrames   chan streamFrame
+	writeSlot    chan struct{}
 	stdoutDone   chan struct{}
 	streamFailed chan struct{}
 	streamErr    error // published by closing streamFailed
@@ -108,7 +120,8 @@ var _ driver.Handle = (*Handle)(nil)
 
 func newHandle(work context.Context, process *proctree.InteractiveProcess, ref string) *Handle {
 	h := &Handle{
-		ref: ref, process: process, stopping: make(chan struct{}),
+		ref: ref, process: process, work: work, stopping: make(chan struct{}),
+		turnDone: make(chan struct{}), turnFrames: make(chan streamFrame), writeSlot: make(chan struct{}, 1),
 		stdoutDone: make(chan struct{}), streamFailed: make(chan struct{}),
 	}
 	// An already canceled work context can start the callback before AfterFunc returns.
@@ -117,6 +130,14 @@ func newHandle(work context.Context, process *proctree.InteractiveProcess, ref s
 		<-watchReady
 		cleanup, cancel := failureCleanup(work)
 		defer cancel()
+		if h.ran.Load() {
+			// RunTurn forwards binding cancellation and gives interrupt the first write.
+			select {
+			case <-h.turnDone:
+			case <-h.stopping:
+			case <-cleanup.Done():
+			}
+		}
 		_ = h.shutdown(cleanup)
 	})
 	close(watchReady)
@@ -124,13 +145,6 @@ func newHandle(work context.Context, process *proctree.InteractiveProcess, ref s
 }
 
 func (h *Handle) Ref() string { return h.ref }
-
-func (h *Handle) RunTurn(ctx context.Context, _ string, _ driver.TurnOptions) (string, error) {
-	if err := h.checkLive(ctx); err != nil {
-		return "", err
-	}
-	return "", ErrTurnUnavailable
-}
 
 func (h *Handle) Close(ctx context.Context) error {
 	if ctx == nil {
@@ -173,33 +187,75 @@ func (h *Handle) ReclaimScope() string {
 	return proctree.Unconfirmed
 }
 
-func (h *Handle) readStdout(frames chan<- streamFrame, bound <-chan struct{}) {
+func (h *Handle) readStdout(binding chan<- streamFrame, bound <-chan struct{}) {
 	defer close(h.stdoutDone)
 	r := bufio.NewReaderSize(h.process.Stdout, maxProtocolLine)
+	var userReplayed, deliveredResult bool
 	for {
-		frame, err := h.readFrame(r)
+		line, readErr := r.ReadSlice('\n')
+		frame, err := h.decodeFrame(line, readErr)
 		if err != nil {
-			if err != io.EOF {
-				h.streamErr = err
-				close(h.streamFailed)
-				if !h.isStopping() {
-					go func() { _ = h.shutdown(context.Background()) }()
-				}
+			if err != io.EOF && !(err == errProcessExit && deliveredResult) {
+				h.failStream(err)
 			}
 			break
 		}
 		select {
-		case frames <- frame:
+		case binding <- frame:
+			continue
 		case <-bound:
-			// With no active turn, keep draining and checking the stream.
+		case <-h.stopping:
+			continue
+		}
+		if frame.Type == "control_request" {
+			h.failStream(errControlRequest)
+			break
+		}
+		if !frame.rootOf(h.ref) {
+			continue
+		}
+		if !userReplayed {
+			user := h.turnUser.Load()
+			if user == nil {
+				continue
+			}
+			// A matching replay proves the peer read this user frame in full.
+			// Keep draining pre-replay output while stdin may still be blocked.
+			if frame.replays(user) {
+				userReplayed = true
+			} else if !h.resuming && !user.ClientComposed && h.userStarted.Load() &&
+				(frame.Type == "stream_event" || frame.Type == "assistant" || frame.Type == "result") {
+				// A fresh non-handoff session has no resumed background tasks;
+				// do not silently drop turn output if the replay arrives later.
+				userReplayed = true
+			} else {
+				if user.ClientComposed && (frame.Type == "stream_event" || frame.Type == "assistant" || frame.Type == "result") {
+					h.failStream(errors.New("Claude Code sent turn output before replaying the handoff message"))
+					break
+				}
+				continue
+			}
+		}
+		select {
+		case h.turnFrames <- frame:
+			// EOF after the root terminal frame is an orderly end of stdout.
+			deliveredResult = deliveredResult || frame.Type == "result"
+		case <-h.turnDone:
 		case <-h.stopping:
 		}
 	}
 	_, _ = io.Copy(io.Discard, r)
 }
 
-func (h *Handle) readFrame(r *bufio.Reader) (frame streamFrame, err error) {
-	line, err := r.ReadSlice('\n')
+func (h *Handle) failStream(err error) {
+	h.streamErr = err
+	close(h.streamFailed)
+	if !h.isStopping() {
+		go func() { _ = h.shutdown(context.Background()) }()
+	}
+}
+
+func (h *Handle) decodeFrame(line []byte, err error) (frame streamFrame, _ error) {
 	switch {
 	case errors.Is(err, bufio.ErrBufferFull):
 		return frame, errors.New("Claude Code stdout line exceeds 1 MiB")
@@ -218,17 +274,34 @@ func (h *Handle) readFrame(r *bufio.Reader) (frame streamFrame, err error) {
 	}
 }
 
-func (h *Handle) send(ctx context.Context, message any) error {
+func (h *Handle) send(ctx context.Context, message any, startTurn bool) error {
 	if err := h.checkLive(ctx); err != nil {
 		return err
 	}
 	line, err := json.Marshal(message)
 	if err != nil || len(line)+1 > maxProtocolLine {
-		return errors.New("invalid or oversized Claude Code control frame")
+		return errors.New("invalid or oversized Claude Code input frame")
 	}
 	line = append(line, '\n')
+	select {
+	case h.writeSlot <- struct{}{}:
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	case <-h.streamFailed:
+		return h.streamErr
+	case <-h.stopping:
+		return h.checkLive(ctx)
+	}
 	finished := make(chan error, 1)
 	go func() {
+		defer func() { <-h.writeSlot }()
+		if err := h.checkLive(ctx); err != nil {
+			finished <- err
+			return
+		}
+		if startTurn {
+			h.userStarted.Store(true)
+		}
 		// Shutdown may need to terminate the child to free a blocked native write.
 		if n, err := h.process.Stdin.Write(line); err != nil || n != len(line) {
 			finished <- errors.New("could not write Claude Code stdin")
@@ -238,13 +311,18 @@ func (h *Handle) send(ctx context.Context, message any) error {
 	}()
 	select {
 	case err := <-finished:
+		if err != nil {
+			if cause := h.checkLive(ctx); cause != nil {
+				return cause
+			}
+		}
 		return err
 	case <-ctx.Done():
 		return context.Cause(ctx)
 	case <-h.streamFailed:
 		return h.streamErr
-	case <-h.process.Done():
-		return errProcessExit
+	case <-h.stopping:
+		return h.checkLive(ctx)
 	}
 }
 
@@ -264,6 +342,24 @@ func (h *Handle) next(ctx context.Context, frames <-chan streamFrame) (streamFra
 	}
 }
 
+func (h *Handle) nextTurn(ctx context.Context) (streamFrame, error) {
+	if err := workError(ctx); err != nil {
+		return streamFrame{}, err
+	}
+	// The reader publishes EOF after delivering the last frame. Root exit can
+	// race with the last result still being read from the managed pipe.
+	select {
+	case frame := <-h.turnFrames:
+		return frame, workError(ctx)
+	case <-ctx.Done():
+		return streamFrame{}, context.Cause(ctx)
+	case <-h.streamFailed:
+		return streamFrame{}, h.streamErr
+	case <-h.stopping:
+		return streamFrame{}, h.checkLive(ctx)
+	}
+}
+
 func (h *Handle) checkLive(ctx context.Context) error {
 	if err := workError(ctx); err != nil {
 		return err
@@ -275,7 +371,7 @@ func (h *Handle) checkLive(ctx context.Context) error {
 	}
 	select {
 	case <-h.stopping:
-		return errors.New("Claude Code session is closing")
+		return errClosing
 	case <-h.process.Done():
 		return errProcessExit
 	default:
