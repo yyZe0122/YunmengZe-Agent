@@ -36,7 +36,7 @@ func TestInteractionFreezesOnlyCallingBudgetThroughQueue(t *testing.T) {
 				gotB := make(chan interactionOutcome, 1)
 				batch := make(chan []driver.TaskResult, 1)
 				go func() {
-					batch <- a.opts.Tasks.Dispatch(a.ctx, []driver.TaskWork{
+					batch <- dispatchTaskResults(a.opts.Tasks, a.ctx, []driver.TaskWork{
 						task(2*time.Second, func(ctx context.Context, node AdmittedNode, opts driver.TurnOptions) (string, error) {
 							enteredB <- node.ParentRef
 							time.Sleep(250 * time.Millisecond)
@@ -132,7 +132,7 @@ func TestInteractionWaitingStillExpiresOnAncestorBudgetAndWallDeadline(t *testin
 					finished := make(chan []driver.TaskResult, 1)
 					delivered := make(chan interactionOutcome, 1)
 					go func() {
-						finished <- root.opts.Tasks.Dispatch(root.ctx, []driver.TaskWork{{
+						finished <- dispatchTaskResults(root.opts.Tasks, root.ctx, []driver.TaskWork{{
 							Spec: taskSpec("ledger", driver.Agent),
 							Run: func(ctx context.Context, node AdmittedNode, opts driver.TurnOptions) (string, error) {
 								ref <- node.ParentRef
@@ -289,7 +289,7 @@ func TestInteractionLegacyMeterUsesFrozenDurationForAdmission(t *testing.T) {
 		tooMany.Budget.Steps = new(3)
 		_, err := root.opts.Tasks.Admit(root.ctx, tooMany)
 		taskFailure(t, err, driver.TaskBudgetExceeded)
-		out := root.opts.Tasks.Dispatch(root.ctx, []driver.TaskWork{{Spec: spec, Run: func(context.Context, AdmittedNode, driver.TurnOptions) (string, error) {
+		out := dispatchTaskResults(root.opts.Tasks, root.ctx, []driver.TaskWork{{Spec: spec, Run: func(context.Context, AdmittedNode, driver.TurnOptions) (string, error) {
 			return "child completed", nil
 		}}})[0]
 		budget := out.Node.Budget

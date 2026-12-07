@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 )
 
@@ -13,11 +14,12 @@ const schedulerVersion = 1
 type cancelReason string
 
 const (
-	cancelRun      cancelReason = "cancel_run"
-	cancelSubtree  cancelReason = "cancel_subtree"
-	cancelDeadline cancelReason = "deadline"
-	cancelClosing  cancelReason = "core_closing"
-	cancelFailure  cancelReason = "failed"
+	cancelRun                cancelReason = "cancel_run"
+	cancelSubtree            cancelReason = "cancel_subtree"
+	cancelDeadline           cancelReason = "deadline"
+	cancelClosing            cancelReason = "core_closing"
+	cancelFailure            cancelReason = "failed"
+	cancelBackendInterrupted cancelReason = "backend_interrupted"
 )
 
 type taskStateRecord struct {
@@ -69,6 +71,10 @@ func (s *treeState) checkTaskCancel(row taskCancelRecord) error {
 		if row.TaskID != s.view.TreeID {
 			return errors.New("root cancellation requires the root call")
 		}
+	case cancelBackendInterrupted:
+		if call.selection.Driver != codex.ID || !call.started || !s.codexRulesReady(row.TaskID) {
+			return errors.New("backend interruption requires a started Codex turn with confirmed rules")
+		}
 	case cancelSubtree, cancelDeadline, cancelFailure:
 	default:
 		return errors.New("invalid task cancellation reason")
@@ -89,6 +95,9 @@ func (s *treeState) projectTaskState(view localipc.TreeView, row taskStateRecord
 	case waiting:
 		if call.state != running || s.cancelledScope(row.TaskID) || len(row.Children) == 0 {
 			return bad, errors.New("a running call must yield to a nonempty batch")
+		}
+		if call.selection.Driver == codex.ID && len(row.Children) != 1 {
+			return bad, errors.New("a Codex call must yield to exactly one child")
 		}
 		children := make(map[int64]string)
 		for id, child := range s.calls {
@@ -113,8 +122,8 @@ func (s *treeState) projectTaskState(view localipc.TreeView, row taskStateRecord
 		}
 	case running:
 		if call.state != queued || s.cancelledScope(row.TaskID) ||
-			(row.TaskID != s.view.TreeID && call.selection.Driver == driver.NativeID && !call.started) {
-			return bad, errors.New("running event requires a ready call and an actual Native start")
+			(row.TaskID != s.view.TreeID && (call.selection.Driver == driver.NativeID || call.selection.Driver == codex.ID) && !call.started) {
+			return bad, errors.New("running event requires a ready call and its actual start")
 		}
 	case failed, cancelled:
 		if row.TaskID == s.view.TreeID || call.started || (call.state != admitted && call.state != queued) ||
@@ -138,9 +147,11 @@ func (s *treeState) projectRunFinish(view localipc.TreeView, row finishRecord) (
 	call := s.calls[root]
 	state := row.State
 	valid := s.validTaskTerminal(root, state)
-	if row.BackendInterrupted {
+	if row.BackendInterrupted && call.cancelReason != cancelBackendInterrupted {
 		valid = state == cancelled && call.state == running && call.cancelReason == "" &&
 			!s.liveChildren(root) && call.interaction.ID == ""
+	} else if !row.BackendInterrupted && call.cancelReason == cancelBackendInterrupted {
+		valid = false
 	}
 	if !driver.TaskTerminal(state).Valid() || !liveTaskState(call.state) ||
 		(state == completed && call.state != running) || !valid {
@@ -178,7 +189,9 @@ func (s *treeState) checkScheduledOutput(row outputRecord) error {
 	}
 	if event.Type == "task_end" {
 		if root || !call.started || !event.State.Valid() || row.Selection != (selectionRecord{}) ||
-			(event.State == driver.TaskCompleted && call.state != running) || !s.validTaskTerminal(id, string(event.State)) {
+			(event.State == driver.TaskCompleted && call.state != running) ||
+			row.BackendInterrupted != (call.cancelReason == cancelBackendInterrupted) ||
+			!s.validTaskTerminal(id, string(event.State)) {
 			return errors.New("invalid started child terminal output")
 		}
 		return nil
@@ -187,9 +200,23 @@ func (s *treeState) checkScheduledOutput(row outputRecord) error {
 		return errors.New("unexpected terminal state or output after cancellation")
 	}
 	if event.Type == "task_start" {
-		if root || call.selection.Driver != driver.NativeID || call.state != queued || call.started ||
-			driver.Selection(row.Selection) != call.selection || event.Text != call.selection.Role || !s.worktreeReady(id) {
-			return errors.New("native task start does not match a queued admission")
+		if root || call.state != queued || call.started || event.Text != call.selection.Role || !s.worktreeReady(id) {
+			return errors.New("task start does not match a queued admission")
+		}
+		actual, admitted := driver.Selection(row.Selection), call.selection
+		switch admitted.Driver {
+		case codex.ID:
+			if !codex.ValidThreadID(actual.BackendRef) || (admitted.BackendRef != "" && admitted.BackendRef != actual.BackendRef) ||
+				s.boundToAnotherTask(id, actual) {
+				return errors.New("task start has an incompatible Codex thread binding")
+			}
+			admitted.BackendRef = actual.BackendRef
+		case driver.NativeID:
+		default:
+			return errors.New("driver does not record a child start")
+		}
+		if actual != admitted {
+			return errors.New("task start changed the admitted selection")
 		}
 		return nil
 	}
@@ -200,6 +227,16 @@ func (s *treeState) checkScheduledOutput(row outputRecord) error {
 		return errors.New("question tool event contains private text")
 	}
 	return nil
+}
+
+func (s *treeState) boundToAnotherTask(id string, actual driver.Selection) bool {
+	for taskID, node := range s.nodes {
+		if taskID != id && node.selection.Driver == codex.ID && node.selection.Provider == actual.Provider &&
+			node.selection.BackendRef == actual.BackendRef {
+			return true
+		}
+	}
+	return false
 }
 
 // A terminal child advances its waiting parent in the same publication.

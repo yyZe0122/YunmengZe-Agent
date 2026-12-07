@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"time"
 
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
@@ -62,11 +63,12 @@ type Driver interface {
 }
 
 type TurnSpec struct {
-	Workspace  string
-	Selection  Selection
-	ModelID    string // provider wire ID, independent of Selection.Model
-	Rules      RuleBundle
-	PriorUsage providerapi.Usage // committed usage of the bound thread before a resume
+	Workspace      string
+	Selection      Selection
+	ModelID        string // provider wire ID, independent of Selection.Model
+	Rules          RuleBundle
+	PriorUsage     providerapi.Usage // committed usage of the bound thread before a resume
+	TaskRegistered bool              // confirmed initial tool registration on an official resume
 }
 
 // Handle is owned by the caller. Ref is a non-sensitive continuation ID.
@@ -83,8 +85,11 @@ type TaskHooks struct {
 	BindInteractionClock func(InteractionClock)
 	// Lookup verifies ownership for the active parent. An owned legacy Native
 	// child may have a zero Selection if its history predates selections.
-	Lookup   func(taskID string) (Selection, bool)
-	Admit    func(context.Context, NodeSpec) (AdmittedNode, error)
-	Dispatch func(context.Context, []TaskWork) []TaskResult
-	Cancel   func(Cancellation)
+	Lookup func(taskID string) (Selection, bool)
+	Admit  func(context.Context, NodeSpec) (AdmittedNode, error)
+	// Dispatch reports a parent handoff error separately from the child results.
+	Dispatch func(context.Context, []TaskWork) ([]TaskResult, error)
+	// ToolTimeout optionally shortens the hosted dynamic task call's wall-clock limit.
+	ToolTimeout time.Duration
+	Cancel      func(Cancellation)
 }

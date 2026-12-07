@@ -44,7 +44,7 @@ func TestInteractionCancellationClosesScopeAtEveryStage(t *testing.T) {
 							spec.Budget.Deadline = new(time.Now().Add(time.Second))
 						}
 						go func() {
-							batch <- root.opts.Tasks.Dispatch(root.ctx, []driver.TaskWork{
+							batch <- dispatchTaskResults(root.opts.Tasks, root.ctx, []driver.TaskWork{
 								{Spec: spec, Run: func(ctx context.Context, node AdmittedNode, opts driver.TurnOptions) (string, error) {
 									child <- node.ParentRef
 									out := makeInteraction(ctx, opts, kind)
@@ -162,7 +162,7 @@ func TestInteractionOneRootMarkerClosesAllPendingKinds(t *testing.T) {
 			}
 		}
 		go func() {
-			batch <- root.opts.Tasks.Dispatch(root.ctx, []driver.TaskWork{work(localipc.ApprovalKind), work(localipc.QuestionKind)})
+			batch <- dispatchTaskResults(root.opts.Tasks, root.ctx, []driver.TaskWork{work(localipc.ApprovalKind), work(localipc.QuestionKind)})
 		}()
 		synctest.Wait()
 		if view := taskTreeView(t, c, start.TreeID); len(view.Pending) != 2 {
@@ -229,7 +229,7 @@ func TestInteractionChildDeadlineBeforeAppendLeavesSiblingRunning(t *testing.T) 
 					defer releaseSibling()
 					batch := make(chan []driver.TaskResult, 1)
 					go func() {
-						batch <- root.opts.Tasks.Dispatch(root.ctx, []driver.TaskWork{
+						batch <- dispatchTaskResults(root.opts.Tasks, root.ctx, []driver.TaskWork{
 							{Spec: spec, Run: func(ctx context.Context, node AdmittedNode, opts driver.TurnOptions) (string, error) {
 								<-siblingReady
 								child <- node.ParentRef
@@ -465,4 +465,9 @@ func TestInteractionConfirmationUsesOriginalCutoffDespiteLateTimerAndClose(t *te
 			})
 		}
 	}
+}
+
+func dispatchTaskResults(hooks driver.TaskHooks, ctx context.Context, work []driver.TaskWork) []driver.TaskResult {
+	results, _ := hooks.Dispatch(ctx, work)
+	return results
 }

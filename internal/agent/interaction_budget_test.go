@@ -25,7 +25,7 @@ func TestHostedInteractionClockIsBoundToFullAdmission(t *testing.T) {
 		defer cancelB()
 		other, cancelC := b.taskContext(ctx, p, sibling, driver.TaskBudget{Duration: 4 * time.Second})
 		defer cancelC()
-		clock := b.interactionClock(ask)
+		clock := b.interactionClock(ask, false)
 		for _, wrong := range []driver.ParentRef{
 			{TreeID: "other", RunID: "run", TaskID: "B", Seq: 3}, {TreeID: "A", RunID: "new", TaskID: "B", Seq: 3},
 			{TreeID: "A", RunID: "run", TaskID: "other", Seq: 3}, {TreeID: "A", RunID: "run", TaskID: "B", Seq: 5},
@@ -55,7 +55,7 @@ func TestHostedInteractionClockIsBoundToFullAdmission(t *testing.T) {
 		if got, _ := b.sample(root, ask); got.Remaining.Duration != 1250*time.Millisecond {
 			t.Fatalf("clock did not resume at slot grant: %+v", got)
 		}
-		rootClock := b.interactionClock(root)
+		rootClock := b.interactionClock(root, true)
 		if err := rootClock(root, time.Now(), true); err != nil {
 			t.Fatal(err)
 		}

@@ -72,7 +72,7 @@ type RunOptions struct {
 	RulesApplied  driver.RuleReceipt
 	taskStart     func() (driver.RuleReceipt, error)
 	taskEnd       func(error)
-	taskParent    session.Session
+	taskParentID  string
 	taskWorkspace string
 	worktree      *os.Root
 }

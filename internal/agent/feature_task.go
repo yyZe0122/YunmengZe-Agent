@@ -7,7 +7,6 @@ import (
 	"errors"
 	"os"
 	"slices"
-	"strings"
 	"sync"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
@@ -24,14 +23,7 @@ func NativeCapabilities() driver.Capabilities {
 	}
 }
 
-type taskRequest struct {
-	Prompt      string  `json:"prompt"`
-	Kind        *string `json:"kind"`
-	Model       *string `json:"model"`
-	ID          string  `json:"task_id"`
-	Independent bool    `json:"independent"`
-	Worktree    *bool   `json:"worktree"`
-}
+type taskRequest = driver.TaskArguments
 
 type hostedTaskPlan struct {
 	parent context.Context
@@ -57,41 +49,55 @@ func (e *Engine) registerTask(r *tools.Registry, s session.Session, options RunO
 		description = "Delegate substantial separable work. Explore is always read-only. Set independent=true only when there are no dependencies or overlapping write paths with siblings. The parent integrates and verifies results. Supply the returned task_id to continue an existing child. Children inherit plan restrictions."
 	}
 	r.Register(tools.Tool{Name: "task", ReadOnly: true, RootOnly: !hosted, Effects: driver.Task, Description: description, Schema: tools.Schema(schema, "prompt"), Handler: func(ctx context.Context, env tools.Env, raw json.RawMessage) (any, error) {
-		var a taskRequest
-		if err := tools.Decode(raw, &a); err != nil {
-			return nil, err
-		}
-		if strings.TrimSpace(a.Prompt) == "" {
-			return nil, errors.New("prompt is required")
-		}
-		if a.Worktree != nil && *a.Worktree && (!hosted || e.ephemeral) {
-			return nil, driver.WorktreeRequiresHost
-		}
-		selection, err := e.selectTask(ctx, s, env, options.Tasks, a)
+		a, err := driver.ParseTaskArguments(raw)
 		if err != nil {
 			return nil, err
 		}
-		var rules *driver.RuleBundle
-		if !hosted || a.ID == "" && options.worktree == nil && (a.Worktree == nil || !*a.Worktree) {
-			resolved, err := providerconfig.ResolveRules(e.ConfigDir, s.Workspace, selection)
-			if err != nil {
-				return nil, err
-			}
-			rules = &resolved
+		if a.Worktree != nil && *a.Worktree && (!hosted || e.ephemeral) {
+			return nil, driver.WorktreeRequiresHost
 		}
 		if hosted {
 			plan, ok := ctx.Value(hostedTaskKey{}).(*hostedTaskPlan)
 			if !ok {
 				return nil, errors.New("hosted task requires a batch")
 			}
+			spec := a.Spec()
+			if a.ID != "" && options.Tasks.Lookup != nil {
+				if saved, owned := options.Tasks.Lookup(a.ID); owned && saved.Driver == "" {
+					spec.Selection, err = e.selectTask(ctx, s, env, options.Tasks, a)
+					if err != nil {
+						return nil, err
+					}
+				}
+			}
+			var rules *driver.RuleBundle
+			if a.ID == "" && options.worktree == nil && (a.Worktree == nil || !*a.Worktree) {
+				// Preserve Native's early rule validation for an ordinary child.
+				// Core resolves the backend and validates the actual selection.
+				if selected, err := e.selectTask(ctx, s, env, driver.TaskHooks{}, a); err == nil {
+					resolved, err := providerconfig.ResolveRules(e.ConfigDir, s.Workspace, selected)
+					if err != nil {
+						return nil, err
+					}
+					rules = &resolved
+				}
+			}
 			deadline, _ := ctx.Deadline()
 			plan.work = driver.TaskWork{
-				Spec: driver.NodeSpec{TaskID: a.ID, Selection: selection, Worktree: a.Worktree}, Deadline: deadline,
+				Spec: spec, Prompt: a.Prompt, Deadline: deadline,
 				Run: func(ctx context.Context, node driver.AdmittedNode, turn driver.TurnOptions) (string, error) {
-					return e.runHostedTask(ctx, plan.parent, s, node, a, rules, options, turn, budget)
+					return e.runHostedTask(ctx, plan.parent, s.Workspace, node, a, rules, options, turn, budget)
 				},
 			}
 			return tools.Result{}, nil
+		}
+		selection, err := e.selectTask(ctx, s, env, options.Tasks, a)
+		if err != nil {
+			return nil, err
+		}
+		rules, err := providerconfig.ResolveRules(e.ConfigDir, s.Workspace, selection)
+		if err != nil {
+			return nil, err
 		}
 		if a.ID == "" {
 			item := session.Session{ParentID: s.ID, Kind: selection.Role, Workspace: s.Workspace, Mode: session.Mode(selection.Mode), Model: selection.Model}
@@ -104,7 +110,7 @@ func (e *Engine) registerTask(r *tools.Registry, s session.Session, options RunO
 		id := selection.BackendRef
 		childOptions := RunOptions{
 			Selection: &selection,
-			Rules:     rules,
+			Rules:     &rules,
 			Emit:      func(event Event) { event.TaskID = id; options.emit(event) },
 			taskStart: func() (driver.RuleReceipt, error) {
 				event := Event{Type: "task_start", TaskID: id, Text: selection.Role}
@@ -151,7 +157,7 @@ func taskResult(node driver.AdmittedNode, text string, err error) tools.Result {
 	return tools.Result{Text: string(encoded), Failed: err != nil, Digest: sha256.Sum256(digestInput)}
 }
 
-func (e *Engine) runHostedTask(ctx, parentCtx context.Context, parent session.Session, node driver.AdmittedNode, req taskRequest, rules *driver.RuleBundle, parentOptions RunOptions, turn driver.TurnOptions, budget *runBudget) (text string, err error) {
+func (e *Engine) runHostedTask(ctx, parentCtx context.Context, workspace string, node driver.AdmittedNode, req taskRequest, rules *driver.RuleBundle, parentOptions RunOptions, turn driver.TurnOptions, budget *runBudget) (text string, err error) {
 	ctx, cancel := budget.taskContext(ctx, parentCtx, node.ParentRef, node.Budget)
 	defer cancel()
 	ctx, finish, err := e.beginRun(ctx)
@@ -161,17 +167,34 @@ func (e *Engine) runHostedTask(ctx, parentCtx context.Context, parent session.Se
 	defer finish()
 	defer observeTaskCancellation(ctx, turn.Tasks)()
 	defer func() { err = runContextError(ctx, err) }()
-	if turn.Tasks.BindInteractionClock != nil {
-		turn.Tasks.BindInteractionClock(budget.interactionClock(node.ParentRef))
+	budget.bindTaskHooks(turn.Tasks, false)
+	if node.Workspace == "" {
+		node.Workspace = workspace
 	}
+	return e.runTaskSession(ctx, node, req.Prompt, req.ID == "", rules, parentOptions.Ask, turn, budget)
+}
+
+// RunHostedTask starts a Native budget segment under a non-Native parent.
+// The private session is bound to the host's admitted parent and node IDs.
+func (e *Engine) RunHostedTask(ctx context.Context, node driver.AdmittedNode, prompt string, create bool, turn driver.TurnOptions) (_ string, err error) {
+	ctx, finish, err := e.beginRun(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer finish()
+	ctx, budget := newRunBudget(ctx, providerconfig.ChatConfig{MaxIterations: node.Budget.Steps, MaxDuration: node.Budget.Duration})
+	defer func() { err = budget.finish(ctx, err) }()
+	defer observeTaskCancellation(ctx, turn.Tasks)()
+	budget.bindTaskHooks(turn.Tasks, true)
+	return e.runTaskSession(ctx, node, prompt, create, nil, nil, turn, budget)
+}
+
+func (e *Engine) runTaskSession(ctx context.Context, node driver.AdmittedNode, prompt string, create bool, rules *driver.RuleBundle, fallbackAsk func(context.Context, Question) (string, error), turn driver.TurnOptions, budget *runBudget) (_ string, err error) {
 	if err := runExpiry(ctx); err != nil {
 		return "", err
 	}
 	selected := node.Selection
 	workspace := node.Workspace
-	if workspace == "" {
-		workspace = parent.Workspace
-	}
 	var root *os.Root
 	if node.WorktreeKey != "" {
 		root, err = os.OpenRoot(workspace)
@@ -187,7 +210,6 @@ func (e *Engine) runHostedTask(ctx, parentCtx context.Context, parent session.Se
 		}
 		rules = &resolved
 	}
-	create := req.ID == ""
 	if node.CreateMissingSession {
 		if _, err := e.store.Get(ctx, node.TaskID); err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
@@ -204,7 +226,7 @@ func (e *Engine) runHostedTask(ctx, parentCtx context.Context, parent session.Se
 		}
 	}
 	options := RunOptions{
-		Selection: &selected, Rules: rules, Emit: turn.Emit, Tasks: turn.Tasks, taskParent: parent,
+		Selection: &selected, Rules: rules, Emit: turn.Emit, Tasks: turn.Tasks, taskParentID: node.ParentTaskID,
 		taskWorkspace: workspace, worktree: root,
 		taskStart: func() (driver.RuleReceipt, error) { return turn.TaskStarted(rules.Summary()) },
 	}
@@ -212,15 +234,15 @@ func (e *Engine) runHostedTask(ctx, parentCtx context.Context, parent session.Se
 		options.Ask = func(ctx context.Context, q Question) (string, error) {
 			return turn.Ask(ctx, driver.Question{Question: q.Question, Options: q.Options, Multiple: q.Multiple})
 		}
-	} else if parentOptions.Ask != nil {
+	} else if fallbackAsk != nil {
 		options.Ask = func(ctx context.Context, q Question) (string, error) {
 			if q.TaskID == "" {
 				q.TaskID = node.TaskID
 			}
-			return parentOptions.Ask(ctx, q)
+			return fallbackAsk(ctx, q)
 		}
 	}
-	return e.run(ctx, node.TaskID, req.Prompt, options, budget)
+	return e.run(ctx, node.TaskID, prompt, options, budget)
 }
 
 func (e *Engine) selectTask(ctx context.Context, parent session.Session, env tools.Env, hooks driver.TaskHooks, req taskRequest) (driver.Selection, error) {

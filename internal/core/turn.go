@@ -23,8 +23,7 @@ type turn struct {
 	workspace     string
 	workspaceID   string
 	engine        *workspace
-	meter         driver.BudgetMeter // protected by turnTree.mu
-	root          *scheduledCall     // protected by Core.mu
+	root          *scheduledCall // protected by Core.mu
 	calls         map[string]*scheduledCall
 	cancellations []*scheduledCall
 }
@@ -210,7 +209,8 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (_ localipc.StartTurnR
 		if c.life.Err() != nil {
 			return noRun, errClosing
 		}
-		choice.spec.PriorUsage = state.codexUsage
+		choice.spec.PriorUsage = state.nodes[treeID].usage
+		choice.spec.TaskRegistered = state.firstRoot.Permission&driver.Task != 0
 		handle, err = backend.Resume(c.life, previous.BackendRef, choice.spec)
 		if err != nil {
 			return noRun, c.driverFailure(err)

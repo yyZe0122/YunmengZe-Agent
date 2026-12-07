@@ -77,6 +77,10 @@ func (e *testEngine) NewSelectedSession(ctx context.Context, selection driver.Se
 
 func (*testEngine) PrepareModel(providerconfig.Resolved) error { return nil }
 
+func (*testEngine) RunHostedTask(context.Context, driver.AdmittedNode, string, bool, driver.TurnOptions) (string, error) {
+	return "", errors.New("unexpected hosted Native task in test engine")
+}
+
 func (e *testEngine) GetSession(ctx context.Context, id string) (session.Session, error) {
 	return e.store.Get(ctx, id)
 }

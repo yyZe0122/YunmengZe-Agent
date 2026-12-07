@@ -35,6 +35,7 @@ var (
 	errFileApproval       = errors.New("Codex sent an invalid file approval request")
 	errMCPApproval        = errors.New("Codex sent an unsupported MCP elicitation request")
 	errUserInput          = errors.New("Codex sent an invalid user input request")
+	errUnsupportedRequest = errors.New("Codex sent an unsupported server request")
 )
 
 type requestItem struct {
@@ -53,15 +54,18 @@ type serverInteraction struct {
 	approval   driver.ApprovalRequest
 	denyAction string
 	questions  []nativeQuestion
+	task       *driver.TaskWork
 	verify     func() bool // evaluates the reader's current item bindings
 }
 
-func (h *Handle) interaction(turn *turnProjection, message rpcMessage, key rpcID) (serverInteraction, error) {
+func (h *Handle) interaction(turn *turnProjection, message rpcMessage, key rpcID, tasks driver.TaskHooks) (serverInteraction, error) {
 	req := serverInteraction{message: message, key: key, denyAction: "decline"}
 	switch message.Method {
+	case taskCall:
+		return h.taskInteraction(turn, req, tasks)
 	case commandApproval, fileApproval, mcpApproval, userInput, permissionApproval:
 	default: // includes every other locked ServerRequest method
-		return req, errors.New("Codex sent an unsupported server request")
+		return req, errUnsupportedRequest
 	}
 	var owner requestItem
 	if json.Unmarshal(message.Params, &owner) != nil || owner.ThreadID != h.ref || owner.TurnID == "" || owner.TurnID != turn.turnID ||
@@ -383,6 +387,8 @@ type rpcResult struct {
 
 func (r serverInteraction) answer(ctx context.Context, opts driver.TurnOptions) (any, error) {
 	switch r.message.Method {
+	case taskCall:
+		return r.answerTask(ctx, opts.Tasks)
 	case permissionApproval:
 		return emptyPermissionGrant, nil
 	case userInput:

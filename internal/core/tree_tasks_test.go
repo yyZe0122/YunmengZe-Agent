@@ -521,7 +521,7 @@ func TestTaskTreeMaxSizeSnapshotOnOldConnection(t *testing.T) {
 			opts.Emit(driver.Event{Type: "delta", Text: text})
 			return "", nil
 		}}
-		for _, result := range run.tasks.Dispatch(run.ctx, slices.Repeat([]driver.TaskWork{work}, 247)) {
+		for _, result := range dispatchTaskResults(run.tasks, run.ctx, slices.Repeat([]driver.TaskWork{work}, 247)) {
 			if result.Err != nil {
 				t.Fatal(result.Err)
 			}

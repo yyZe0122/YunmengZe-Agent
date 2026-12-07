@@ -59,7 +59,7 @@ func NewDriver(instance providerconfig.OfficialInstance, configDir string, ephem
 
 func (Driver) Describe() driver.Capabilities {
 	return driver.Capabilities{
-		Modes: []driver.Mode{driver.Agent}, Effects: driver.MutatingEffects, NativeResume: true, NeedsApprovalBridge: true,
+		Modes: []driver.Mode{driver.Agent}, Effects: driver.AllEffects, HostTasks: true, NativeResume: true, NeedsApprovalBridge: true,
 	}
 }
 
@@ -70,7 +70,7 @@ func CheckSelection(s driver.Selection) error {
 	if s.RequestedMode != driver.Agent {
 		return driver.InvalidSelection
 	}
-	if s.Mode != driver.Agent || s.Permission != driver.MutatingEffects {
+	if s.Mode != driver.Agent || (s.Permission != driver.MutatingEffects && s.Permission != driver.AllEffects) {
 		return driver.PermissionUnsupported
 	}
 	return nil
@@ -87,6 +87,9 @@ func (d Driver) Resume(ctx context.Context, backendRef string, spec driver.TurnS
 	if !ValidThreadID(backendRef) || backendRef != spec.Selection.BackendRef {
 		return nil, driver.BindingMismatch
 	}
+	if spec.TaskRegistered != (spec.Selection.Permission&driver.Task != 0) {
+		return nil, driver.PermissionUnsupported
+	}
 	return d.bind(ctx, backendRef, spec)
 }
 
@@ -101,6 +104,9 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 	}
 	startup, cancel := context.WithTimeout(ctx, startupWait)
 	defer cancel()
+	if err := workError(startup); err != nil {
+		return nil, err
+	}
 	launch, err := agentenv.Prepare(d.instance, d.configDir, spec.Workspace, d.ephemeral)
 	if err != nil {
 		return nil, err
@@ -143,14 +149,18 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 	if err := rpc.initialize(startup, launch); err != nil {
 		return nil, err
 	}
-	h := &Handle{rpc: rpc, ref: ref, workspace: launch.Dir, permission: spec.Selection.Permission, rules: spec.Rules, resuming: ref != ""}
+	h := &Handle{rpc: rpc, ref: ref, workspace: launch.Dir, permission: spec.Selection.Permission, rules: spec.Rules,
+		resuming: ref != "", taskRegistered: spec.TaskRegistered}
+	if !h.resuming {
+		h.taskRegistered = h.permission&driver.Task != 0
+	}
 	if h.resuming {
 		h.usageBase = tokenCounts{
 			Total: spec.PriorUsage.TotalTokens, Input: spec.PriorUsage.PromptTokens(), Output: spec.PriorUsage.OutputTokens,
 			Cached: spec.PriorUsage.CacheReadTokens, Write: spec.PriorUsage.CacheWriteTokens,
 		}
 	}
-	thread, err := rpc.bindThread(startup, ref, launch.Dir, model, h.observeResumeUsage)
+	thread, err := rpc.bindThread(startup, ref, launch.Dir, model, h.taskRegistered, h.observeResumeUsage)
 	if err != nil {
 		return nil, err
 	}
@@ -344,7 +354,7 @@ func (s sandboxPolicy) workspaceOnly(cwd string) bool {
 	return err == nil && samePath(root, cwd) && samePath(resolved, cwd)
 }
 
-func (t *transport) bindThread(ctx context.Context, ref, cwd, model string, onNotification func(rpcMessage) error) (string, error) {
+func (t *transport) bindThread(ctx context.Context, ref, cwd, model string, taskRegistered bool, onNotification func(rpcMessage) error) (string, error) {
 	method := "thread/start"
 	params := map[string]any{
 		"sandbox":        sandboxMode,
@@ -352,6 +362,9 @@ func (t *transport) bindThread(ctx context.Context, ref, cwd, model string, onNo
 	}
 	if ref == "" {
 		params["cwd"], params["model"] = cwd, model
+		if taskRegistered {
+			params["dynamicTools"] = taskToolDefinition
+		}
 	} else {
 		method = "thread/resume"
 		// Verify the persisted model and cwd. Reapply the sandbox and
@@ -384,17 +397,18 @@ func samePath(reported, expected string) bool {
 }
 
 type Handle struct {
-	rpc        *transport
-	ref        string
-	workspace  string
-	permission driver.Permission
-	rules      driver.RuleBundle
-	resuming   bool
-	usageBase  tokenCounts
-	ran        atomic.Bool
-	active     atomic.Pointer[string]
-	stop       sync.Once
-	reclaimed  atomic.Pointer[proctree.Termination]
+	rpc            *transport
+	ref            string
+	workspace      string
+	permission     driver.Permission
+	rules          driver.RuleBundle
+	resuming       bool
+	taskRegistered bool
+	usageBase      tokenCounts
+	ran            atomic.Bool
+	active         atomic.Pointer[string]
+	stop           sync.Once
+	reclaimed      atomic.Pointer[proctree.Termination]
 }
 
 func (h *Handle) Ref() string { return h.ref }

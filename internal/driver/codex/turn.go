@@ -77,7 +77,7 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 	work, cancelWork := context.WithCancelCause(ctx)
 	var workerDone <-chan struct{}
 	defer func() {
-		if err != nil && !errors.Is(err, ErrInterrupted) {
+		if err != nil {
 			err = h.rpc.sealTurn(ctx, err)
 		}
 		cancelWork(err)
@@ -165,7 +165,7 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 	turn := turnProjection{threadID: h.ref, turnID: reply.Turn.ID, items: make(map[string]*projectedItem), total: h.usageBase, emit: emit}
 	jobs, answers, done := startInteractionWorker(work, opts)
 	workerDone = done
-	err = h.receiveTurn(work, &turn, pending, jobs, answers)
+	err = h.receiveTurn(work, &turn, pending, jobs, answers, opts.Tasks)
 	return turn.text.String(), err
 }
 

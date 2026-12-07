@@ -74,7 +74,7 @@ func decodeRecordFields(raw []byte, required, optional map[string]any) error {
 func validateRecordedSelection(s driver.Selection) error {
 	provider, _, ok := driver.SplitModelRef(s.Model)
 	if !ok || provider != s.Provider || !driver.SelectionValue(s.Driver) ||
-		!driver.ValidRole(s.Role) || !driver.SelectionValue(s.BackendRef) ||
+		!driver.ValidRole(s.Role) || (!driver.SelectionValue(s.BackendRef) && !(s.Driver == codex.ID && s.BackendRef == "")) ||
 		!s.RequestedMode.Valid() || !s.Mode.Valid() || s.Permission&^driver.AllEffects != 0 {
 		return errors.New("invalid committed selection")
 	}
@@ -103,6 +103,9 @@ func (s *treeState) checkRootSelection(next driver.Selection) error {
 	}
 	if next.Driver == codex.ID && (!codex.ValidThreadID(next.BackendRef) || codex.CheckSelection(next) != nil) {
 		return errors.New("invalid committed Codex thread binding or permission")
+	}
+	if next.Driver == codex.ID && s.firstRoot.Driver != "" && next.Permission != s.firstRoot.Permission {
+		return errors.New("committed Codex root changed its registered tool permissions")
 	}
 	if previous.Driver != "" && (previous.Driver != next.Driver || previous.Role != next.Role || previous.BackendRef != next.BackendRef ||
 		(previous.Driver != driver.NativeID && previous.Model != next.Model)) {

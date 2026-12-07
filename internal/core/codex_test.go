@@ -449,7 +449,7 @@ func TestCodexIsolatedThreadBindingAndRestart(t *testing.T) {
 			}
 			s := start.Selection
 			if s.Driver != "codex" || s.Model != entry.model || s.Provider != entry.instance || s.BackendRef != entry.ref ||
-				s.Permission != driver.MutatingEffects || start.Budget.LimitedSteps {
+				s.Permission != driver.AllEffects || start.Budget.LimitedSteps {
 				t.Fatalf("binding = %+v, budget = %+v", s, start.Budget)
 			}
 		}
@@ -461,9 +461,13 @@ func TestCodexIsolatedThreadBindingAndRestart(t *testing.T) {
 	var starts []codexfixture.Record
 	for _, row := range f.trace(t) {
 		if row.Method == "thread/start" {
+			if row.DynamicTools == "" {
+				t.Fatal("fresh root omitted its task registration")
+			}
+			row.DynamicTools = ""
 			starts = append(starts, row)
 		}
-		if row.Method == "thread/resume" && (row.Instance != "work" || row.Thread != codexfixture.Thread) {
+		if row.Method == "thread/resume" && (row.Instance != "work" || row.Thread != codexfixture.Thread || row.DynamicTools != "") {
 			t.Fatalf("unexpected resume: %+v", row)
 		}
 	}

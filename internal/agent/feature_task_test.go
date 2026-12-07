@@ -143,9 +143,9 @@ func TestHostedTaskPersistsReadyResultBeforeCancelledBatchReturns(t *testing.T) 
 	finished := make(chan error, 1)
 	go func() {
 		_, err := engine.Run(ctx, item.ID, "start", RunOptions{Tasks: driver.TaskHooks{
-			Dispatch: func(ctx context.Context, work []driver.TaskWork) []driver.TaskResult {
+			Dispatch: func(ctx context.Context, work []driver.TaskWork) ([]driver.TaskResult, error) {
 				id := session.NewID()
-				selection := work[0].Spec.Selection
+				selection := selectHostedNativeFixture(t, engine, item, work[0])
 				selection.BackendRef = id
 				node := driver.AdmittedNode{ParentRef: driver.ParentRef{TaskID: id, Seq: 2}, ParentTaskID: item.ID,
 					Selection: selection, Budget: driver.TaskBudget{Duration: time.Minute}}
@@ -157,7 +157,7 @@ func TestHostedTaskPersistsReadyResultBeforeCancelledBatchReturns(t *testing.T) 
 				close(saved)
 				<-ctx.Done()
 				work[1].Settled(driver.TaskResult{})
-				return []driver.TaskResult{first, {}}
+				return []driver.TaskResult{first, {}}, nil
 			},
 		}})
 		finished <- err
@@ -209,9 +209,9 @@ func TestHostedTaskPersistsLaterResultWhileEarlierTaskExceedsCutoff(t *testing.T
 		ids := []string{session.NewID(), session.NewID()}
 		go func() {
 			_, err := engine.Run(ctx, item.ID, "start", RunOptions{Tasks: driver.TaskHooks{
-				Dispatch: func(ctx context.Context, work []driver.TaskWork) []driver.TaskResult {
+				Dispatch: func(ctx context.Context, work []driver.TaskWork) ([]driver.TaskResult, error) {
 					run := func(i int) driver.TaskResult {
-						selection := work[i].Spec.Selection
+						selection := selectHostedNativeFixture(t, engine, item, work[i])
 						selection.BackendRef = ids[i]
 						node := driver.AdmittedNode{ParentRef: driver.ParentRef{TaskID: ids[i], Seq: int64(i + 2)}, ParentTaskID: item.ID,
 							Selection: selection, Budget: driver.TaskBudget{Duration: time.Minute}}
@@ -228,7 +228,7 @@ func TestHostedTaskPersistsLaterResultWhileEarlierTaskExceedsCutoff(t *testing.T
 					close(buffered)
 					slow := <-first
 					work[0].Settled(slow)
-					return []driver.TaskResult{slow, fast}
+					return []driver.TaskResult{slow, fast}, nil
 				},
 			}})
 			done <- err
@@ -257,6 +257,74 @@ func TestHostedTaskPersistsLaterResultWhileEarlierTaskExceedsCutoff(t *testing.T
 			t.Fatalf("late closeout changed the saved result: %+v", records)
 		}
 	})
+}
+
+func TestTaskDispatchFailureSavesUndispatchedTools(t *testing.T) {
+	for _, mode := range []string{"cancelled", "slot recovery failed"} {
+		t.Run(mode, func(t *testing.T) {
+			const writeID, filename = "later-write", "skipped.txt"
+			var resumed bool
+			parent := runTestProvider{stream: func(_ context.Context, req providerapi.CompletionRequest, h providerapi.StreamHandler) error {
+				if req.Messages[len(req.Messages)-1].Content == "resume" {
+					for _, message := range req.Messages {
+						if message.Role == providerapi.RoleTool && message.ToolCallID == writeID {
+							resumed = true
+							if body := toolResultBody(t, message); body["status"] != "not_executed" {
+								t.Errorf("resumed write result = %+v", body)
+							}
+						}
+					}
+					return respond(h, "resumed")
+				}
+				return respond(h, "",
+					providerapi.ToolCall{ID: "child", Name: "task", Arguments: `{"prompt":"complete child"}`},
+					providerapi.ToolCall{ID: writeID, Name: "write", Arguments: `{"path":"skipped.txt","content":"unexpected"}`})
+			}}
+			engine, item := newMemoryTestEngine(t, runBinding(parent))
+			enableChildModel(engine, runTestProvider{stream: func(_ context.Context, _ providerapi.CompletionRequest, h providerapi.StreamHandler) error {
+				return respond(h, "child result")
+			}})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			dispatchErr := errors.New(mode)
+			if mode == "cancelled" {
+				dispatchErr = context.Canceled
+			}
+			_, err := engine.Run(ctx, item.ID, "start", RunOptions{Tasks: driver.TaskHooks{
+				Dispatch: func(ctx context.Context, work []driver.TaskWork) ([]driver.TaskResult, error) {
+					id := session.NewID()
+					selection := selectHostedNativeFixture(t, engine, item, work[0])
+					selection.BackendRef = id
+					node := driver.AdmittedNode{ParentRef: driver.ParentRef{TaskID: id, Seq: 2}, ParentTaskID: item.ID,
+						Selection: selection, Budget: driver.TaskBudget{Duration: time.Minute}}
+					text, err := work[0].Run(ctx, node, driver.TurnOptions{
+						TaskStarted: func(driver.RuleSummary) (driver.RuleReceipt, error) { return nil, nil },
+					})
+					out := driver.TaskResult{Node: node, Text: text, Err: err, Executed: true}
+					work[0].Settled(out)
+					if mode == "cancelled" {
+						cancel()
+					}
+					return []driver.TaskResult{out}, dispatchErr
+				},
+			}})
+			if !errors.Is(err, dispatchErr) {
+				t.Fatalf("run did not propagate dispatch error %v: %v", dispatchErr, err)
+			}
+			records := sessionRecords(t, engine, item.ID)
+			if len(records) != 4 || records[2].Message.ToolCallID != "child" ||
+				toolResultBody(t, records[2].Message)["result"] != "child result" ||
+				records[3].Message.ToolCallID != writeID || toolResultBody(t, records[3].Message)["status"] != "not_executed" {
+				t.Fatalf("dispatch did not save the child and skipped write in order: %+v", records)
+			}
+			if _, err := os.Stat(filepath.Join(item.Workspace, filename)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("skipped write should have left no file: %v", err)
+			}
+			if _, err := engine.Run(t.Context(), item.ID, "resume", RunOptions{}); err != nil || !resumed {
+				t.Fatalf("resumed run did not replay the skipped write: %v", err)
+			}
+		})
+	}
 }
 
 func TestIndependentTaskDispatchAndOrderedSaves(t *testing.T) {
@@ -411,6 +479,22 @@ func TestIndependentTaskDispatchAndOrderedSaves(t *testing.T) {
 			}
 		})
 	}
+}
+
+func selectHostedNativeFixture(t *testing.T, engine *Engine, parent session.Session, work driver.TaskWork) driver.Selection {
+	t.Helper()
+	req := taskRequest{}
+	if work.Spec.Selection.Role != "" {
+		req.Kind = &work.Spec.Selection.Role
+	}
+	if work.Spec.Selection.Model != "" {
+		req.Model = &work.Spec.Selection.Model
+	}
+	selection, err := engine.selectTask(t.Context(), parent, tools.Env{}, driver.TaskHooks{}, req)
+	if err != nil {
+		t.Error(err)
+	}
+	return selection
 }
 
 func TestRunTaskRejectsForeignTaskID(t *testing.T) {

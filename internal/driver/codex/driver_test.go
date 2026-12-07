@@ -45,7 +45,7 @@ func TestCodexMCPApprovalRechecksBoundItem(t *testing.T) {
 		"threadId":"thread","turnId":"turn","environmentId":"local","serverName":"server","mode":"form",
 		"requestedSchema":{"type":"object","properties":{}},
 		"_meta":{"codex_approval_kind":"mcp_tool_call","tool_name":"tool","codex_requires_user_input":false}
-	}`)}, rpcID{})
+	}`)}, rpcID{}, driver.TaskHooks{})
 	if err != nil || req.identity.item != "item" || !req.verify() {
 		t.Fatalf("MCP approval did not bind to the live item: %v", err)
 	}

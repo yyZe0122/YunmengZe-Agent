@@ -33,7 +33,7 @@ func startHostedCall(t *testing.T, ctx context.Context, tasks driver.TaskHooks, 
 	release := make(chan struct{})
 	done := make(chan []driver.TaskResult, 1)
 	go func() {
-		done <- tasks.Dispatch(ctx, []driver.TaskWork{{Spec: spec, Run: func(ctx context.Context, node AdmittedNode, opts driver.TurnOptions) (string, error) {
+		done <- dispatchTaskResults(tasks, ctx, []driver.TaskWork{{Spec: spec, Run: func(ctx context.Context, node AdmittedNode, opts driver.TurnOptions) (string, error) {
 			if node.Selection.Driver == driver.NativeID {
 				if _, err := opts.TaskStarted(emptyTaskRules()); err != nil {
 					return "", err
@@ -119,7 +119,7 @@ func TestSchedulerFIFOPlacesWokenParentBehindReadyRoots(t *testing.T) {
 		release := make(chan struct{})
 		batch := make(chan []driver.TaskResult, 1)
 		go func() {
-			batch <- run.tasks.Dispatch(run.ctx, []driver.TaskWork{{Spec: taskSpec("host", driver.Agent), Run: func(context.Context, AdmittedNode, driver.TurnOptions) (string, error) {
+			batch <- dispatchTaskResults(run.tasks, run.ctx, []driver.TaskWork{{Spec: taskSpec("host", driver.Agent), Run: func(context.Context, AdmittedNode, driver.TurnOptions) (string, error) {
 				close(child)
 				<-release
 				return "child", nil
@@ -184,7 +184,9 @@ func TestSchedulerInvocationLeaseRejectsStaleCallbacks(t *testing.T) {
 			return "real result", receipt(rules.SHA256())
 		}
 		firstBatch := make(chan []driver.TaskResult, 1)
-		go func() { firstBatch <- run.tasks.Dispatch(run.ctx, []driver.TaskWork{{Spec: spec, Run: execute}}) }()
+		go func() {
+			firstBatch <- dispatchTaskResults(run.tasks, run.ctx, []driver.TaskWork{{Spec: spec, Run: execute}})
+		}()
 		first := <-entered
 		release <- struct{}{}
 		if got := <-firstBatch; got[0].Err != nil {
@@ -195,7 +197,7 @@ func TestSchedulerInvocationLeaseRejectsStaleCallbacks(t *testing.T) {
 		resume.TaskID = first.node.TaskID
 		go func() {
 			work := driver.TaskWork{Spec: resume, Run: execute}
-			secondBatch <- run.tasks.Dispatch(run.ctx, []driver.TaskWork{work, work})
+			secondBatch <- dispatchTaskResults(run.tasks, run.ctx, []driver.TaskWork{work, work})
 		}()
 		current := <-entered
 		if first.node.TaskID != current.node.TaskID || first.node.Seq >= current.node.Seq {
@@ -246,7 +248,7 @@ func TestSchedulerCancelsOnlySelectedBranch(t *testing.T) {
 		outcomes := make(chan []driver.TaskResult, 1)
 		spec := taskSpec("host", driver.Plan)
 		go func() {
-			outcomes <- run.tasks.Dispatch(run.ctx, []driver.TaskWork{
+			outcomes <- dispatchTaskResults(run.tasks, run.ctx, []driver.TaskWork{
 				{Spec: spec, Run: func(ctx context.Context, node AdmittedNode, opts driver.TurnOptions) (string, error) {
 					bad <- hostedCall{node, ctx, opts}
 					<-ctx.Done()
@@ -322,7 +324,7 @@ func TestSchedulerSubtreeCleanupTimeoutPreservesSiblingAndReplay(t *testing.T) {
 			}
 		}
 		go func() {
-			done <- run.tasks.Dispatch(run.ctx, []driver.TaskWork{
+			done <- dispatchTaskResults(run.tasks, run.ctx, []driver.TaskWork{
 				worker(bad, releaseBad, "partial B"), worker(good, releaseGood, "healthy C"),
 			})
 		}()
@@ -390,7 +392,7 @@ func TestSchedulerParentWaitsForDetachedChildBeforeFinishing(t *testing.T) {
 				entered := make(chan hostedCall, 1)
 				batchDone := make(chan []driver.TaskResult, 1)
 				go func() {
-					batchDone <- run.tasks.Dispatch(run.ctx, []driver.TaskWork{{
+					batchDone <- dispatchTaskResults(run.tasks, run.ctx, []driver.TaskWork{{
 						Spec: taskSpec("host", driver.Agent),
 						Run: func(ctx context.Context, node AdmittedNode, opts driver.TurnOptions) (string, error) {
 							entered <- hostedCall{node, ctx, opts}
@@ -487,7 +489,7 @@ func TestSchedulerCancellationAcrossDispatchBoundaries(t *testing.T) {
 							startBlocker()
 						}
 						go func() {
-							resume <- parent.tasks.Dispatch(parent.ctx, []driver.TaskWork{{
+							resume <- dispatchTaskResults(parent.tasks, parent.ctx, []driver.TaskWork{{
 								Spec: taskSpec("host", driver.Agent),
 								Run: func(ctx context.Context, node AdmittedNode, opts driver.TurnOptions) (string, error) {
 									entered <- hostedCall{node, ctx, opts}
@@ -640,7 +642,7 @@ func TestSchedulerDelayedDeadlineKeepsFirstCutoffThroughShutdown(t *testing.T) {
 			}}
 		}
 		go func() {
-			settled <- run.tasks.Dispatch(run.ctx, []driver.TaskWork{worker(100 * time.Millisecond), worker(200 * time.Millisecond)})
+			settled <- dispatchTaskResults(run.tasks, run.ctx, []driver.TaskWork{worker(100 * time.Millisecond), worker(200 * time.Millisecond)})
 		}()
 		<-entered
 		<-entered
@@ -723,7 +725,7 @@ func TestSchedulerCloseKeepsActiveSubtreeCutoffAndLateCommit(t *testing.T) {
 		defer finish()
 		entered, batchDone := make(chan AdmittedNode, 1), make(chan []driver.TaskResult, 1)
 		go func() {
-			batchDone <- run.tasks.Dispatch(run.ctx, []driver.TaskWork{{
+			batchDone <- dispatchTaskResults(run.tasks, run.ctx, []driver.TaskWork{{
 				Spec: taskSpec(driver.NativeID, driver.Agent),
 				Run: func(ctx context.Context, node AdmittedNode, opts driver.TurnOptions) (string, error) {
 					if _, err := opts.TaskStarted(emptyTaskRules()); err != nil {

@@ -139,7 +139,7 @@ func (p *turnProjection) item(id, kind string) (*projectedItem, error) {
 
 func (p *turnProjection) lifecycle(n itemNotice, done bool) error {
 	name := toolName(n.Type)
-	if n.Type != "agentMessage" && n.Type != "reasoning" && name == "" {
+	if n.Type != "agentMessage" && n.Type != "reasoning" && n.Type != dynamicToolItem && name == "" {
 		return nil
 	}
 	item, err := p.item(n.ID, n.Type)
@@ -153,6 +153,8 @@ func (p *turnProjection) lifecycle(n itemNotice, done bool) error {
 		return item.bindTargets(n)
 	}
 	switch n.Type {
+	case dynamicToolItem:
+		// Dynamic arguments and response contents belong only to the RPC.
 	case "agentMessage":
 		if !item.silent {
 			err = p.finishText(item, 0, n.Text)

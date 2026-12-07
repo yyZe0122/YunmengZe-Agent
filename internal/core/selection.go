@@ -139,6 +139,9 @@ func (c *Core) chooseRoot(params localipc.StartTurnParams, workspace string, pre
 	if limits.MaxDepth == 0 || !adapter.capabilities.HostTasks {
 		requested &^= driver.Task
 	}
+	if resuming && selected.Driver == codex.ID && previous.Permission&driver.Task == 0 {
+		requested &^= driver.Task
+	}
 	selected, err = selected.Admit(adapter.capabilities, driver.Admission{
 		Ancestor: driver.AllEffects, Requested: requested,
 		NodeLimit: limit, Resume: resuming, ApprovalBridge: c.bindInteractions != nil,
@@ -153,6 +156,9 @@ func (c *Core) chooseRoot(params localipc.StartTurnParams, workspace string, pre
 	if selected.Driver == codex.ID {
 		if err := codex.CheckSelection(selected); err != nil {
 			return rootChoice{}, selectionFailure(err)
+		}
+		if resuming && selected.Permission != previous.Permission {
+			return rootChoice{}, selectionFailure(driver.PermissionUnsupported)
 		}
 		if choice.budget.LimitedSteps {
 			return rootChoice{}, selectionFailure(codex.LimitedSteps)
@@ -178,17 +184,25 @@ func (c *Core) chooseRoot(params localipc.StartTurnParams, workspace string, pre
 		}
 		choice.resolved = resolved
 	}
-	rules, err := providerconfig.ResolveRules(c.endpoint.ConfigDir(), workspace, selected)
+	rules, err := c.resolveTurnRules(workspace, selected)
 	if err != nil {
 		return rootChoice{}, selectionFailure(err)
+	}
+	choice.spec = driver.TurnSpec{Workspace: workspace, Selection: selected, ModelID: modelID, Rules: rules}
+	return choice, nil
+}
+
+func (c *Core) resolveTurnRules(workspace string, selected driver.Selection) (driver.RuleBundle, error) {
+	rules, err := providerconfig.ResolveRules(c.endpoint.ConfigDir(), workspace, selected)
+	if err != nil {
+		return driver.RuleBundle{}, err
 	}
 	if selected.Driver == codex.ID && rules.Text == "" {
 		summary := rules.Summary()
 		summary.Delivery.State = driver.RulesEmpty
 		rules = driver.NewRuleBundle("", summary)
 	}
-	choice.spec = driver.TurnSpec{Workspace: workspace, Selection: selected, ModelID: modelID, Rules: rules}
-	return choice, nil
+	return rules, nil
 }
 
 func selectionFailure(err error) error {

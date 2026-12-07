@@ -69,10 +69,10 @@ func (c *Core) interactionOptions(call *scheduledCall, opts *driver.TurnOptions)
 		t := call.run.tree
 		t.mu.Lock()
 		defer t.mu.Unlock()
-		if clock == nil || call.clock != nil || call.run.meter == nil {
+		if clock == nil || call.clock != nil {
 			return
 		}
-		if _, metered := call.run.meter(call.ref); !metered {
+		if _, metered := call.sampleMeter(); !metered {
 			return
 		}
 		c.mu.Lock()
@@ -107,8 +107,8 @@ func (c *Core) requestInteraction(ctx context.Context, call *scheduledCall, row 
 	deadline, _ := ctx.Deadline()
 	var preSample driver.BudgetSample
 	var preMetered bool
-	if call.clock == nil && call.run.meter != nil {
-		preSample, preMetered = call.run.meter(ref)
+	if call.clock == nil {
+		preSample, preMetered = call.sampleMeter()
 	}
 	wait := &interactionWait{ctx: ctx, deadline: deadline, ready: make(chan struct{})}
 	c.mu.Lock()
@@ -156,8 +156,8 @@ func (c *Core) requestInteraction(ctx context.Context, call *scheduledCall, row 
 	}
 	var sample driver.BudgetSample
 	var metered bool
-	if call.run.meter != nil && pauseErr == nil {
-		sample, metered = call.run.meter(ref)
+	if pauseErr == nil {
+		sample, metered = call.sampleMeter()
 	}
 	c.mu.Lock()
 	if call.clock == nil && metered {

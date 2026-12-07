@@ -158,6 +158,32 @@ func (s *Snapshot) HasRole(role string) bool {
 	return driver.BuiltinRole(role) || slices.Contains(s.file.Roles, role)
 }
 
+func (s *Snapshot) TaskModel(parentModel, role string) string {
+	if role == driver.RoleWeb && s.Roles[RoleWeb] != "" {
+		return s.Roles[RoleWeb]
+	}
+	if subagent := s.Roles[RoleSubagent]; subagent != "" {
+		return subagent
+	}
+	return parentModel
+}
+
+// ModelDriver selects the backend declared for a full model reference.
+func (s *Snapshot) ModelDriver(ref string) (string, error) {
+	provider, _, ok := driver.SplitModelRef(ref)
+	if !ok {
+		return "", driver.InvalidSelection
+	}
+	configured, ok := s.file.Provider[provider]
+	if !ok {
+		return "", driver.UnknownProvider
+	}
+	if configured.Driver == "" {
+		return driver.NativeID, nil
+	}
+	return configured.Driver, nil
+}
+
 func (s *Snapshot) Resolve(ref string) (*Resolved, error) {
 	ref = strings.TrimSpace(ref)
 	if result, ok := s.resolutions[ref]; ok {

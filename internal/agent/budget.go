@@ -142,7 +142,7 @@ func (b *runBudget) remainingTime(at time.Time) time.Duration {
 
 // The host's synchronous wait freezes just this invocation's clock. Both
 // path checks and clock updates run under the same lock as step claims.
-func (b *runBudget) interactionClock(bound driver.ParentRef) driver.InteractionClock {
+func (b *runBudget) interactionClock(bound driver.ParentRef, root bool) driver.InteractionClock {
 	return func(call driver.ParentRef, at time.Time, pause bool) error {
 		b.mu.Lock()
 		defer b.mu.Unlock()
@@ -154,7 +154,7 @@ func (b *runBudget) interactionClock(bound driver.ParentRef) driver.InteractionC
 		if b.stopCause != nil {
 			return b.stopCause
 		}
-		if call.TaskID == call.TreeID {
+		if root {
 			if pause {
 				b.pauseRoot(at)
 			} else {
@@ -176,6 +176,21 @@ func (b *runBudget) interactionClock(bound driver.ParentRef) driver.InteractionC
 			q.resume(at)
 		}
 		return q.pathExpiry(now)
+	}
+}
+
+func (b *runBudget) bindTaskHooks(hooks driver.TaskHooks, root bool) {
+	if hooks.BindMeter != nil {
+		var budgetRoot driver.ParentRef
+		if root {
+			budgetRoot = hooks.Parent
+		}
+		hooks.BindMeter(func(call driver.ParentRef) (driver.BudgetSample, bool) {
+			return b.sample(budgetRoot, call)
+		})
+	}
+	if hooks.BindInteractionClock != nil {
+		hooks.BindInteractionClock(b.interactionClock(hooks.Parent, root))
 	}
 }
 

@@ -240,7 +240,7 @@ func TestAdmittedTaskDurationStopsLateModelCompletion(t *testing.T) {
 							lateToolStarts++
 						}
 					},
-					Tasks: driver.TaskHooks{Parent: root, Dispatch: func(ctx context.Context, batch []driver.TaskWork) []driver.TaskResult {
+					Tasks: driver.TaskHooks{Parent: root, Dispatch: func(ctx context.Context, batch []driver.TaskWork) ([]driver.TaskResult, error) {
 						results = make([]driver.TaskResult, len(batch))
 						var group sync.WaitGroup
 						var emitMu sync.Mutex
@@ -248,7 +248,7 @@ func TestAdmittedTaskDurationStopsLateModelCompletion(t *testing.T) {
 							group.Go(func() {
 								call := driver.ParentRef{TreeID: root.TreeID, RunID: root.RunID, TaskID: shortID, Seq: 2}
 								duration := 30 * time.Millisecond
-								selection := work.Spec.Selection
+								selection := selectHostedNativeFixture(t, engine, parent, work)
 								if selection.Role == driver.RoleExplore {
 									call.TaskID, call.Seq, duration = siblingID, 3, time.Second
 								}
@@ -268,7 +268,7 @@ func TestAdmittedTaskDurationStopsLateModelCompletion(t *testing.T) {
 							})
 						}
 						group.Wait()
-						return results
+						return results, nil
 					}},
 				}
 				if text, err := engine.Run(t.Context(), parent.ID, "start", options); text != "root done" || err != nil {

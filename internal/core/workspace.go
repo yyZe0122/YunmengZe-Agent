@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/agent"
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/driver/native"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/platform/pathsecurity"
@@ -22,6 +23,7 @@ const errInvalidWorkspace = localipc.CommandError("invalid_workspace")
 
 type workspaceEngine interface {
 	native.Engine
+	RunHostedTask(context.Context, driver.AdmittedNode, string, bool, driver.TurnOptions) (string, error)
 	PrepareModel(providerconfig.Resolved) error
 	GetSession(context.Context, string) (session.Session, error)
 	CloseBy(time.Time) error

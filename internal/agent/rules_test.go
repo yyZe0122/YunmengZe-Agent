@@ -156,9 +156,9 @@ func TestRunInvalidLeafRulesStopBeforeSessionAndDispatch(t *testing.T) {
 	writePromptFixture(t, filepath.Join(e.ConfigDir, "agents", "rule-child", "AGENTS.md"), "text\n<!-- starscode:block unclosed -->")
 	var starts int
 	if got, err := e.Run(t.Context(), s.ID, "start", RunOptions{Tasks: driver.TaskHooks{
-		Dispatch: func(context.Context, []driver.TaskWork) []driver.TaskResult {
+		Dispatch: func(context.Context, []driver.TaskWork) ([]driver.TaskResult, error) {
 			starts++
-			return nil
+			return nil, nil
 		},
 	}}); err != nil || got != "ok" {
 		t.Fatalf("parent run = %q, %v", got, err)

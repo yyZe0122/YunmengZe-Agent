@@ -111,7 +111,7 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 			return false
 		}
 		if !dispatched[index] {
-			text := `{"error":"not_executed","status":"not_executed","detail":"not executed because the turn was canceled"}`
+			text := `{"error":"not_executed","status":"not_executed","detail":"the turn ended before this tool was dispatched"}`
 			if saveErr != nil {
 				text = `{"error":"not_executed","status":"not_executed","detail":"not executed because a previous tool result could not be saved"}`
 			}
@@ -195,8 +195,11 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 						saveReady()
 					}
 				})
+				var dispatchErr error
 				if len(work) > 0 {
-					for j, outcome := range options.Tasks.Dispatch(ctx, work) {
+					var outcomes []driver.TaskResult
+					outcomes, dispatchErr = options.Tasks.Dispatch(ctx, work)
+					for j, outcome := range outcomes {
 						work[j].Settled(outcome)
 					}
 				}
@@ -214,6 +217,12 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 					if dispatched[index] {
 						options.emit(Event{Type: "tool_end", Tool: calls[index].Name, Text: results[index].Text})
 					}
+				}
+				if dispatchErr != nil {
+					for index := end; index < len(calls) && !stopSaving; index++ {
+						save(index)
+					}
+					return nil, errors.Join(saveErr, dispatchErr)
 				}
 				if stopSaving {
 					return nil, saveErr

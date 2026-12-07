@@ -50,9 +50,10 @@ const (
 )
 
 type pipeWrite struct {
-	state  atomic.Uint32
-	done   atomic.Bool
-	result chan error
+	state     atomic.Uint32
+	delimiter atomic.Bool
+	done      atomic.Bool
+	result    chan error
 }
 
 // Use a typed key to compare IDs but retain the original JSON in the reply.
@@ -249,6 +250,7 @@ func (t *transport) beginSend(ctx context.Context, message any, try bool) (*pipe
 		}
 	}
 	write := &pipeWrite{result: make(chan error, 1)}
+	_, response := message.(rpcResult)
 	go func() {
 		err := workError(ctx)
 		if err == nil {
@@ -260,16 +262,34 @@ func (t *transport) beginSend(ctx context.Context, message any, try bool) (*pipe
 			default:
 				if !write.state.CompareAndSwap(writeReady, writeSending) {
 					err = errors.New("Codex server response was withdrawn before writing")
-				} else if n, writeErr := t.process.Stdin.Write(append(line, '\n')); writeErr != nil || n != len(line)+1 {
-					err = errors.New("write Codex stdin: pipe error")
+				} else {
+					err = t.writeLine(write, line, response)
 				}
 			}
 		}
 		write.done.Store(true)
-		write.result <- err
 		<-t.writeSlot
+		write.result <- err
 	}()
 	return write, nil
+}
+
+func (t *transport) writeLine(write *pipeWrite, line []byte, response bool) error {
+	if response {
+		// The peer can only acknowledge the frame after reading its newline.
+		// Mark that phase separately from a potentially blocked response body.
+		if n, err := t.process.Stdin.Write(line); err != nil || n != len(line) {
+			return errors.New("write Codex stdin: pipe error")
+		}
+		write.delimiter.Store(true)
+		line = []byte{'\n'}
+	} else {
+		line = append(line, '\n')
+	}
+	if n, err := t.process.Stdin.Write(line); err != nil || n != len(line) {
+		return errors.New("write Codex stdin: pipe error")
+	}
+	return nil
 }
 
 func (t *transport) next(ctx context.Context) (rpcMessage, error) {
@@ -352,9 +372,10 @@ func (t *transport) sealTurn(ctx context.Context, reason error) error {
 	return reason
 }
 
+var invalidServerRequest = json.RawMessage(`{"code":-32602,"message":"Invalid server request"}`)
+
 func (t *transport) rejectRequest(ctx context.Context, message rpcMessage, reason error) error {
-	reply := rpcMessage{ID: message.ID}
-	reply.Error = json.RawMessage(`{"code":-32602,"message":"Invalid server request"}`)
+	reply := rpcMessage{ID: message.ID, Error: invalidServerRequest}
 	var defaultReason error
 	switch message.Method {
 	case commandApproval:
@@ -371,12 +392,17 @@ func (t *transport) rejectRequest(ctx context.Context, message rpcMessage, reaso
 		defaultReason = errMCPApproval
 	case userInput:
 		defaultReason = errors.New("Codex sent an invalid user input request")
+	case taskCall:
+		if reason == nil || errors.Is(reason, errUnsupportedRequest) {
+			reply.Error = json.RawMessage(`{"code":-32601,"message":"Unsupported server request"}`)
+		}
+		defaultReason = errUnsupportedRequest
 	case permissionApproval:
 		reply.Result = emptyPermissionGrant
 		defaultReason = errors.New("Codex requested additional permissions outside a confirmed turn")
 	default:
 		reply.Error = json.RawMessage(`{"code":-32601,"message":"Unsupported server request"}`)
-		defaultReason = errors.New("Codex sent an unsupported server request")
+		defaultReason = errUnsupportedRequest
 	}
 	if reply.Result != nil {
 		reply.Error = nil
@@ -384,6 +410,10 @@ func (t *transport) rejectRequest(ctx context.Context, message rpcMessage, reaso
 	if reason == nil {
 		reason = defaultReason
 	}
+	return t.rejectReply(ctx, reply, reason)
+}
+
+func (t *transport) rejectReply(ctx context.Context, reply rpcMessage, reason error) error {
 	at := time.Now()
 	var write context.Context
 	var cancel context.CancelFunc

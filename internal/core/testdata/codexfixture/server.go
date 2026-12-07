@@ -3,6 +3,7 @@ package codexfixture
 import (
 	"bufio"
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -37,16 +38,18 @@ type Scenario struct {
 	Behavior    string
 	Child       string
 	UsageReplay string
+	HostTurns   map[string]HostTurn
 }
 
 type Record struct {
-	Method   string
-	Instance string
-	Model    string
-	Thread   string
-	Hash     string
-	Text     string
-	ID       string
+	Method       string
+	Instance     string
+	Model        string
+	Thread       string
+	Hash         string
+	Text         string
+	ID           string
+	DynamicTools string `json:",omitempty"`
 }
 
 func Run(exe string, args []string) error {
@@ -165,6 +168,8 @@ type fakeCodexServer struct {
 	input               *bufio.Reader
 	output              *json.Encoder
 	asyncRequest        *fixtureRequest
+	taskRegistered      bool
+	hostTurn            bool
 }
 
 func (f *fakeCodexServer) receive() (fakeCodexRPC, error) {
@@ -230,17 +235,21 @@ func (f *fakeCodexServer) serve() error {
 			}
 			continue
 		}
+		if msg.Method == "" && f.hostTurn {
+			return errors.Join(errors.New("unexpected task server response"), f.record(Record{Method: "unexpected-task-reply", ID: string(msg.ID)}))
+		}
 		var params struct {
-			Thread   string                        `json:"threadId"`
-			Turn     string                        `json:"turnId"`
-			Model    string                        `json:"model"`
-			Exclude  bool                          `json:"excludeTurns"`
-			Cwd      string                        `json:"cwd"`
-			Sandbox  string                        `json:"sandbox"`
-			Approval string                        `json:"approvalPolicy"`
-			Reviewer string                        `json:"approvalsReviewer"`
-			Input    []struct{ Type, Text string } `json:"input"`
-			Items    []struct {
+			Thread       string                        `json:"threadId"`
+			Turn         string                        `json:"turnId"`
+			Model        string                        `json:"model"`
+			Exclude      bool                          `json:"excludeTurns"`
+			Cwd          string                        `json:"cwd"`
+			Sandbox      string                        `json:"sandbox"`
+			Approval     string                        `json:"approvalPolicy"`
+			Reviewer     string                        `json:"approvalsReviewer"`
+			DynamicTools json.RawMessage               `json:"dynamicTools"`
+			Input        []struct{ Type, Text string } `json:"input"`
+			Items        []struct {
 				Role    string                        `json:"role"`
 				Type    string                        `json:"type"`
 				Content []struct{ Type, Text string } `json:"content"`
@@ -249,7 +258,7 @@ func (f *fakeCodexServer) serve() error {
 		if msg.Params != nil && json.Unmarshal(msg.Params, &params) != nil {
 			return errors.New("invalid fixture RPC parameters")
 		}
-		entry := Record{Method: msg.Method, Thread: params.Thread, Model: params.Model}
+		entry := Record{Method: msg.Method, Thread: params.Thread, Model: params.Model, DynamicTools: string(params.DynamicTools)}
 		if msg.Method == "turn/start" {
 			if len(params.Input) != 1 || params.Input[0].Type != "text" {
 				return errors.New("fixture expected one text turn input")
@@ -303,23 +312,42 @@ func (f *fakeCodexServer) serve() error {
 			if f.setup.Behavior == "request-during-bind" {
 				return f.demandApproval("fixture/unknown", json.RawMessage(`"during-bind"`))
 			}
-			if err := os.WriteFile(filepath.Join(f.home, ".fixture-thread"), []byte(params.Model), 0o600); err != nil {
+			if f.setup.HostTurns != nil {
+				f.ref = newFixtureThread()
+			}
+			if err := f.setTaskRegistration(params.DynamicTools); err != nil {
+				return err
+			}
+			if err := os.WriteFile(f.threadPath()+".tools", params.DynamicTools, 0o600); err != nil {
+				return err
+			}
+			if err := os.WriteFile(f.threadPath(), []byte(params.Model), 0o600); err != nil {
 				return err
 			}
 			if err := f.bind(msg, params.Model); err != nil {
 				return err
 			}
 		case "thread/resume":
-			if params.Thread != f.ref || !params.Exclude || params.Model != "" || params.Cwd != "" ||
+			if f.setup.HostTurns != nil && len(params.Thread) == 36 && filepath.Base(params.Thread) == params.Thread {
+				f.ref = params.Thread
+			}
+			if params.Thread != f.ref || !params.Exclude || params.Model != "" || params.Cwd != "" || params.DynamicTools != nil ||
 				params.Sandbox != "workspace-write" || params.Approval != "untrusted" || params.Reviewer != "user" {
 				return errors.New("invalid thread/resume binding")
 			}
-			model, err := os.ReadFile(filepath.Join(f.home, ".fixture-thread"))
+			model, err := os.ReadFile(f.threadPath())
 			if err != nil {
 				if err := f.reject(msg); err != nil {
 					return err
 				}
 				continue
+			}
+			tools, err := os.ReadFile(f.threadPath() + ".tools")
+			if err != nil {
+				return err
+			}
+			if err := f.setTaskRegistration(tools); err != nil {
+				return err
 			}
 			if f.setup.UsageReplay == "before-response" {
 				if err := f.replayUsage(); err != nil {
@@ -398,7 +426,7 @@ func (f *fakeCodexServer) serve() error {
 			if params.Thread != f.ref {
 				return errors.New("turn started on another thread")
 			}
-			if err := f.startTurn(msg); err != nil {
+			if err := f.startTurn(msg, params.Input[0].Text); err != nil {
 				return err
 			}
 		case "turn/interrupt":
@@ -410,6 +438,22 @@ func (f *fakeCodexServer) serve() error {
 			return fmt.Errorf("unexpected fixture method %s", msg.Method)
 		}
 	}
+}
+
+func newFixtureThread() string {
+	var id [16]byte
+	rand.Read(id[:])
+	id[6] = (id[6] & 0x0f) | 0x40
+	id[8] = (id[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:])
+}
+
+func (f *fakeCodexServer) threadPath() string {
+	name := ".fixture-thread"
+	if f.setup.HostTurns != nil {
+		name += "-" + f.ref
+	}
+	return filepath.Join(f.home, name)
 }
 
 func (f *fakeCodexServer) requirements() any {
@@ -463,6 +507,7 @@ func (f *fakeCodexServer) initialize(msg fakeCodexRPC) error {
 func (f *fakeCodexServer) bind(msg fakeCodexRPC, model string) error {
 	cwd, _ := os.Getwd()
 	ref, state := f.ref, "idle"
+	parent := ""
 	sandbox, reviewer := "workspaceWrite", "user"
 	roots := []string{}
 	network, excludeTmp := false, true
@@ -473,6 +518,8 @@ func (f *fakeCodexServer) bind(msg fakeCodexRPC, model string) error {
 		if msg.Method == "thread/resume" {
 			ref = AltThread
 		}
+	case "official-child":
+		parent = AltThread
 	case "wrong-model":
 		model = "vendor/changed-model"
 	case "wrong-cwd":
@@ -491,14 +538,14 @@ func (f *fakeCodexServer) bind(msg fakeCodexRPC, model string) error {
 		excludeTmp = false
 	}
 	return f.reply(msg, map[string]any{
-		"thread": map[string]any{"id": ref, "status": map[string]string{"type": state}, "cwd": cwd, "model": model, "ephemeral": false},
+		"thread": map[string]any{"id": ref, "status": map[string]string{"type": state}, "cwd": cwd, "model": model, "ephemeral": false, "parentThreadId": parent},
 		"cwd":    cwd, "model": model, "approvalPolicy": "untrusted", "approvalsReviewer": reviewer,
 		"sandbox": map[string]any{"type": sandbox, "networkAccess": network, "writableRoots": roots,
 			"excludeTmpdirEnvVar": excludeTmp, "excludeSlashTmp": true},
 	})
 }
 
-func (f *fakeCodexServer) startTurn(msg fakeCodexRPC) error {
+func (f *fakeCodexServer) startTurn(msg fakeCodexRPC, input string) error {
 	switch f.setup.Behavior {
 	case "no-turn-id":
 		return nil
@@ -530,6 +577,10 @@ func (f *fakeCodexServer) startTurn(msg fakeCodexRPC) error {
 	}
 	if err := f.reply(msg, map[string]any{"turn": map[string]string{"id": f.turnID, "status": "inProgress"}}); err != nil {
 		return err
+	}
+	if turn, ok := f.setup.HostTurns[input]; ok {
+		f.hostTurn = true
+		return f.runHostTurn(turn)
 	}
 	switch f.setup.Behavior {
 	case "hold":

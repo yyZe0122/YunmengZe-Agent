@@ -1,7 +1,11 @@
 package driver
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
+	"strings"
 	"time"
 )
 
@@ -61,9 +65,72 @@ type AdmittedNode struct {
 	CreateMissingSession bool // a retained binding resumed before its first task_start
 }
 
-// TaskWork has passed tool validation. Run is called after the host grants a slot.
+// TaskArguments is the task tool's input for both Native and official drivers.
+type TaskArguments struct {
+	Prompt      string
+	Kind        *string
+	Model       *string
+	ID          string
+	Independent bool
+	Worktree    *bool
+}
+
+func ParseTaskArguments(raw json.RawMessage) (TaskArguments, error) {
+	var args TaskArguments
+	var invalid TaskArguments
+	d := json.NewDecoder(bytes.NewReader(raw))
+	if token, err := d.Token(); err != nil || token != json.Delim('{') || !json.Valid(raw) {
+		return invalid, InvalidSelection
+	}
+	fields := map[string]any{
+		"prompt": &args.Prompt, "kind": &args.Kind, "model": &args.Model,
+		"task_id": &args.ID, "independent": &args.Independent, "worktree": &args.Worktree,
+	}
+	for d.More() {
+		key, err := d.Token()
+		if err != nil {
+			return invalid, InvalidSelection
+		}
+		field, ok := fields[key.(string)]
+		if !ok {
+			return invalid, InvalidSelection
+		}
+		delete(fields, key.(string))
+		var value json.RawMessage
+		if d.Decode(&value) != nil || bytes.Equal(value, []byte("null")) || json.Unmarshal(value, field) != nil {
+			return invalid, InvalidSelection
+		}
+	}
+	if strings.TrimSpace(args.Prompt) == "" {
+		return invalid, errors.New("prompt is required")
+	}
+	if args.Kind != nil && !SelectionValue(*args.Kind) {
+		return invalid, InvalidSelection
+	}
+	if args.Model != nil {
+		if _, _, ok := SplitModelRef(*args.Model); !ok {
+			return invalid, InvalidSelection
+		}
+	}
+	return args, nil
+}
+
+func (a TaskArguments) Spec() NodeSpec {
+	var selected Selection
+	if a.Kind != nil {
+		selected.Role = *a.Kind
+	}
+	if a.Model != nil {
+		selected.Model = *a.Model
+	}
+	return NodeSpec{TaskID: a.ID, Selection: selected, Worktree: a.Worktree}
+}
+
+// TaskWork has passed tool validation. The host selects the driver for a
+// tool prompt. Run lets Native reuse its parent's meter for a Native child.
 type TaskWork struct {
 	Spec     NodeSpec
+	Prompt   string
 	Deadline time.Time
 	Run      func(context.Context, AdmittedNode, TurnOptions) (string, error)
 	// Settled can record a result while the parent is waiting. Dispatch

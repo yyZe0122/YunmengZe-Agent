@@ -103,7 +103,6 @@ type treeState struct {
 	runs               map[string]string
 	selection          driver.Selection
 	firstRoot          driver.Selection
-	codexUsage         providerapi.Usage // rebuilt from committed events of the bound thread
 	limits             treeLimits
 	nodes              map[string]taskNode        // permanent parent edges and first ceilings
 	calls              map[string]taskCall        // current run only
@@ -129,11 +128,14 @@ type startRecord struct {
 }
 
 type outputRecord struct {
-	RunID        string          `json:"run_id"`
-	Event        driver.Event    `json:"event"`
-	Selection    selectionRecord `json:"selection,omitzero"`
-	Rules        *rulesRecord    `json:"rules,omitempty"`
-	AdmissionSeq *int64          `json:"admission_seq,omitempty"`
+	RunID              string          `json:"run_id"`
+	Event              driver.Event    `json:"event"`
+	Selection          selectionRecord `json:"selection,omitzero"`
+	Rules              *rulesRecord    `json:"rules,omitempty"`
+	AdmissionSeq       *int64          `json:"admission_seq,omitempty"`
+	ReclaimScope       string          `json:"reclaim_scope,omitempty"`
+	ReclaimError       string          `json:"reclaim_error,omitempty"`
+	BackendInterrupted bool            `json:"backend_interrupted,omitempty"`
 }
 
 type finishRecord struct {
@@ -388,7 +390,8 @@ func decodeVersionedTreeRecord(row session.TreeEvent, interactions int) (any, er
 			event = (*strictDriverEvent)(&record.Event)
 		}
 		err := decodeRecordFields(row.Payload, map[string]any{"run_id": &record.RunID, "event": event},
-			map[string]any{"selection": &record.Selection, "rules": &record.Rules, "admission_seq": &record.AdmissionSeq})
+			map[string]any{"selection": &record.Selection, "rules": &record.Rules, "admission_seq": &record.AdmissionSeq,
+				"reclaim_scope": &record.ReclaimScope, "reclaim_error": &record.ReclaimError, "backend_interrupted": &record.BackendInterrupted})
 		return record, err
 	case taskState:
 		var record taskStateRecord
@@ -587,7 +590,8 @@ func (s *treeState) project(seq int64, record any, drivers map[string]registered
 		if err := s.checkRootRules(row); err != nil {
 			return bad, err
 		}
-		if row.Selection.Driver == codex.ID && (row.SchedulerVersion != schedulerVersion || row.Budget == nil || row.Budget.LimitedSteps) {
+		if row.Selection.Driver == codex.ID && (row.SchedulerVersion != schedulerVersion || row.Budget == nil || row.Budget.LimitedSteps ||
+			row.Selection.Permission&driver.Task != 0 && row.InteractionVersion != interactionVersion) {
 			return bad, errors.New("invalid committed Codex scheduler or step budget")
 		}
 		if err := s.checkRootBudget(row); err != nil {
@@ -650,12 +654,25 @@ func (s *treeState) project(seq int64, record any, drivers map[string]registered
 		if err := s.checkTaskRules(row); err != nil {
 			return bad, err
 		}
-		if s.selection.Driver == codex.ID {
-			if !s.codexRulesReady() {
+		id := s.outputTaskID(e)
+		if s.calls[id].selection.Driver == codex.ID && e.Type == "task_end" {
+			if err := checkCodexReclaim(string(e.State), row.ReclaimScope, row.ReclaimError); err != nil {
+				return bad, err
+			}
+			if len(e.Text) > maxTurnErrorBytes || e.Tool != "" || e.Purpose != "" || e.Usage != nil ||
+				(e.State == driver.TaskCompleted && e.Text != completed) ||
+				(e.State != driver.TaskCompleted && e.Text == completed) ||
+				((e.State == driver.TaskCompleted || row.BackendInterrupted) && !s.codexRulesReady(id)) {
+				return bad, errors.New("invalid committed Codex child finish details")
+			}
+		} else if row.ReclaimScope != "" || row.ReclaimError != "" || row.BackendInterrupted {
+			return bad, errors.New("unexpected Codex child finish details")
+		} else if s.calls[id].selection.Driver == codex.ID && e.Type != "task_start" {
+			if !s.codexRulesReady(id) {
 				return bad, errors.New("Codex output requires confirmed per-turn rules")
 			}
 			if e.Type == "usage" {
-				if _, ok := addCodexUsage(s.codexUsage, e.Usage); !ok {
+				if _, ok := addCodexUsage(s.nodes[id].usage, e.Usage); !ok {
 					return bad, errors.New("invalid committed Codex usage")
 				}
 			}
@@ -692,19 +709,28 @@ func (s *treeState) checkRunFinishDetails(row finishRecord) error {
 		}
 		return nil
 	}
-	switch row.ReclaimScope {
+	if err := checkCodexReclaim(row.State, row.ReclaimScope, row.ReclaimError); err != nil {
+		return err
+	}
+	if len(row.Error) > maxTurnErrorBytes || (row.State == completed && row.Error != "") ||
+		((row.State == completed || row.BackendInterrupted) && !s.codexRulesReady(s.view.TreeID)) {
+		return errors.New("invalid Codex run finish details")
+	}
+	return nil
+}
+
+func checkCodexReclaim(state, scope, cause string) error {
+	switch scope {
 	case proctree.Tree:
 	case proctree.RootOnly, proctree.Unconfirmed:
-		if row.ReclaimError == "" {
+		if cause == "" {
 			return errors.New("incomplete Codex process reclamation requires a cause")
 		}
 	default:
 		return errors.New("invalid Codex process reclamation scope")
 	}
-	if len(row.Error) > maxTurnErrorBytes || len(row.ReclaimError) > maxTurnErrorBytes ||
-		(row.State == completed && (row.Error != "" || row.ReclaimError != "")) ||
-		((row.State == completed || row.BackendInterrupted) && !s.codexRulesReady()) {
-		return errors.New("invalid Codex run finish details")
+	if len(cause) > maxTurnErrorBytes || (state == completed && cause != "") {
+		return errors.New("invalid committed Codex reclamation error")
 	}
 	return nil
 }
@@ -748,7 +774,9 @@ func (s *treeState) apply(view localipc.TreeView, record any) {
 		s.interactionVersion = row.InteractionVersion
 		s.recordedRules = row.Rules != nil
 		s.ruleStarts[row.RunID] = []turnRuleStart{{seq: view.Seq, taskID: view.TreeID, rules: row.Rules}}
-		s.nodes[view.TreeID] = taskNode{}
+		node := s.nodes[view.TreeID]
+		node.selection = s.selection
+		s.nodes[view.TreeID] = node
 		root := taskCall{seq: view.Seq, state: view.TreeState[0].State, selection: s.selection}
 		if row.Limits != nil {
 			s.limits = *row.Limits
@@ -816,18 +844,25 @@ func (s *treeState) apply(view localipc.TreeView, record any) {
 		call.state = queued
 		s.calls[row.TaskID] = call
 	case outputRecord:
-		if s.selection.Driver == codex.ID && row.Event.Type == "usage" {
-			s.codexUsage, _ = addCodexUsage(s.codexUsage, row.Event.Usage)
+		id := s.outputTaskID(row.Event)
+		if s.calls[id].selection.Driver == codex.ID && row.Event.Type == "usage" {
+			node := s.nodes[id]
+			node.usage, _ = addCodexUsage(node.usage, row.Event.Usage)
+			s.nodes[id] = node
 		}
-		if event := row.Event; s.nativeTaskStart(event) {
+		if event := row.Event; event.Type == "task_start" && s.schedulerVersion != 0 || s.nativeTaskStart(event) {
 			call := s.calls[event.TaskID]
 			call.state = running
 			call.started = true
-			s.calls[event.TaskID] = call
 			node := s.nodes[event.TaskID]
 			if s.limits == (treeLimits{}) && node.selection.Driver == "" {
 				node = taskNode{parent: view.TreeID, depth: 1, source: nativeTask, selection: driver.Selection(row.Selection)}
 			}
+			if call.selection.Driver == codex.ID {
+				call.selection.BackendRef = row.Selection.BackendRef
+				node.selection.BackendRef = row.Selection.BackendRef
+			}
+			s.calls[event.TaskID] = call
 			node.started = true
 			s.nodes[event.TaskID] = node
 			s.ruleStarts[row.RunID] = append(s.ruleStarts[row.RunID], turnRuleStart{seq: view.Seq, taskID: event.TaskID, rules: row.Rules})
@@ -893,10 +928,7 @@ func taskEndState(event driver.Event) string {
 }
 
 func (s *treeState) projectOutput(view localipc.TreeView, event driver.Event) localipc.TreeView {
-	taskID := event.TaskID
-	if taskID == "" {
-		taskID = view.TreeID
-	}
+	taskID := s.outputTaskID(event)
 	if taskID != view.TreeID {
 		index := slices.IndexFunc(view.TreeState, func(node localipc.TreeNode) bool { return node.TaskID == taskID })
 		if index < 0 {
@@ -928,6 +960,13 @@ func (s *treeState) projectOutput(view localipc.TreeView, event driver.Event) lo
 		view.PartialText = appendPartial(view.PartialText, taskID, event.Text, escapedLimit)
 	}
 	return view
+}
+
+func (s *treeState) outputTaskID(event driver.Event) string {
+	if event.TaskID == "" {
+		return s.view.TreeID
+	}
+	return event.TaskID
 }
 
 func appendPartial(texts []localipc.PartialText, taskID, delta string, escapedLimit int) []localipc.PartialText {

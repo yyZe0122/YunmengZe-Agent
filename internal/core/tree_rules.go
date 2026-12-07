@@ -161,6 +161,12 @@ func (s *treeState) nativeTaskStart(e driver.Event) bool {
 }
 
 func (s *treeState) checkTaskRules(row outputRecord) error {
+	if row.Event.Type == "task_start" && s.calls[row.Event.TaskID].selection.Driver == codex.ID {
+		if row.Rules == nil {
+			return errors.New("missing committed Codex child rules")
+		}
+		return row.Rules.validate(codex.ID)
+	}
 	if s.nativeTaskStart(row.Event) && s.recordedRules {
 		if row.Rules == nil {
 			return errors.New("missing committed native task rules")
@@ -181,10 +187,7 @@ func (s *treeState) checkRulesReceipt(row rulesReceiptRecord) error {
 		return errors.New("rules receipt requires a running task")
 	}
 	method := driver.NativeSystemPrompt
-	if s.selection.Driver == codex.ID {
-		if row.TaskID != s.view.TreeID || s.schedulerVersion == 0 {
-			return errors.New("Codex rules receipt must match the scheduled root")
-		}
+	if s.calls[row.TaskID].selection.Driver == codex.ID {
 		method = driver.DriverInput
 	}
 	for _, start := range slices.Backward(s.ruleStarts[row.RunID]) {
@@ -200,10 +203,13 @@ func (s *treeState) checkRulesReceipt(row rulesReceiptRecord) error {
 	return errors.New("rules receipt does not match an active, unapplied start")
 }
 
-func (s *treeState) codexRulesReady() bool {
-	starts := s.ruleStarts[s.active]
-	return len(starts) == 1 && starts[0].rules != nil &&
-		(starts[0].applied || starts[0].rules.Delivery.State == driver.RulesEmpty)
+func (s *treeState) codexRulesReady(taskID string) bool {
+	for _, start := range slices.Backward(s.ruleStarts[s.active]) {
+		if start.taskID == taskID {
+			return start.rules != nil && (start.applied || start.rules.Delivery.State == driver.RulesEmpty)
+		}
+	}
+	return false
 }
 
 func nextRuleStart(starts []turnRuleStart, after int64) int {

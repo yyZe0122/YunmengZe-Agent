@@ -35,14 +35,7 @@ func (e *Engine) Run(ctx context.Context, id, input string, options RunOptions) 
 	ctx, budget := newRunBudget(ctx, e.Config)
 	defer func() { err = budget.finish(ctx, err) }()
 	defer observeTaskCancellation(ctx, options.Tasks)()
-	if options.Tasks.BindMeter != nil {
-		options.Tasks.BindMeter(func(call driver.ParentRef) (driver.BudgetSample, bool) {
-			return budget.sample(options.Tasks.Parent, call)
-		})
-	}
-	if options.Tasks.BindInteractionClock != nil {
-		options.Tasks.BindInteractionClock(budget.interactionClock(options.Tasks.Parent))
-	}
+	budget.bindTaskHooks(options.Tasks, true)
 	text, err := e.run(ctx, id, input, options, budget)
 	if options.Tasks.Cancel != nil {
 		budget.expire()
@@ -56,7 +49,7 @@ func (e *Engine) Run(ctx context.Context, id, input string, options RunOptions) 
 func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, budget *runBudget) (_ string, err error) {
 	token, release, err := e.acquireSession(ctx, id)
 	if err != nil {
-		if options.taskParent.ID != "" && errors.Is(err, os.ErrNotExist) {
+		if options.taskParentID != "" && errors.Is(err, os.ErrNotExist) {
 			return "", fmt.Errorf("private task session %s is missing: %w", id, err)
 		}
 		return "", err
@@ -74,8 +67,8 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 	if err != nil {
 		return "", err
 	}
-	if parent := options.taskParent; parent.ID != "" {
-		if s.ParentID != parent.ID || s.Workspace != options.taskWorkspace {
+	if options.taskParentID != "" {
+		if s.ParentID != options.taskParentID || s.Workspace != options.taskWorkspace {
 			return "", driver.TaskParentMismatch
 		}
 		selected := options.Selection
@@ -106,7 +99,7 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 	if options.worktree != nil {
 		permission &^= driver.WorktreeForbiddenEffects
 	}
-	if s.ParentID != "" && (options.Tasks.Dispatch == nil || options.taskParent.ID == "") {
+	if s.ParentID != "" && (options.Tasks.Dispatch == nil || options.taskParentID == "") {
 		permission &^= driver.Task
 	}
 	b, err := e.resolve(s.Model)

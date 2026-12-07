@@ -25,6 +25,7 @@ type scheduledCall struct {
 	settle   func(driver.TaskResult) // protected by turnTree.mu
 	wait     *interactionWait        // writes hold both locks; either lock allows reads
 	clock    driver.InteractionClock // protected by turnTree.mu
+	meter    driver.BudgetMeter      // protected by turnTree.mu
 
 	resume            chan struct{}
 	grantedAt         time.Time
@@ -144,6 +145,19 @@ func (call *scheduledCall) remainingDuration(at time.Time) time.Duration {
 		return call.pausedDuration
 	}
 	return max(0, call.effectiveDeadline.Sub(at))
+}
+
+// A Native meter can cover several calls in its own budget segment. Use the
+// nearest meter that recognizes this exact admission. The tree lock is held.
+func (call *scheduledCall) sampleMeter() (driver.BudgetSample, bool) {
+	for owner := call; owner != nil; owner = owner.parent {
+		if owner.meter != nil {
+			if sample, ok := owner.meter(call.ref); ok {
+				return sample, true
+			}
+		}
+	}
+	return driver.BudgetSample{}, false
 }
 
 // A legacy meter can narrow the active clock before the first human wait and
@@ -316,6 +330,12 @@ func (c *Core) writeCancellations(t *turnTree, r *turn) {
 		r.cancellations = r.cancellations[1:]
 		reason := call.reason
 		c.mu.Unlock()
+		// A clean root interruption is journaled by run.finished. A scope
+		// with pending work needs a cancellation marker to retire that work.
+		if reason == cancelBackendInterrupted && call.parent == nil &&
+			t.state.calls[call.ref.TaskID].state == running && !t.state.liveChildren(call.ref.TaskID) {
+			continue
+		}
 		row := taskCancelRecord{RunID: r.id, TaskID: call.ref.TaskID, Seq: call.ref.Seq, Reason: reason}
 		if _, err := c.commitCleanup(call, taskCancel, row); err != nil && err != errAppendDeadline {
 			c.stopTree(t, err)
