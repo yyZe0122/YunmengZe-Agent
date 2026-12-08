@@ -74,7 +74,7 @@ func TestClaudeHandoffRoundTripRulesUsageAndColdQueries(t *testing.T) {
 		}
 		if driverID == claude.ID {
 			requireClaudeReclaimed(t, finish)
-			if !claude.ValidSessionID(record.Target.BackendRef) || record.Target.Permission != uint8(driver.MutatingEffects) {
+			if !claude.ValidSessionID(record.Target.BackendRef) || record.Target.Permission != uint8(driver.AllEffects) {
 				t.Fatalf("invalid Claude binding: %+v", record.Target)
 			}
 			trace := f.events(t, "")[beforeClaude:]

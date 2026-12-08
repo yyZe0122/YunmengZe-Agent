@@ -18,7 +18,6 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/driver/claude"
-	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
 	"github.com/yyZe0122/starscode/v2/internal/session"
@@ -107,7 +106,6 @@ type treeState struct {
 	selectionSeq       int64
 	firstRoot          driver.Selection
 	rootBackends       map[backendIdentity]rootBackend
-	rootUsageRecorded  bool // the current run has already recorded a root usage event
 	handoffs           map[string]handoffAttempt
 	limits             treeLimits
 	nodes              map[string]taskNode        // permanent parent edges and first ceilings
@@ -678,28 +676,33 @@ func (s *treeState) project(seq int64, record any, drivers map[string]registered
 			return bad, err
 		}
 		id := s.outputTaskID(e)
-		if s.calls[id].selection.Driver == codex.ID && e.Type == "task_end" {
+		driverID := s.calls[id].selection.Driver
+		if isOfficialDriver(driverID) && e.Type == "task_end" {
 			if err := checkReclaim(string(e.State), row.ReclaimScope, row.ReclaimError); err != nil {
 				return bad, err
 			}
-			if len(e.Text) > maxTurnErrorBytes || e.Tool != "" || e.Purpose != "" || e.Usage != nil ||
+			if len(e.Text) > maxTurnErrorBytes || e.Tool != "" || e.Purpose != "" ||
 				(e.State == driver.TaskCompleted && e.Text != completed) ||
 				(e.State != driver.TaskCompleted && e.Text == completed) ||
 				((e.State == driver.TaskCompleted || row.BackendInterrupted) && !s.rulesReady(id)) {
-				return bad, errors.New("invalid committed Codex child finish details")
+				return bad, fmt.Errorf("invalid committed %s child finish details", officialName(driverID))
 			}
 		} else if row.ReclaimScope != "" || row.ReclaimError != "" || row.BackendInterrupted {
-			return bad, errors.New("unexpected Codex child finish details")
-		} else if isOfficialDriver(s.calls[id].selection.Driver) && e.Type != "task_start" {
+			return bad, errors.New("unexpected official child finish details")
+		} else if isOfficialDriver(driverID) && e.Type != "task_start" {
 			if !s.rulesReady(id) {
 				return bad, errors.New("official driver output requires confirmed per-turn rules")
 			}
-			if e.Type == "usage" {
+			switch {
+			case driverID == claude.ID && e.Type == "usage":
+				if err := s.checkClaudeUsage(id, e.Usage); err != nil {
+					return bad, err
+				}
+			case driverID == claude.ID && e.Usage != nil:
+				return bad, errors.New("unexpected Claude usage on non-usage output")
+			case e.Type == "usage":
 				if _, ok := addBackendUsage(s.backendUsage(id), e.Usage); !ok {
 					return bad, errors.New("invalid committed backend usage")
-				}
-				if s.calls[id].selection.Driver == claude.ID && s.rootUsageRecorded {
-					return bad, errors.New("repeated committed Claude turn usage")
 				}
 			}
 		}
@@ -742,14 +745,8 @@ func (s *treeState) checkRunFinishDetails(row finishRecord) error {
 	}
 	root := s.view.TreeID
 	driverID := s.calls[root].selection.Driver
-	if usage := row.Usage; usage != nil {
-		if driverID != claude.ID || !row.BackendInterrupted || s.rootUsageRecorded {
-			return errors.New("finish usage requires a Claude interruption without prior turn usage")
-		}
-		if _, ok := addBackendUsage(s.backendUsage(root), usage); !ok ||
-			usage.TotalTokens-usage.PromptTokens() != usage.OutputTokens || usage.Cost != (providerapi.Cost{}) {
-			return errors.New("invalid committed Claude interruption usage")
-		}
+	if err := s.checkFinishUsage(root, row.BackendInterrupted, row.Usage); err != nil {
+		return err
 	}
 	if !isOfficialDriver(driverID) {
 		if (!handoff && row.Error != "") || row.ReclaimScope != "" || row.ReclaimError != "" || row.BackendInterrupted {
@@ -763,6 +760,31 @@ func (s *treeState) checkRunFinishDetails(row finishRecord) error {
 	if len(row.Error) > maxTurnErrorBytes || (row.State == completed && row.Error != "") ||
 		((row.State == completed || row.BackendInterrupted) && !s.rulesReady(root)) {
 		return errors.New("invalid official driver run finish details")
+	}
+	return nil
+}
+
+func (s *treeState) checkFinishUsage(id string, interrupted bool, usage *providerapi.Usage) error {
+	call := s.calls[id]
+	if usage == nil {
+		if interrupted && call.selection.Driver == claude.ID && call.usageRecorded {
+			return errors.New("Claude interruption follows committed turn usage")
+		}
+		return nil
+	}
+	if call.selection.Driver != claude.ID || !interrupted {
+		return errors.New("finish usage requires an official Claude interruption")
+	}
+	return s.checkClaudeUsage(id, usage)
+}
+
+func (s *treeState) checkClaudeUsage(id string, usage *providerapi.Usage) error {
+	if s.calls[id].usageRecorded {
+		return errors.New("repeated committed Claude turn usage")
+	}
+	if _, ok := addBackendUsage(s.backendUsage(id), usage); !ok ||
+		usage.TotalTokens-usage.PromptTokens() != usage.OutputTokens || usage.Cost != (providerapi.Cost{}) {
+		return errors.New("invalid committed Claude usage")
 	}
 	return nil
 }
@@ -816,7 +838,6 @@ func (s *treeState) apply(view localipc.TreeView, record any) {
 		s.instance = row.InstanceID
 		s.lastRun = row.RunID
 		s.runs[row.RunID] = running
-		s.rootUsageRecorded = false
 		selected := driver.Selection(row.Selection)
 		s.rememberRootBackend(selected)
 		if row.Handoff != nil {
@@ -897,10 +918,12 @@ func (s *treeState) apply(view localipc.TreeView, record any) {
 		s.calls[row.TaskID] = call
 	case outputRecord:
 		id := s.outputTaskID(row.Event)
-		if isOfficialDriver(s.calls[id].selection.Driver) && row.Event.Type == "usage" {
+		call := s.calls[id]
+		if isOfficialDriver(call.selection.Driver) && (row.Event.Type == "usage" || row.Event.Type == "task_end" && row.Event.Usage != nil) {
 			s.recordBackendUsage(id, row.Event.Usage)
-			if id == view.TreeID {
-				s.rootUsageRecorded = true
+			if call.selection.Driver == claude.ID {
+				call.usageRecorded = true
+				s.calls[id] = call
 			}
 		}
 		if event := row.Event; event.Type == "task_start" && s.schedulerVersion != 0 || s.nativeTaskStart(event) {
@@ -911,7 +934,7 @@ func (s *treeState) apply(view localipc.TreeView, record any) {
 			if s.limits == (treeLimits{}) && node.selection.Driver == "" {
 				node = taskNode{parent: view.TreeID, depth: 1, source: nativeTask, selection: driver.Selection(row.Selection)}
 			}
-			if call.selection.Driver == codex.ID {
+			if isOfficialDriver(call.selection.Driver) {
 				call.selection.BackendRef = row.Selection.BackendRef
 				node.selection.BackendRef = row.Selection.BackendRef
 			}

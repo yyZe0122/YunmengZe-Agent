@@ -60,6 +60,27 @@ func isOfficialDriver(id string) bool {
 	return id == codex.ID || id == claude.ID
 }
 
+func officialName(id string) string {
+	if id == claude.ID {
+		return "Claude Code"
+	}
+	return "Codex"
+}
+
+func checkOfficialSelection(s driver.Selection) error {
+	if s.Driver == claude.ID {
+		return claude.CheckSelection(s)
+	}
+	return codex.CheckSelection(s)
+}
+
+func (c *Core) officialDriver(instance providerconfig.OfficialInstance) driver.Driver {
+	if instance.Driver() == claude.ID {
+		return claude.NewDriver(instance, c.endpoint.ConfigDir(), !c.log.Persistent())
+	}
+	return codex.NewDriver(instance, c.endpoint.ConfigDir(), !c.log.Persistent(), c.codexPolicy)
+}
+
 func (choice rootChoice) backend(w *workspace) (driver.Driver, error) {
 	if isOfficialDriver(choice.spec.Selection.Driver) {
 		return choice.official, nil
@@ -152,7 +173,7 @@ func (c *Core) chooseRoot(params localipc.StartTurnParams, workspace string, pre
 	if limits.MaxDepth == 0 || !adapter.capabilities.HostTasks {
 		requested &^= driver.Task
 	}
-	if resuming && selected.Driver == codex.ID && previous.Permission&driver.Task == 0 {
+	if resuming && isOfficialDriver(selected.Driver) && previous.Permission&driver.Task == 0 {
 		requested &^= driver.Task
 	}
 	selected, err = selected.Admit(adapter.capabilities, driver.Admission{
@@ -167,21 +188,18 @@ func (c *Core) chooseRoot(params localipc.StartTurnParams, workspace string, pre
 	}}
 	var modelID string
 	if isOfficialDriver(selected.Driver) {
+		if err := checkOfficialSelection(selected); err != nil {
+			return rootChoice{}, selectionFailure(err)
+		}
+		if resuming && selected.Permission != previous.Permission {
+			return rootChoice{}, selectionFailure(driver.PermissionUnsupported)
+		}
 		switch selected.Driver {
 		case codex.ID:
-			if err := codex.CheckSelection(selected); err != nil {
-				return rootChoice{}, selectionFailure(err)
-			}
-			if resuming && selected.Permission != previous.Permission {
-				return rootChoice{}, selectionFailure(driver.PermissionUnsupported)
-			}
 			if choice.budget.LimitedSteps {
 				return rootChoice{}, selectionFailure(codex.LimitedSteps)
 			}
 		case claude.ID:
-			if err := claude.CheckSelection(selected); err != nil {
-				return rootChoice{}, selectionFailure(err)
-			}
 			if choice.budget.LimitedSteps {
 				return rootChoice{}, selectionFailure(claude.LimitedSteps)
 			}
@@ -190,7 +208,7 @@ func (c *Core) chooseRoot(params localipc.StartTurnParams, workspace string, pre
 			}
 		}
 		provider, model, ok := driver.SplitModelRef(ref)
-		if !ok {
+		if !ok || selected.Driver == claude.ID && !claude.ValidModelID(model) {
 			return rootChoice{}, selectionFailure(driver.InvalidSelection)
 		}
 		instance, err := snapshot.OfficialInstance(selected.Driver, provider)
@@ -198,12 +216,7 @@ func (c *Core) chooseRoot(params localipc.StartTurnParams, workspace string, pre
 			return rootChoice{}, selectionFailure(err)
 		}
 		selected.Model, selected.Provider, modelID = ref, provider, model
-		switch selected.Driver {
-		case codex.ID:
-			choice.official = codex.NewDriver(instance, c.endpoint.ConfigDir(), !c.log.Persistent(), c.codexPolicy)
-		case claude.ID:
-			choice.official = claude.NewDriver(instance, c.endpoint.ConfigDir(), false)
-		}
+		choice.official = c.officialDriver(instance)
 	} else {
 		resolved, err := snapshot.Resolve(ref)
 		if err != nil {
@@ -219,7 +232,8 @@ func (c *Core) chooseRoot(params localipc.StartTurnParams, workspace string, pre
 	if err != nil {
 		return rootChoice{}, selectionFailure(err)
 	}
-	choice.spec = driver.TurnSpec{Workspace: workspace, Selection: selected, ModelID: modelID, Rules: rules}
+	choice.spec = driver.TurnSpec{Workspace: workspace, Selection: selected, ModelID: modelID, Rules: rules,
+		TaskRegistered: isOfficialDriver(selected.Driver) && selected.Permission&driver.Task != 0}
 	return choice, nil
 }
 

@@ -26,6 +26,11 @@ var sessionIDPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f
 
 func ValidSessionID(id string) bool { return sessionIDPattern.MatchString(id) }
 
+// ValidModelID reports whether a model name can be passed to Claude Code.
+func ValidModelID(model string) bool {
+	return model != "" && !strings.HasPrefix(model, "-") && !strings.ContainsFunc(model, unicode.IsControl)
+}
+
 var ErrInterrupted = fmt.Errorf("Claude Code interrupted the turn: %w", context.Canceled)
 
 type Driver struct {
@@ -42,17 +47,13 @@ func NewDriver(instance providerconfig.OfficialInstance, configDir string, ephem
 
 func (Driver) Describe() driver.Capabilities {
 	return driver.Capabilities{
-		Modes: []driver.Mode{driver.Agent}, Effects: driver.MutatingEffects,
-		NativeResume: true, NeedsApprovalBridge: true, SupportsHandoff: true,
+		Modes: []driver.Mode{driver.Agent}, Effects: driver.MutatingEffects | driver.Task,
+		HostTasks: true, NativeResume: true, NeedsApprovalBridge: true, SupportsHandoff: true,
 	}
 }
 
-// CheckSelection also guards Core's cold replay, so it uses the advertised effects.
+// CheckSelection validates the two supported tool registration profiles.
 func CheckSelection(s driver.Selection) error {
-	return checkSelection(s, (Driver{}).Describe().Effects)
-}
-
-func checkSelection(s driver.Selection, effects driver.Permission) error {
 	if s.Driver != ID {
 		return driver.BindingMismatch
 	}
@@ -62,7 +63,7 @@ func checkSelection(s driver.Selection, effects driver.Permission) error {
 	if s.RequestedMode != driver.Agent || s.Mode != driver.Agent {
 		return driver.InvalidSelection
 	}
-	if s.Permission != driver.MutatingEffects && s.Permission != effects {
+	if s.Permission != driver.MutatingEffects && s.Permission != driver.MutatingEffects|driver.Task {
 		return driver.PermissionUnsupported
 	}
 	return nil
@@ -89,7 +90,7 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (dri
 	if d.ephemeral {
 		return nil, fmt.Errorf("%w: Claude Code requires persistent authentication", providerconfig.ConfigError)
 	}
-	if err := checkSelection(spec.Selection, driver.AllEffects); err != nil {
+	if err := CheckSelection(spec.Selection); err != nil {
 		return nil, err
 	}
 	taskRegistered := spec.Selection.Permission&driver.Task != 0
@@ -98,8 +99,7 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (dri
 	}
 	provider, model, ok := driver.SplitModelRef(spec.Selection.Model)
 	if !ok || d.instance.Driver() != ID || !driver.ValidRole(d.instance.ID()) ||
-		provider != d.instance.ID() || provider != spec.Selection.Provider || model != spec.ModelID ||
-		strings.HasPrefix(model, "-") || strings.ContainsFunc(model, unicode.IsControl) {
+		provider != d.instance.ID() || provider != spec.Selection.Provider || model != spec.ModelID || !ValidModelID(model) {
 		return nil, driver.BindingMismatch
 	}
 

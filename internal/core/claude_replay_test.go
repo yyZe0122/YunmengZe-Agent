@@ -20,27 +20,39 @@ import (
 )
 
 func TestClaudeBackendInterruptionReclaimsAndClearsPending(t *testing.T) {
-	for _, pending := range []bool{false, true} {
-		t.Run(map[bool]string{false: "running", true: "waiting for approval"}[pending], func(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		pending, omitUsage bool
+	}{
+		{name: "running"},
+		{name: "waiting for approval", pending: true},
+		{name: "without usage", omitUsage: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			f := newClaudeCase(t, nil)
 			writeCoreRule(t, f.config, "AGENTS.md", "Rules must be applied before the interruption.")
 			f.mode(t, claudeInstance, "turn-result-interrupted")
 			wantUsage := providerapi.TokenCount(26)
-			if pending {
+			if tc.pending {
 				f.script(t, append(claudeApprovalScript(), claudeAction{Wait: "interrupt"}, claudeResult("interrupted"))...)
 				wantUsage = 18
+			} else if tc.omitUsage {
+				result := claudeResult("interrupted")
+				delete(result.Frame, "usage")
+				f.script(t, claudeAction{Init: "default"}, result)
+				wantUsage = 0
 			}
 			c := f.open(t, f.log)
 			peer := claudePeer(t, c)
 			run := handoffStart(t, peer, "start", f.params("interrupted turn", nil))
-			if pending {
+			if tc.pending {
 				awaitTaskInteraction(t, c, run, localipc.ApprovalKind)
 				f.write(t, "fixture-interrupt", "interrupt the pending call")
 			}
 			finish := finishClaudeCase(t, c, peer, run, cancelled)
 			requireClaudeReclaimed(t, finish)
 			requireClaudeBackendUsage(t, c, run.TreeID, wantUsage)
-			if !finish.BackendInterrupted || len(f.decisions(t)) != 0 || len(taskTreeView(t, c, run.TreeID).Pending) != 0 {
+			if !finish.BackendInterrupted || (finish.Usage == nil) != tc.omitUsage || len(f.decisions(t)) != 0 || len(taskTreeView(t, c, run.TreeID).Pending) != 0 {
 				t.Fatalf("backend interruption did not seal and reclaim the Claude root: %+v", finish)
 			}
 			rows := readTree(t, f.log, run.TreeID)
@@ -54,7 +66,7 @@ func TestClaudeBackendInterruptionReclaimsAndClearsPending(t *testing.T) {
 					markers++
 				}
 			}
-			if (markers == 1) != pending {
+			if (markers == 1) != tc.pending {
 				t.Fatalf("found %d cancellation markers", markers)
 			}
 			if err := c.Close(); err != nil {
@@ -281,7 +293,11 @@ func TestClaudeColdRejectsCorruptJournal(t *testing.T) {
 			record.Selection.BackendRef = "25b8502b-277d-47bb-b26e-20d2f7803bc9"
 			return claudeRow(t, runStarted, record)
 		}()},
-		{"task permission", handoffStartIdx, startEdit(func(r *startRecord) { r.Selection.Permission |= driver.Task })},
+		{"resume dropped the registered task tool", resumeIdx, func() session.TreeEvent {
+			record := claudeRecord[startRecord](t, rows[resumeIdx])
+			record.Selection.Permission &^= driver.Task
+			return claudeRow(t, runStarted, record)
+		}()},
 		{"missing effect", handoffStartIdx, startEdit(func(r *startRecord) { r.Selection.Permission &^= driver.MCP })},
 		{"finite steps", handoffStartIdx, startEdit(func(r *startRecord) { r.Budget.Steps, r.Budget.LimitedSteps = 17, true })},
 		{"missing rules", handoffStartIdx, startEdit(func(r *startRecord) { r.Rules = nil })},
@@ -303,7 +319,7 @@ func TestClaudeColdRejectsCorruptJournal(t *testing.T) {
 		})},
 		{"incorrect lineage", requestIdx, requestAt(requestIdx, requestIdx, func(r *interactionRequestRecord) { r.Lineage[0].AdmissionSeq-- })},
 		{"repeated consumption", answerIdx + 1, rows[answerIdx]},
-		{"forged Claude child", nativeFinish, claudeRow(t, taskAdmitted, taskAdmissionRecord{
+		{"Claude child was prebound at creation", nativeFinish, claudeRow(t, taskAdmitted, taskAdmissionRecord{
 			RunID: source.RunID, ParentID: source.TreeID, ParentSeq: 1, TaskID: forgedChild, Depth: 1,
 			Op: "create", Source: hostTask, SampledAt: utcTime(sampledAt),
 			Remaining: *nativeStart.Budget, Budget: *nativeStart.Budget, WorktreeMode: inheritWorktree,
@@ -320,6 +336,9 @@ func TestClaudeColdRejectsCorruptJournal(t *testing.T) {
 		{"interrupted finish with negative usage", usageIdx, interruptedFinish(providerapi.Usage{InputTokens: -1})},
 		{"interrupted finish with inconsistent total", usageIdx, interruptedFinish(providerapi.Usage{CacheReadTokens: 2, TotalTokens: 1})},
 		{"interrupted finish with already recorded usage", finishIdx, interruptedFinish(providerapi.Usage{InputTokens: 1, TotalTokens: 1})},
+		{"interrupted finish omits usage after already recording usage", finishIdx, finishEdit(func(r *finishRecord) {
+			r.State, r.BackendInterrupted, r.Usage = cancelled, true, nil
+		})},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			log := cloneClaudeTree(t, source.TreeID, append(slices.Clone(rows[:tc.at]), tc.event))

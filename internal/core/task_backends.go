@@ -5,17 +5,18 @@ import (
 	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/claude"
 	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
 )
 
-func (c *Core) runCodexChild(call *scheduledCall, node *AdmittedNode, prompt string, opts driver.TurnOptions, finish *finishRecord) (_ string, err error) {
+func (c *Core) runOfficialChild(call *scheduledCall, node *AdmittedNode, prompt string, opts driver.TurnOptions, finish *finishRecord) (_ string, err error) {
 	selected := node.Selection
 	snapshot, err := c.loadSnapshot()
 	if err != nil {
 		return "", err
 	}
-	instance, err := snapshot.OfficialInstance(codex.ID, selected.Provider)
+	instance, err := snapshot.OfficialInstance(selected.Driver, selected.Provider)
 	if err != nil {
 		return "", err
 	}
@@ -24,8 +25,9 @@ func (c *Core) runCodexChild(call *scheduledCall, node *AdmittedNode, prompt str
 		return "", err
 	}
 	_, model, _ := driver.SplitModelRef(selected.Model)
-	spec := driver.TurnSpec{Workspace: node.Workspace, Selection: selected, ModelID: model, Rules: rules}
-	backend := codex.NewDriver(instance, c.endpoint.ConfigDir(), false, c.codexPolicy)
+	spec := driver.TurnSpec{Workspace: node.Workspace, Selection: selected, ModelID: model, Rules: rules,
+		TaskRegistered: selected.Permission&driver.Task != 0}
+	backend := c.officialDriver(instance)
 	var handle driver.Handle
 	t := call.run.tree
 	if !c.canExecute(call) {
@@ -52,17 +54,30 @@ func (c *Core) runCodexChild(call *scheduledCall, node *AdmittedNode, prompt str
 		cleanup, stop := proctree.TeardownContext(call.ctx, time.Now().Add(closeGrace))
 		defer stop()
 		closeErr := handle.Close(cleanup)
-		finish.ReclaimScope = handle.(*codex.Handle).ReclaimScope()
-		finish.ReclaimError = boundedTurnError(closeErr)
+		switch h := handle.(type) {
+		case *codex.Handle:
+			finish.ReclaimScope = h.ReclaimScope()
+		case *claude.Handle:
+			finish.ReclaimScope = h.ReclaimScope()
+			finish.Usage = h.InterruptedUsage()
+		}
+		var reclaim *proctree.CleanupError
+		if errors.As(closeErr, &reclaim) {
+			finish.ReclaimError = boundedTurnError(reclaim)
+		}
 		c.recordShutdownError(closeErr)
 		err = errors.Join(err, closeErr)
 	}()
-	ref := handle.Ref()
-	if !codex.ValidThreadID(ref) || (selected.BackendRef != "" && ref != selected.BackendRef) {
+	boundRef := selected.BackendRef
+	selected.BackendRef = handle.Ref()
+	if !validBackendReference(selected) || boundRef != "" && selected.BackendRef != boundRef {
 		return "", driver.BindingMismatch
 	}
-	selected.BackendRef = ref
 	t.mu.Lock()
+	if t.state.backendRefUsed(node.TaskID, selected) {
+		t.mu.Unlock()
+		return "", driver.BindingMismatch
+	}
 	opts.RulesApplied, err = c.commitChildStart(call, selected, rules.Summary())
 	t.mu.Unlock()
 	if err != nil {

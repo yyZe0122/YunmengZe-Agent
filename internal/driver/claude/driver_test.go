@@ -261,6 +261,25 @@ func TestAdmissionBeforeLaunch(t *testing.T) {
 	}
 }
 
+func TestCapabilitiesAndSelection(t *testing.T) {
+	caps := (Driver{}).Describe()
+	if !slices.Equal(caps.Modes, []driver.Mode{driver.Agent}) || caps.Effects != driver.AllEffects ||
+		!caps.HostTasks || caps.StrictPlan || !caps.NativeResume || !caps.NeedsApprovalBridge || !caps.SupportsHandoff {
+		t.Fatalf("unexpected Claude Code capabilities: %+v", caps)
+	}
+	selection := driver.Selection{Driver: ID, Role: driver.RoleGeneral, RequestedMode: driver.Agent, Mode: driver.Agent}
+	for permission := driver.Permission(0); permission <= driver.AllEffects+1; permission++ {
+		selection.Permission = permission
+		var want error = driver.PermissionUnsupported
+		if permission == driver.MutatingEffects || permission == driver.AllEffects {
+			want = nil
+		}
+		if err := CheckSelection(selection); err != want {
+			t.Fatalf("mask %04b = %v, want %v", permission, err, want)
+		}
+	}
+}
+
 func TestLaunchIsolationAndArguments(t *testing.T) {
 	f := newFixture(t, "normalized-cwd")
 	sibling, err := f.snapshot.OfficialInstance(ID, "sibling")

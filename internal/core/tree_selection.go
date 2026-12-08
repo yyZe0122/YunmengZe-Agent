@@ -9,8 +9,6 @@ import (
 	"slices"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
-	"github.com/yyZe0122/starscode/v2/internal/driver/claude"
-	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 )
 
@@ -75,7 +73,7 @@ func decodeRecordFields(raw []byte, required, optional map[string]any) error {
 func validateRecordedSelection(s driver.Selection) error {
 	provider, _, ok := driver.SplitModelRef(s.Model)
 	if !ok || provider != s.Provider || !driver.SelectionValue(s.Driver) ||
-		!driver.ValidRole(s.Role) || (!driver.SelectionValue(s.BackendRef) && !(s.Driver == codex.ID && s.BackendRef == "")) ||
+		!driver.ValidRole(s.Role) || (!driver.SelectionValue(s.BackendRef) && !(isOfficialDriver(s.Driver) && s.BackendRef == "")) ||
 		!s.RequestedMode.Valid() || !s.Mode.Valid() || s.Permission&^driver.AllEffects != 0 {
 		return errors.New("invalid committed selection")
 	}
@@ -98,13 +96,12 @@ func (s *treeState) checkRootSelection(row startRecord, drivers map[string]regis
 	if err := validateRecordedSelection(next); err != nil {
 		return err
 	}
-	if !validRootReference(next) || next.Role == driver.RoleWeb || (next.Mode != next.RequestedMode && next.Role != driver.RoleExplore) ||
+	if !validBackendReference(next) || next.Role == driver.RoleWeb || (next.Mode != next.RequestedMode && next.Role != driver.RoleExplore) ||
 		(next.Driver == driver.NativeID && previous.Driver == "" && next.BackendRef != s.view.TreeID) ||
 		(s.workspace != "" && previous.Driver == "" && next.Driver != driver.NativeID) {
 		return errors.New("invalid committed root binding")
 	}
-	if (next.Driver == codex.ID && codex.CheckSelection(next) != nil) ||
-		(next.Driver == claude.ID && claude.CheckSelection(next) != nil) {
+	if isOfficialDriver(next.Driver) && checkOfficialSelection(next) != nil {
 		return errors.New("invalid committed official root permissions")
 	}
 	if limit := s.rootPermissionLimit(); limit != nil && next.Permission&^*limit != 0 {
@@ -117,8 +114,8 @@ func (s *treeState) checkRootSelection(row startRecord, drivers map[string]regis
 		(previous.Driver != driver.NativeID && previous.Model != next.Model)) {
 		return errors.New("committed root binding changed")
 	}
-	if next.Driver == codex.ID && previous.Driver != "" && next.Permission != s.rootBackends[identityOf(next)].permission {
-		return errors.New("committed Codex root changed its registered tool permissions")
+	if isOfficialDriver(next.Driver) && previous.Driver != "" && next.Permission != s.rootBackends[identityOf(next)].permission {
+		return fmt.Errorf("committed %s root changed its registered tool permissions", officialName(next.Driver))
 	}
 	return nil
 }

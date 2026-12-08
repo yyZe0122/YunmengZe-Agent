@@ -2,11 +2,11 @@ package core
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/driver/claude"
-	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 )
 
@@ -73,8 +73,8 @@ func (s *treeState) checkTaskCancel(row taskCancelRecord) error {
 			return errors.New("root cancellation requires the root call")
 		}
 	case cancelBackendInterrupted:
-		claudeRoot := call.selection.Driver == claude.ID && row.TaskID == s.view.TreeID && s.handoffReady()
-		if (call.selection.Driver != codex.ID && !claudeRoot) || !call.started || !s.rulesReady(row.TaskID) {
+		if !isOfficialDriver(call.selection.Driver) || !call.started || !s.rulesReady(row.TaskID) ||
+			(call.selection.Driver == claude.ID && !s.handoffReady()) {
 			return errors.New("backend interruption requires a started official turn with confirmed rules")
 		}
 	case cancelSubtree, cancelDeadline, cancelFailure:
@@ -98,8 +98,8 @@ func (s *treeState) projectTaskState(view localipc.TreeView, row taskStateRecord
 		if call.state != running || s.cancelledScope(row.TaskID) || len(row.Children) == 0 {
 			return bad, errors.New("a running call must yield to a nonempty batch")
 		}
-		if call.selection.Driver == codex.ID && len(row.Children) != 1 {
-			return bad, errors.New("a Codex call must yield to exactly one child")
+		if isOfficialDriver(call.selection.Driver) && len(row.Children) != 1 {
+			return bad, fmt.Errorf("a %s call must yield to exactly one child", officialName(call.selection.Driver))
 		}
 		children := make(map[int64]string)
 		for id, child := range s.calls {
@@ -124,7 +124,7 @@ func (s *treeState) projectTaskState(view localipc.TreeView, row taskStateRecord
 		}
 	case running:
 		if call.state != queued || s.cancelledScope(row.TaskID) ||
-			(row.TaskID != s.view.TreeID && (call.selection.Driver == driver.NativeID || call.selection.Driver == codex.ID) && !call.started) {
+			(row.TaskID != s.view.TreeID && (call.selection.Driver == driver.NativeID || isOfficialDriver(call.selection.Driver)) && !call.started) {
 			return bad, errors.New("running event requires a ready call and its actual start")
 		}
 	case failed, cancelled:
@@ -199,24 +199,25 @@ func (s *treeState) checkScheduledOutput(row outputRecord) error {
 			!s.validTaskTerminal(id, string(event.State)) {
 			return errors.New("invalid started child terminal output")
 		}
-		return nil
+		return s.checkFinishUsage(id, row.BackendInterrupted, event.Usage)
 	}
 	if event.State != "" || s.cancelledScope(id) {
 		return errors.New("unexpected terminal state or output after cancellation")
 	}
 	if event.Type == "task_start" {
-		if root || call.state != queued || call.started || event.Text != call.selection.Role || !s.worktreeReady(id) {
+		if root || call.state != queued || call.started || event.Text != call.selection.Role || event.Usage != nil || !s.worktreeReady(id) {
 			return errors.New("task start does not match a queued admission")
 		}
 		actual, admitted := driver.Selection(row.Selection), call.selection
-		switch admitted.Driver {
-		case codex.ID:
-			if !codex.ValidThreadID(actual.BackendRef) || (admitted.BackendRef != "" && admitted.BackendRef != actual.BackendRef) ||
+		switch {
+		case isOfficialDriver(admitted.Driver):
+			if actual.Driver != admitted.Driver || !validBackendReference(actual) ||
+				(admitted.BackendRef != "" && admitted.BackendRef != actual.BackendRef) ||
 				s.backendRefUsed(id, actual) {
-				return errors.New("task start has an incompatible Codex thread binding")
+				return errors.New("task start has an incompatible official binding")
 			}
 			admitted.BackendRef = actual.BackendRef
-		case driver.NativeID:
+		case admitted.Driver == driver.NativeID:
 		default:
 			return errors.New("driver does not record a child start")
 		}

@@ -75,7 +75,7 @@ func (f *claudeCase) open(t *testing.T, log treeLog) *Core {
 	t.Helper()
 	c, err := start(t.Context(), f.config, startOptions{
 		log: handoffSeedLog{log}, idleFor: time.Hour, codexPolicy: allowFixturePolicy,
-		worktreeTests: worktreeTestHooks{command: func(*exec.Cmd) { f.gitCalls.Add(1) }},
+		worktreeTests: worktreeTestHooks{command: func(*exec.Cmd) { f.gitCalls.Add(1) }, systemDirectories: worktreeTestDirectories},
 		factory: func(ctx context.Context, config, dir string, opts agent.OpenOptions) (workspaceEngine, error) {
 			f.engines.Add(1)
 			return openNative(ctx, config, dir, opts)
@@ -123,6 +123,7 @@ type claudeTrace struct {
 	Args                                                                                      []string
 	AppendSystemPrompt                                                                        *string
 	Reply                                                                                     json.RawMessage
+	SDKMCPServers                                                                             json.RawMessage
 	ClientComposed                                                                            bool
 }
 
@@ -164,6 +165,7 @@ type claudeFrame = map[string]any
 type claudeAction struct {
 	Frame                             claudeFrame
 	Init, Signal, Wait, Reply, Effect string
+	Peek, BreakInput, Descendant      bool
 }
 
 func (f *claudeCase) script(t *testing.T, actions ...claudeAction) {

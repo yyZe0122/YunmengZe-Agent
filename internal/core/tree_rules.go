@@ -11,7 +11,6 @@ import (
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
-	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
@@ -161,11 +160,12 @@ func (s *treeState) nativeTaskStart(e driver.Event) bool {
 }
 
 func (s *treeState) checkTaskRules(row outputRecord) error {
-	if row.Event.Type == "task_start" && s.calls[row.Event.TaskID].selection.Driver == codex.ID {
+	driverID := s.calls[row.Event.TaskID].selection.Driver
+	if row.Event.Type == "task_start" && isOfficialDriver(driverID) {
 		if row.Rules == nil {
-			return errors.New("missing committed Codex child rules")
+			return fmt.Errorf("missing committed %s child rules", officialName(driverID))
 		}
-		return row.Rules.validate(codex.ID)
+		return row.Rules.validate(driverID)
 	}
 	if s.nativeTaskStart(row.Event) && s.recordedRules {
 		if row.Rules == nil {

@@ -160,7 +160,7 @@ func (s *treeState) recordBackendUsage(id string, delta *providerapi.Usage) {
 	}
 }
 
-func validRootReference(s driver.Selection) bool {
+func validBackendReference(s driver.Selection) bool {
 	switch s.Driver {
 	case driver.NativeID:
 		return idPattern.MatchString(s.BackendRef)

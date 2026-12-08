@@ -1,7 +1,6 @@
 package core
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -10,13 +9,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/driver/claude"
-	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
@@ -215,70 +212,71 @@ func TestClaudeIPCApprovalYieldsAndResumes(t *testing.T) {
 }
 
 func TestClaudeChildAdmissionHasNoSideEffects(t *testing.T) {
-	entered, unblock := make(chan struct{}), make(chan struct{})
-	release := sync.OnceFunc(func() { close(unblock) })
-	f := newClaudeCase(t, func(w http.ResponseWriter, _ string, _ providerapi.Message) {
-		close(entered)
-		<-unblock
-		writeSelectionReply(w, "Native reply")
-	})
-	defer release()
-	f.setBehavior(t, "hold")
-	c := f.open(t, f.log)
-	peer := claudePeer(t, c)
-	for _, parent := range []string{driver.NativeID, codex.ID} {
-		params := f.nativeParams("running parent", nil)
-		if parent == codex.ID {
-			params.Driver, params.Model = new(codex.ID), new("work/vendor/model")
-		}
-		run := handoffStart(t, peer, "start-"+parent, params)
-		if parent == driver.NativeID {
+	for _, tc := range []struct {
+		name, code                 string
+		mode                       driver.Mode
+		steps                      int
+		noMCP, noBridge, ephemeral bool
+		edit                       func(*NodeSpec)
+	}{
+		{name: "read-only ancestor", mode: driver.Plan, code: "strict_plan_unsupported"},
+		{name: "requested plan", edit: func(s *NodeSpec) { s.Selection.RequestedMode = driver.Plan }, code: "strict_plan_unsupported"},
+		{name: "inferred explore", edit: func(s *NodeSpec) { s.Selection.Driver, s.Selection.Role = "", driver.RoleExplore }, code: "strict_plan_unsupported"},
+		{name: "missing MCP", noMCP: true, code: "permission_unsupported"},
+		{name: "missing write", edit: func(s *NodeSpec) { s.Permission = new(driver.Shell | driver.MCP) }, code: "permission_unsupported"},
+		{name: "explicit worktree", edit: func(s *NodeSpec) { s.Worktree = new(true) }, code: "permission_unsupported"},
+		{name: "inferred worktree", edit: func(s *NodeSpec) { s.Selection.Driver, s.Worktree = "", new(true) }, code: "permission_unsupported"},
+		{name: "limited ancestor", steps: 4, code: "step_limit_unsupported"},
+		{name: "limited request", edit: func(s *NodeSpec) { s.Budget.Steps = new(1) }, code: "step_limit_unsupported"},
+		{name: "budget exhausted", steps: 1, code: "task_budget_exceeded"},
+		{name: "steps exceed budget", steps: 2, edit: func(s *NodeSpec) { s.Budget.Steps = new(3) }, code: "task_budget_exceeded"},
+		{name: "duration exceeds budget", edit: func(s *NodeSpec) { s.Budget.Duration = new(time.Hour) }, code: "task_budget_exceeded"},
+		{name: "approval unavailable", noBridge: true, code: "approval_unavailable"},
+		{name: "ephemeral", ephemeral: true, code: "config_error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entered, unblock := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(unblock) })
+			f := newClaudeCase(t, func(w http.ResponseWriter, _ string, _ providerapi.Message) {
+				close(entered)
+				<-unblock
+				writeSelectionReply(w, "Native reply")
+			})
+			defer release()
+			f.configure(t, schedulerChat(1, 2, 12, tc.steps), !tc.noMCP)
+			var log treeLog = f.log
+			if tc.ephemeral {
+				log = session.NewMemoryTreeLog()
+			}
+			c := f.open(t, log)
+			if tc.noBridge {
+				c.bindInteractions = nil
+			}
+			peer := claudePeer(t, c)
+			params := f.nativeParams("running parent", nil)
+			if tc.mode != "" {
+				params.Mode = new(string(tc.mode))
+			}
+			run := handoffStart(t, peer, "start", params)
 			select {
 			case <-entered:
 			case <-time.After(8 * time.Second):
 				t.Fatal("Native parent did not start")
 			}
-		} else {
-			awaitClaudeCondition(t, "Codex parent output", func() bool { return len(taskTreeView(t, c, run.TreeID).PartialText) != 0 })
-		}
-		call := codexRootCall(t, c, run)
-		var executed atomic.Int32
-		var batch []driver.TaskWork
-		for _, explicit := range []bool{true, false} {
-			for _, isolated := range []bool{false, true} {
-				sel := driver.Selection{Model: claudeModel, Provider: claudeInstance, Role: driver.RoleGeneral, RequestedMode: driver.Agent}
-				if explicit {
-					sel.Driver = claude.ID
-				}
-				batch = append(batch, driver.TaskWork{
-					Spec: driver.NodeSpec{Selection: sel, Worktree: new(isolated)}, Prompt: "rejected",
-					Run: func(_ context.Context, _ AdmittedNode, _ driver.TurnOptions) (string, error) {
-						executed.Add(1)
-						return "", nil
-					},
-				})
+			spec := NodeSpec{Selection: driver.Selection{Driver: claude.ID, Model: claudeModel, Provider: claudeInstance,
+				Role: driver.RoleGeneral, RequestedMode: driver.Agent}}
+			if tc.edit != nil {
+				tc.edit(&spec)
 			}
-		}
-		results, err := c.dispatchBatch(call.ctx, call, batch)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, out := range results {
-			requireCode(t, out.Err, localipc.CommandError(driver.PermissionUnsupported))
-			if out.Executed || out.Node.TaskID != "" {
-				t.Fatalf("Claude child was executed or admitted: %+v", out)
+			_, err := c.AdmitChild(codexRootCall(t, c, run).ref, spec)
+			requireCode(t, err, localipc.CommandError(tc.code))
+			if _, err := os.Stat(f.authRoot(claudeInstance)); !errors.Is(err, os.ErrNotExist) ||
+				f.gitCalls.Load() != 0 || len(f.events(t, "")) != 0 ||
+				countMethod(eventKinds(readCodexTree(t, log, run.TreeID)), taskAdmitted) != 0 {
+				t.Fatalf("refused child touched authentication, Git, the fixture or the tree: %v", err)
 			}
-		}
-		if executed.Load() != 0 || f.gitCalls.Load() != 0 || len(f.events(t, "")) != 0 ||
-			countMethod(eventKinds(readTree(t, f.log, run.TreeID)), taskAdmitted) != 0 {
-			t.Fatalf("%s parent produced effects for a rejected Claude child", parent)
-		}
-		if parent == driver.NativeID {
 			release()
 			finishClaudeCase(t, c, peer, run, completed)
-		} else {
-			resultWire[localipc.Empty](t, callWire(t, peer, "cancel", "cancel_run", localipc.RunParams(run)), "cancel")
-			finishClaudeCase(t, c, peer, run, cancelled)
-		}
+		})
 	}
 }

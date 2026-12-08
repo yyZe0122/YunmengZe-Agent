@@ -204,8 +204,7 @@ func (c *Core) turnOptions(call *scheduledCall) driver.TurnOptions {
 				c.expireCallLocked(call, signal.At)
 				if !call.retired {
 					reason := cancelFailure
-					if errors.Is(signal.Cause, codex.ErrInterrupted) ||
-						(call.parent == nil && errors.Is(signal.Cause, claude.ErrInterrupted)) {
+					if errors.Is(signal.Cause, codex.ErrInterrupted) || errors.Is(signal.Cause, claude.ErrInterrupted) {
 						reason = cancelBackendInterrupted
 					}
 					c.cancelCallLocked(call, reason, signal)
@@ -422,15 +421,15 @@ func (c *Core) runScheduledChild(child childDispatch, work driver.TaskWork, batc
 	if out.Err == nil && c.waitSlot(call, child.ready) {
 		out.Err = c.bindTaskWorkspace(call, &out.Node)
 		driverID := out.Node.Selection.Driver
-		if out.Err == nil && driverID != driver.NativeID && driverID != codex.ID {
+		if out.Err == nil && driverID != driver.NativeID && !isOfficialDriver(driverID) {
 			out.Err = c.markRunning(call)
 		}
 		if out.Err == nil && c.canExecute(call) {
 			out.Executed = true
 			opts := c.turnOptions(call)
 			switch {
-			case driverID == codex.ID:
-				out.Text, out.Err = c.runCodexChild(call, &out.Node, work.Prompt, opts, &finish)
+			case isOfficialDriver(driverID):
+				out.Text, out.Err = c.runOfficialChild(call, &out.Node, work.Prompt, opts, &finish)
 			case driverID == driver.NativeID && work.Run != nil:
 				node := out.Node
 				if out.Err = c.narrowNativeDuration(call, &node); out.Err == nil {
@@ -518,9 +517,8 @@ func (c *Core) dormantChildren(r *turn, parent *scheduledCall) []*scheduledCall 
 	return dormant
 }
 
-// An expired child can no longer start a write. A live ancestor can still
-// record its cancellation and actual retirement as part of scheduling the
-// rest of the tree. A backend interruption keeps its own cutoff for the journal.
+// Only subtree cancellation can hand off a known uncommitted row to a parent.
+// Respect any earlier cutoff on the branch while walking the parent chain.
 func (c *Core) commitCleanup(call *scheduledCall, typ string, row any) (expired bool, err error) {
 	for owner := call; owner != nil; owner = owner.parent {
 		err = c.commitWithConfirmation(owner.cleanup, owner.cleanup, call.run.tree, typ, row)
@@ -528,7 +526,12 @@ func (c *Core) commitCleanup(call *scheduledCall, typ string, row any) (expired 
 			return expired, err
 		}
 		expired = true
-		if owner.reason == cancelBackendInterrupted {
+		parent := owner.parent
+		c.mu.Lock()
+		retry := owner.reason == cancelSubtree && parent != nil &&
+			(parent.cleanup.deadline.IsZero() || !parent.cleanup.deadline.After(owner.cleanup.deadline))
+		c.mu.Unlock()
+		if !retry {
 			break
 		}
 	}
@@ -551,6 +554,9 @@ func (c *Core) finishChild(call *scheduledCall, state string, out driver.TaskRes
 				out.Err = errors.New("parent finished before reacquiring its slot")
 			}
 			event := driver.Event{Type: "task_end", TaskID: ref.TaskID, State: driver.TaskTerminal(state), Text: state}
+			if finish.BackendInterrupted {
+				event.Usage = finish.Usage
+			}
 			if out.Err != nil {
 				event.Text = boundedTurnError(out.Err)
 			}
@@ -571,8 +577,16 @@ func (c *Core) finishChild(call *scheduledCall, state string, out driver.TaskRes
 		if expired && !errors.Is(out.Err, context.DeadlineExceeded) {
 			out.Err = errors.Join(out.Err, context.DeadlineExceeded)
 		}
-		if err != nil && (err != errAppendDeadline || finish.BackendInterrupted) {
-			c.stopTree(t, err)
+		if err != nil {
+			stop := err != errAppendDeadline || finish.BackendInterrupted
+			if !stop {
+				c.mu.Lock()
+				stop = c.allowedLocked(call.run.root)
+				c.mu.Unlock()
+			}
+			if stop {
+				c.stopTree(t, err)
+			}
 		}
 	}
 	if t.problem != nil {

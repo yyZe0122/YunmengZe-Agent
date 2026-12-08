@@ -341,7 +341,7 @@ func TestTurnHandoffReceipts(t *testing.T) {
 			f := newFixture(t, mode)
 			bundle, handoff := ruleBundle("rules"), newHandoff(t)
 			h := f.bindTurn(t, t.Context(), "", bundle)
-			if caps := f.backend().Describe(); !caps.SupportsHandoff || !caps.NativeResume || !caps.NeedsApprovalBridge || caps.StrictPlan || caps.HostTasks {
+			if caps := f.backend().Describe(); !caps.SupportsHandoff || !caps.NativeResume || !caps.NeedsApprovalBridge || caps.StrictPlan || !caps.HostTasks {
 				t.Fatalf("unexpected capabilities: %+v", caps)
 			}
 			var receipts []string

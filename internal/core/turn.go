@@ -217,6 +217,9 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (_ localipc.StartTurnR
 					return noRun, commandError(errStorage, err)
 				}
 			}
+			if isOfficialDriver(previous.Driver) {
+				previous.Permission = state.rootBackends[identityOf(previous)].permission
+			}
 			choice, err = c.chooseRoot(params, state.workspace, previous, state.rootPermissionLimit(), limits, false)
 			if err != nil {
 				return noRun, err
@@ -257,7 +260,7 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (_ localipc.StartTurnR
 		}
 		selection.BackendRef = handle.Ref()
 		if handoff != nil {
-			if !validRootReference(selection) || state.backendRefUsed("", selection) {
+			if !validBackendReference(selection) || state.backendRefUsed("", selection) {
 				return noRun, selectionFailure(driver.BindingMismatch)
 			}
 		} else if selection.BackendRef != previous.BackendRef {
