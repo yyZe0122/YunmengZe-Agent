@@ -11,9 +11,20 @@ import (
 	"time"
 )
 
-func sendPermissionRules(mode, cwd, id string) error {
+type fixturePermissionRule struct {
+	Behavior    string `json:"behavior"`
+	Rule        string `json:"rule"`
+	NotInEffect bool   `json:"notInEffect,omitempty"`
+}
+
+func sendPermissionRules(test scenario, cwd, id string, taskRegistered bool) error {
+	mode := test.Mode
 	rules := make([]map[string]any, 0)
-	for _, name := range []string{"Agent", "Workflow", "SendMessage", "mcp__*"} {
+	names := []string{"Agent", "Workflow", "SendMessage", "mcp__*"}
+	if taskRegistered {
+		names = []string{"Task", "Workflow", "SendMessage"}
+	}
+	for _, name := range names {
 		if mode == "policy-missing-deny" && name == "mcp__*" {
 			continue
 		}
@@ -22,6 +33,9 @@ func sendPermissionRules(mode, cwd, id string) error {
 		})
 	}
 	state := map[string]any{"originalCwd": cwd, "managedOnly": false, "workspaceDirectories": []string{}}
+	if rule := test.TaskRule; rule != nil {
+		rules = append(rules, map[string]any{"behavior": rule.Behavior, "rule": rule.Rule, "notInEffect": rule.NotInEffect})
+	}
 	switch mode {
 	case "policy-allow", "policy-inactive":
 		inactive := mode == "policy-inactive"
@@ -57,12 +71,19 @@ func sendPermissionRules(mode, cwd, id string) error {
 	return writeFrame(frame)
 }
 
-func sendTurnInit(ref, mode string) error {
+func sendTurnInit(ref, mode string, taskRegistered bool) error {
 	names := []string{"Bash", "Write", "Edit", "NotebookEdit", "Read", "Glob", "Grep", "AskUserQuestion"}
 	if runtime.GOOS == "windows" && mode != "turn-init-no-powershell" {
 		names = append(names, "PowerShell")
 	}
 	permissionMode := "default"
+	servers := []map[string]string{}
+	if taskRegistered {
+		servers = append(servers, map[string]string{"name": "starscode", "source": "sdk", "status": "connected"})
+		if mode != "task-missing-tool" {
+			names = append(names, "mcp__starscode__task")
+		}
+	}
 	switch mode {
 	case "turn-init-bypass":
 		permissionMode = "bypassPermissions"
@@ -72,21 +93,37 @@ func sendTurnInit(ref, mode string) error {
 		names = append(names, "mcp__starscode__task")
 	case "turn-init-duplicate-tool":
 		names = append(names, "Bash")
+	case "task-extra-server":
+		servers = append(servers, map[string]string{"name": "external", "source": "stdio", "status": "connected"})
+	case "task-duplicate-server":
+		servers = append(servers, servers[0])
+	case "task-other-source":
+		servers[0]["source"] = "stdio"
+	case "task-other-name":
+		servers[0]["name"] = "external"
+	case "task-pending":
+		servers[0]["status"] = "pending"
+	case "task-missing-server":
+		servers = servers[:0]
+	case "task-other-tool":
+		names = append(names, "mcp__starscode__other")
+	case "task-duplicate-tool":
+		names = append(names, "mcp__starscode__task")
 	}
 	return turnFrame(ref, "", "system", map[string]any{
-		"subtype": "init", "permissionMode": permissionMode, "tools": names, "mcp_servers": []string{},
+		"subtype": "init", "permissionMode": permissionMode, "tools": names, "mcp_servers": servers,
 	})
 }
 
 type interactionAction struct {
-	Frame                                           map[string]any
+	Frame                                           map[string]json.RawMessage
 	Init, Signal, Wait                              string
 	Reply, Effect                                   string
 	Peek, BreakInput, CloseOutput, Descendant, Exit bool
 	DescendantWithoutStdout                         bool
 }
 
-func runInteractions(in *bufio.Reader, ref string) error {
+func runInteractions(in *bufio.Reader, ref string, taskRegistered bool) error {
 	data, err := os.ReadFile("fixture-interactions.json")
 	if err != nil {
 		return err
@@ -98,12 +135,12 @@ func runInteractions(in *bufio.Reader, ref string) error {
 	for _, action := range actions {
 		switch {
 		case action.Frame != nil:
-			if action.Frame["session_id"] == "$root" {
-				action.Frame["session_id"] = ref
+			if string(action.Frame["session_id"]) == `"$root"` {
+				action.Frame["session_id"], _ = json.Marshal(ref)
 			}
 			err = writeFrame(action.Frame)
 		case action.Init != "":
-			err = sendTurnInit(ref, action.Init)
+			err = sendTurnInit(ref, action.Init, taskRegistered)
 		case action.Signal != "":
 			err = record(event{Kind: action.Signal, PID: os.Getpid()})
 		case action.Wait != "":

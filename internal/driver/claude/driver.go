@@ -47,7 +47,12 @@ func (Driver) Describe() driver.Capabilities {
 	}
 }
 
+// CheckSelection also guards Core's cold replay, so it uses the advertised effects.
 func CheckSelection(s driver.Selection) error {
+	return checkSelection(s, (Driver{}).Describe().Effects)
+}
+
+func checkSelection(s driver.Selection, effects driver.Permission) error {
 	if s.Driver != ID {
 		return driver.BindingMismatch
 	}
@@ -57,7 +62,7 @@ func CheckSelection(s driver.Selection) error {
 	if s.RequestedMode != driver.Agent || s.Mode != driver.Agent {
 		return driver.InvalidSelection
 	}
-	if s.Permission != driver.MutatingEffects {
+	if s.Permission != driver.MutatingEffects && s.Permission != effects {
 		return driver.PermissionUnsupported
 	}
 	return nil
@@ -74,6 +79,9 @@ func (d Driver) Resume(ctx context.Context, backendRef string, spec driver.TurnS
 	if !ValidSessionID(backendRef) || backendRef != spec.Selection.BackendRef {
 		return nil, driver.BindingMismatch
 	}
+	if spec.TaskRegistered != (spec.Selection.Permission&driver.Task != 0) {
+		return nil, driver.PermissionUnsupported
+	}
 	return d.bind(ctx, backendRef, spec)
 }
 
@@ -81,10 +89,11 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (dri
 	if d.ephemeral {
 		return nil, fmt.Errorf("%w: Claude Code requires persistent authentication", providerconfig.ConfigError)
 	}
-	if err := CheckSelection(spec.Selection); err != nil {
+	if err := checkSelection(spec.Selection, driver.AllEffects); err != nil {
 		return nil, err
 	}
-	if spec.TaskRegistered {
+	taskRegistered := spec.Selection.Permission&driver.Task != 0
+	if spec.TaskRegistered && !taskRegistered {
 		return nil, driver.PermissionUnsupported
 	}
 	provider, model, ok := driver.SplitModelRef(spec.Selection.Model)
@@ -115,15 +124,22 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (dri
 		ref = newSessionID()
 		source, sessionFlag = "startup", "--session-id="
 	}
-	args := append(launch.ArgsPrefix,
+	denied := disallowedTools
+	args := launch.ArgsPrefix
+	if taskRegistered {
+		denied = disallowedDelegation
+		args = append(args, "--mcp-config", taskMCPConfig)
+		launch.Env = append(launch.Env, "MCP_CONNECTION_NONBLOCKING=0")
+	}
+	args = append(args,
 		"-p", "--input-format", "stream-json", "--output-format", "stream-json",
 		"--verbose", "--include-partial-messages", "--replay-user-messages",
 		"--setting-sources=", "--strict-mcp-config",
 		"--permission-mode", permissionMode, "--permission-prompt-tool", "stdio",
-		"--tools", launchTools(), "--disallowedTools", disallowedTools,
+		"--tools", launchTools(), "--disallowedTools", denied,
 		"--model", model, sessionFlag+ref,
 	)
-	h, err := bindSession(ctx, startup, launchCommand(launch, args...), ref, launch.Dir, source, spec.Rules)
+	h, err := bindSession(ctx, startup, launchCommand(launch, args...), ref, launch.Dir, source, spec.Rules, taskRegistered)
 	if err != nil {
 		return nil, err
 	}

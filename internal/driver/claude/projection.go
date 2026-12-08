@@ -27,13 +27,14 @@ type contentBlock struct {
 }
 
 type turnProjection struct {
-	publish      func(driver.Event)
-	text         strings.Builder
-	streamed     map[int][]byte // emitted text prefixes by content block index
-	tools        map[string]*toolCall
-	partialTools map[int]*toolCall
-	lastStop     int
-	stoppedBlock bool
+	publish        func(driver.Event)
+	text           strings.Builder
+	streamed       map[int][]byte // emitted text prefixes by content block index
+	tools          map[string]*toolCall
+	partialTools   map[int]*toolCall
+	lastStop       int
+	stoppedBlock   bool
+	taskRegistered bool
 }
 
 type toolCall struct {
@@ -43,6 +44,7 @@ type toolCall struct {
 	inputDeltas     []byte
 	fingerprint     [sha256.Size]byte
 	complete, ended bool
+	taskCalled      bool
 }
 
 func (p *turnProjection) emit(event driver.Event) {
@@ -84,7 +86,7 @@ func (p *turnProjection) partial(raw json.RawMessage) error {
 			text = event.ContentBlock.Text
 		}
 		if block := event.ContentBlock; block.Type == "tool_use" {
-			if !controlID.MatchString(block.ID) || !allowedTool(block.Name) ||
+			if !controlID.MatchString(block.ID) || !allowedTool(block.Name, p.taskRegistered) ||
 				p.tools[block.ID] != nil || p.partialTools[event.Index] != nil {
 				return errToolOwnership
 			}
@@ -160,7 +162,7 @@ func (p *turnProjection) assistant(raw json.RawMessage) error {
 
 func (p *turnProjection) completeTool(index int, block contentBlock) error {
 	fingerprint, ok := inputFingerprint(block.Input)
-	if !ok || !controlID.MatchString(block.ID) || !allowedTool(block.Name) {
+	if !ok || !controlID.MatchString(block.ID) || !allowedTool(block.Name, p.taskRegistered) {
 		return errToolOwnership
 	}
 	tool := p.tools[block.ID]

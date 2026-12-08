@@ -84,6 +84,8 @@ type fixtureEvent struct {
 	ClientComposed                             bool
 	ResponseID, ResponseSubtype, ResponseError string
 	Reply                                      json.RawMessage
+	SDKMCPServers                              json.RawMessage
+	MCPNonblocking                             string
 }
 
 func newFixture(t *testing.T, mode string) fixture {
@@ -230,7 +232,9 @@ func TestAdmissionBeforeLaunch(t *testing.T) {
 		{name: "explore", edit: func(_ *Driver, s *driver.TurnSpec) { s.Selection.Role = driver.RoleExplore }, want: driver.StrictPlanUnsupported},
 		{name: "unsupported mode", edit: func(_ *Driver, s *driver.TurnSpec) { s.Selection.Mode = "auto" }, want: driver.InvalidSelection},
 		{name: "missing permissions", edit: func(_ *Driver, s *driver.TurnSpec) { s.Selection.Permission = driver.Shell }, want: driver.PermissionUnsupported},
-		{name: "excess permissions", edit: func(_ *Driver, s *driver.TurnSpec) { s.Selection.Permission = driver.AllEffects }, want: driver.PermissionUnsupported},
+		{name: "excess permissions", edit: func(_ *Driver, s *driver.TurnSpec) {
+			s.Selection.Permission = driver.AllEffects | (driver.Task << 1)
+		}, want: driver.PermissionUnsupported},
 		{name: "registered task tool", edit: func(_ *Driver, s *driver.TurnSpec) { s.TaskRegistered = true }, want: driver.PermissionUnsupported},
 	}
 	for _, tt := range tests {

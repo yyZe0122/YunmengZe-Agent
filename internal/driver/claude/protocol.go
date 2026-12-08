@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 )
@@ -39,6 +40,11 @@ type streamFrame struct {
 	Tools           []string          `json:"tools"`
 	MCPServers      []json.RawMessage `json:"mcp_servers"`
 	Cwd             string            `json:"cwd"`
+	mcp             *mcpRequest
+	taskPolicyReady bool
+	handoffReady    bool
+	receivedAt      time.Time
+	bytes           int
 }
 
 func (f streamFrame) rootOf(ref string) bool {
@@ -75,13 +81,14 @@ type hookCallback struct {
 	} `json:"input"`
 }
 
-func bindSession(work, startup context.Context, cmd *exec.Cmd, ref, cwd, source string, rules driver.RuleBundle) (*Handle, error) {
+func bindSession(work, startup context.Context, cmd *exec.Cmd, ref, cwd, source string, rules driver.RuleBundle, taskRegistered bool) (*Handle, error) {
 	p, err := startManaged(cmd)
 	if err != nil {
 		return nil, err
 	}
 	h := newHandle(work, p, ref)
 	h.workspace, h.rules, h.resuming = cwd, rules, source == "resume"
+	h.taskRegistered = taskRegistered
 	frames, bound := make(chan streamFrame), make(chan struct{})
 	go h.readStdout(frames, bound)
 	if err := h.initialize(startup, frames, cwd, source); err != nil {
@@ -97,14 +104,17 @@ func bindSession(work, startup context.Context, cmd *exec.Cmd, ref, cwd, source 
 }
 
 func (h *Handle) initialize(ctx context.Context, frames <-chan streamFrame, cwd, source string) error {
-	request := map[string]any{
-		"type": "control_request", "request_id": initializeID,
-		"request": map[string]any{
-			"subtype": "initialize", "appendSystemPrompt": h.rules.Text, "systemPromptSnapshot": false,
-			"hooks": map[string][]map[string]any{
-				"SessionStart": {{"hookCallbackIds": []string{sessionStartHook}}},
-			},
+	initialize := map[string]any{
+		"subtype": "initialize", "appendSystemPrompt": h.rules.Text, "systemPromptSnapshot": false,
+		"hooks": map[string][]map[string]any{
+			"SessionStart": {{"hookCallbackIds": []string{sessionStartHook}}},
 		},
+	}
+	if h.taskRegistered {
+		initialize["sdkMcpServers"] = []string{hostMCPServer}
+	}
+	request := map[string]any{
+		"type": "control_request", "request_id": initializeID, "request": initialize,
 	}
 	if err := h.send(ctx, request, false); err != nil {
 		return err
@@ -118,7 +128,7 @@ func (h *Handle) initialize(ctx context.Context, frames <-chan streamFrame, cwd,
 		switch frame.Type {
 		case "control_response":
 			var reply initializeResponse
-			if initialized || json.Unmarshal(frame.Response, &reply) != nil ||
+			if initialized || !frame.rootControl(h.ref) || json.Unmarshal(frame.Response, &reply) != nil ||
 				reply.RequestID != initializeID || reply.Subtype != "success" {
 				return errors.New("invalid or rejected Claude Code initialize response")
 			}
@@ -127,6 +137,12 @@ func (h *Handle) initialize(ctx context.Context, frames <-chan streamFrame, cwd,
 			}
 			initialized = true
 		case "control_request":
+			if frame.mcp != nil {
+				if err := h.replyBeforeTurn(ctx, frame); err != nil {
+					return err
+				}
+				continue
+			}
 			var hook hookCallback
 			if identified || !frame.rootControl(h.ref) || frame.RequestID == "" || json.Unmarshal(frame.Request, &hook) != nil ||
 				hook.Subtype != "hook_callback" || hook.CallbackID != sessionStartHook || hook.Input.Event != "SessionStart" {
@@ -145,7 +161,6 @@ func (h *Handle) initialize(ctx context.Context, frames <-chan streamFrame, cwd,
 				return err
 			}
 			identified = true
-			h.bindingRequestID = frame.RequestID
 		case "system", "keep_alive":
 			// Lifecycle notices are not evidence of a binding.
 		case "result":

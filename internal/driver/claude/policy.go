@@ -10,9 +10,10 @@ import (
 )
 
 const (
-	permissionMode    = "default"
-	permissionRulesID = "permission-rules-1"
-	disallowedTools   = "Agent,Task,Workflow,SendMessage,mcp__*"
+	permissionMode       = "default"
+	permissionRulesID    = "permission-rules-1"
+	disallowedDelegation = "Agent,Task,Workflow,SendMessage"
+	disallowedTools      = disallowedDelegation + ",mcp__*"
 )
 
 var errPermissionPolicy = errors.New("Claude Code reported an incompatible permission policy")
@@ -27,8 +28,9 @@ func launchTools() string {
 	return names
 }
 
-func allowedTool(name string) bool {
-	return slices.Contains(builtinTools, name) || (name == "PowerShell" && runtime.GOOS == "windows")
+func allowedTool(name string, taskRegistered bool) bool {
+	return slices.Contains(builtinTools, name) || (name == "PowerShell" && runtime.GOOS == "windows") ||
+		(taskRegistered && name == hostTaskTool)
 }
 
 func (h *Handle) checkPermissionRules(ctx context.Context, frames <-chan streamFrame) error {
@@ -46,6 +48,13 @@ func (h *Handle) checkPermissionRules(ctx context.Context, frames <-chan streamF
 		switch frame.Type {
 		case "system", "keep_alive":
 			continue
+		case "control_request":
+			if frame.mcp == nil {
+				return errPermissionPolicy
+			}
+			if err := h.replyBeforeTurn(ctx, frame); err != nil {
+				return err
+			}
 		case "control_response":
 			if !frame.rootControl(h.ref) {
 				return errPermissionPolicy
@@ -92,6 +101,7 @@ func (h *Handle) verifyPermissionRules(raw json.RawMessage) error {
 		}
 	}
 	denied := make(map[string]bool)
+	var taskAsk bool
 	for _, rule := range state.Rules {
 		if rule.Rule == "" {
 			return errPermissionPolicy
@@ -104,18 +114,34 @@ func (h *Handle) verifyPermissionRules(raw json.RawMessage) error {
 			}
 		case "deny":
 			if !rule.NotInEffect {
+				if h.taskRegistered && coversHostTask(rule.Rule) {
+					return errPermissionPolicy
+				}
 				denied[rule.Rule] = true
 			}
 		case "ask":
+			taskAsk = taskAsk || (!rule.NotInEffect && coversHostTask(rule.Rule))
 		default:
 			return errPermissionPolicy
 		}
 	}
 	// Task is the legacy spelling of Agent; the CLI can normalize the alias.
-	if (!denied["Agent"] && !denied["Task"]) || !denied["Workflow"] || !denied["SendMessage"] || !denied["mcp__*"] {
+	if (!denied["Agent"] && !denied["Task"]) || !denied["Workflow"] || !denied["SendMessage"] ||
+		(!h.taskRegistered && !denied["mcp__*"]) {
 		return errPermissionPolicy
 	}
+	h.taskApprovalRequired = taskAsk
 	return nil
+}
+
+func coversHostTask(rule string) bool {
+	tool, _, _ := strings.Cut(rule, "(")
+	switch strings.TrimSpace(tool) {
+	case "*", "mcp__*", "mcp__" + hostMCPServer, "mcp__" + hostMCPServer + "__*", hostTaskTool:
+		return true
+	default:
+		return false
+	}
 }
 
 type reportedTools []string
@@ -130,16 +156,19 @@ func (h *Handle) observePolicy(frame streamFrame) error {
 			return errPermissionPolicy
 		}
 	case "init":
-		if frame.PermissionMode != permissionMode || len(frame.Tools) == 0 || len(frame.MCPServers) != 0 ||
+		if frame.PermissionMode != permissionMode || len(frame.Tools) == 0 || !h.verifyMCPServers(frame.MCPServers) ||
 			(frame.Cwd != "" && !sameWorkspace(frame.Cwd, h.workspace)) {
 			return errPermissionPolicy
 		}
 		names := reportedTools(frame.Tools)
 		slices.Sort(names)
 		for i, name := range names {
-			if !allowedTool(name) || (i != 0 && names[i-1] == name) {
+			if !allowedTool(name, h.taskRegistered) || (i != 0 && names[i-1] == name) {
 				return errPermissionPolicy
 			}
+		}
+		if h.taskRegistered && !slices.Contains(names, hostTaskTool) {
+			return errPermissionPolicy
 		}
 		if previous := h.initTools.Load(); previous != nil && !slices.Equal(*previous, names) {
 			return errPermissionPolicy
@@ -147,4 +176,15 @@ func (h *Handle) observePolicy(frame streamFrame) error {
 		h.initTools.Store(&names)
 	}
 	return nil
+}
+
+func (h *Handle) verifyMCPServers(servers []json.RawMessage) bool {
+	if !h.taskRegistered {
+		return servers != nil && len(servers) == 0
+	}
+	if len(servers) != 1 {
+		return false
+	}
+	var server reportedMCPServer
+	return json.Unmarshal(servers[0], &server) == nil && server.isHost() && server.Status == "connected"
 }

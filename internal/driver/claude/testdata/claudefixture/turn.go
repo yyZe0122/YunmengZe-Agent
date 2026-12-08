@@ -12,7 +12,7 @@ import (
 
 const otherSession = "25b8502b-277d-47bb-b26e-20d2f7803bc9"
 
-func runTurn(in *bufio.Reader, mode, ref string, replay bool) error {
+func runTurn(in *bufio.Reader, mode, ref string, replay, taskRegistered bool) error {
 	switch mode {
 	case "turn-control-before-user":
 		if err := waitSignal("fixture-control-request"); err != nil {
@@ -68,10 +68,10 @@ func runTurn(in *bufio.Reader, mode, ref string, replay bool) error {
 		return errors.New("fixture expected a root user message with a UUIDv4")
 	}
 	if mode == "turn-script-before-replay" {
-		return runInteractions(in, ref)
+		return runInteractions(in, ref, taskRegistered)
 	}
 	if mode != "turn-script" && mode != "turn-no-init" {
-		if err := sendTurnInit(ref, mode); err != nil {
+		if err := sendTurnInit(ref, mode, taskRegistered); err != nil {
 			return err
 		}
 	}
@@ -103,7 +103,7 @@ func runTurn(in *bufio.Reader, mode, ref string, replay bool) error {
 		}
 	}
 	if mode == "turn-script" {
-		return runInteractions(in, ref)
+		return runInteractions(in, ref, taskRegistered)
 	}
 	switch mode {
 	case "turn-hold":

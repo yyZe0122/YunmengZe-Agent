@@ -93,6 +93,9 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 	if opts.Approve == nil || opts.Ask == nil {
 		return "", driver.ApprovalUnavailable
 	}
+	if h.taskRegistered && opts.Tasks.Dispatch == nil {
+		return "", driver.PermissionUnsupported
+	}
 	if opts.Handoff != nil {
 		if h.resuming || opts.HandoffApplied == nil || opts.Handoff.Bytes() == 0 {
 			return "", driver.InvalidHandoff
@@ -112,6 +115,7 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 		Type: "user", SessionID: h.ref, UUID: newSessionID(), ClientComposed: opts.Handoff != nil,
 		Message: userMessage{Role: "user", Content: input},
 	}
+	h.handoffReady.Store(!user.ClientComposed)
 	h.turnUser.Store(user)
 	if h.rules.Text != "" {
 		var err error
@@ -134,6 +138,7 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 	turn := turnProjection{
 		publish: opts.Emit, streamed: make(map[int][]byte),
 		tools: make(map[string]*toolCall), partialTools: make(map[int]*toolCall),
+		taskRegistered: h.taskRegistered,
 	}
 	err = h.receiveTurn(work, &turn, opts, func(reason error, action turnFailure) error {
 		sealOnce.Do(func() {
@@ -171,6 +176,7 @@ func (h *Handle) deliverUser(ctx context.Context, user *userFrame, opts driver.T
 	if err := opts.HandoffApplied(opts.Handoff.SHA256()); err != nil {
 		return receiptError{kind: "handoff", cause: err}
 	}
+	h.handoffReady.Store(true)
 	return nil
 }
 

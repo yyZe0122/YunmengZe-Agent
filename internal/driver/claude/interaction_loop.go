@@ -18,21 +18,24 @@ const (
 )
 
 var (
-	errWithdrawn    = errors.New("Claude Code withdrew an active control request")
-	errUnresolved   = errors.New("Claude Code ended a turn with an unresolved control request")
-	errWriteUnknown = errors.New("Claude Code control response write outcome is unknown")
+	errWithdrawn           = errors.New("Claude Code withdrew an active control request")
+	errUnresolved          = errors.New("Claude Code ended a turn with an unresolved control request")
+	errWriteUnknown        = errors.New("Claude Code control response write outcome is unknown")
+	errPendingRequestLimit = errors.New("Claude Code exceeded the pending control request limit")
 )
 
-// The reader alone owns the queue, tool bindings and delivery state. The one
+// The turn loop owns the queue, tool bindings and delivery state. The one
 // worker runs only bridge calls, which return after the host reacquires its slot.
 type bridgeStep struct {
 	approval driver.ApprovalRequest
 	question *driver.Question
+	task     *driver.TaskWork
 }
 
 type bridgeAnswer struct {
 	decision driver.ApprovalDecision
 	answer   string
+	task     driver.TaskResult
 	err      error
 }
 
@@ -50,10 +53,13 @@ func (h *Handle) interactionWorker(ctx context.Context, opts driver.TurnOptions)
 					return
 				}
 				var answer bridgeAnswer
-				if step.question == nil {
-					answer.decision, answer.err = opts.Approve(ctx, step.approval)
-				} else {
+				switch {
+				case step.task != nil:
+					answer.task, answer.err = dispatchTask(ctx, opts.Tasks.Dispatch, *step.task)
+				case step.question != nil:
 					answer.answer, answer.err = opts.Ask(ctx, *step.question)
+				default:
+					answer.decision, answer.err = opts.Approve(ctx, step.approval)
 				}
 				answers <- answer
 			}
@@ -66,9 +72,13 @@ type runningInteraction struct {
 	job          interactionJob
 	nextQuestion int
 	answers      map[string]string
+	taskAllowed  bool
 }
 
 func (i *runningInteraction) step() bridgeStep {
+	if i.job.task != nil {
+		return bridgeStep{task: &i.job.task.work}
+	}
 	if len(i.job.questions) == 0 {
 		return bridgeStep{approval: i.job.approval}
 	}
@@ -76,20 +86,45 @@ func (i *runningInteraction) step() bridgeStep {
 }
 
 type turnInteractions struct {
-	requestIDs, toolIDs map[string]bool
-	pending             []toolRequest
-	active              *runningInteraction
-	write               *responseWrite
-	answer              *bridgeAnswer
-	output              []driver.Event
-	outputSize          int
-	outputOverflow      bool
-	errorReply          string
+	toolIDs        map[string]bool
+	taskApproved   map[string]bool
+	taskTimeout    time.Duration
+	pending        []interactionJob
+	requestBytes   int
+	active         *runningInteraction
+	write          *responseWrite
+	answer         *bridgeAnswer
+	output         []driver.Event
+	outputSize     int
+	outputOverflow bool
+	errorReply     string
+}
+
+func (s *turnInteractions) enqueue(job interactionJob) error {
+	count := len(s.pending)
+	if s.active != nil {
+		count++
+	}
+	if count == maxPendingRequests {
+		return errPendingRequestLimit
+	}
+	if job.bytes > maxBufferedOutput-s.requestBytes {
+		return errors.New("Claude Code pending control requests exceeded the interaction buffer limit")
+	}
+	s.pending = append(s.pending, job)
+	s.requestBytes += job.bytes
+	return nil
+}
+
+func (s *turnInteractions) start(next *runningInteraction) {
+	s.pending[0] = interactionJob{}
+	s.pending = s.pending[1:]
+	s.active = next
 }
 
 func (s *turnInteractions) buffer(event driver.Event) {
 	size := len(event.Type) + len(event.Tool) + len(event.Text) + 64
-	if s.outputOverflow || size > maxBufferedOutput-s.outputSize {
+	if s.outputOverflow || len(s.output) == maxPendingRequests || size > maxBufferedOutput-s.outputSize {
 		s.outputOverflow = true
 		return
 	}
@@ -123,7 +158,7 @@ func (h *Handle) receiveTurn(ctx context.Context, turn *turnProjection, opts dri
 	}()
 	steps, answers := h.interactionWorker(worker, opts)
 	state := turnInteractions{
-		requestIDs: map[string]bool{h.bindingRequestID: true}, toolIDs: make(map[string]bool),
+		toolIDs: make(map[string]bool), taskApproved: make(map[string]bool), taskTimeout: opts.Tasks.ToolTimeout,
 	}
 	defer func() {
 		if err == nil {
@@ -132,6 +167,9 @@ func (h *Handle) receiveTurn(ctx context.Context, turn *turnProjection, opts dri
 		interrupt := errors.Is(err, errWithdrawn) && state.write == nil
 		var unknown bool
 		if state.write != nil {
+			if state.write.cutoff != nil {
+				state.write.cutoff.Stop()
+			}
 			phase := state.write.stopBeforeDelimiter()
 			unknown = phase != responseSkipped && phase != responseComplete
 		}
@@ -220,7 +258,15 @@ func (h *Handle) receiveTurn(ctx context.Context, turn *turnProjection, opts dri
 					return err
 				}
 				if next != nil {
-					dispatch, step = steps, next.step()
+					if next.job.reply == nil {
+						dispatch, step = steps, next.step()
+					} else {
+						state.start(next)
+						state.write, err = h.beginResponse(ctx, next.job.reply, next.job)
+						if err != nil {
+							return err
+						}
+					}
 				}
 			case state.answer != nil:
 				if err := h.checkDecision(ctx, turn, &state); err != nil {
@@ -257,14 +303,24 @@ func (h *Handle) receiveTurn(ctx context.Context, turn *turnProjection, opts dri
 			}
 		case dispatch <- step:
 			// Until the worker takes the request, a withdrawal just removes it.
-			state.pending[0] = toolRequest{}
-			state.pending = state.pending[1:]
-			state.active = next
+			state.start(next)
 		case answer := <-answers:
 			state.answer = &answer
 		case err := <-state.written():
 			if err := state.finishWrite(err); err != nil {
 				return err
+			}
+		case at := <-state.writeCutoff():
+			if err := state.pollWrite(); err != nil {
+				return err
+			}
+			if write := state.write; write != nil {
+				if write.timeoutGrace && (write.state.Load() == responseReady || write.timeoutReply.Load()) {
+					write.timeoutGrace = false
+					write.cutoff.Reset(interruptWriteWait)
+					continue
+				}
+				return driver.Cancellation{At: at, Cause: errors.Join(context.DeadlineExceeded, errWriteUnknown)}
 			}
 		}
 	}
@@ -276,7 +332,7 @@ func (h *Handle) handleTurnFrame(ctx context.Context, turn *turnProjection, stat
 	}
 	switch frame.Type {
 	case "control_request":
-		if err := h.queueInteraction(state, frame); err != nil {
+		if err := h.queueInteraction(ctx, turn, state, frame); err != nil {
 			return false, err
 		}
 	case "control_cancel_request":
@@ -330,18 +386,24 @@ func (h *Handle) handleTurnFrame(ctx context.Context, turn *turnProjection, stat
 			}
 		}
 	}
-	for _, request := range state.pending {
-		if _, err := turn.checkOwner(request); err != nil {
-			state.errorReply = request.requestID
+	for _, job := range state.pending {
+		if _, err := turn.checkOwner(job.toolRequest); err != nil {
+			if job.task == nil && job.reply == nil {
+				state.errorReply = job.requestID
+			}
 			return false, err
 		}
 	}
 	return false, nil
 }
 
-func (h *Handle) queueInteraction(state *turnInteractions, frame streamFrame) error {
-	if state.requestIDs[frame.RequestID] {
-		return errControlRequest
+func (h *Handle) queueInteraction(ctx context.Context, turn *turnProjection, state *turnInteractions, frame streamFrame) error {
+	if frame.mcp != nil {
+		job, err := h.mcpInteraction(ctx, turn, state, frame)
+		if err != nil {
+			return err
+		}
+		return state.enqueue(job)
 	}
 	request, err := h.parseToolRequest(frame)
 	if err != nil {
@@ -352,15 +414,13 @@ func (h *Handle) queueInteraction(state *turnInteractions, frame streamFrame) er
 	if state.toolIDs[request.toolID] {
 		return errToolOwnership
 	}
-	count := len(state.pending)
-	if state.active != nil {
-		count++
+	if tool := turn.tools[request.toolID]; tool != nil && tool.taskCalled {
+		return errToolOwnership
 	}
-	if count == maxPendingRequests {
-		return errors.New("Claude Code exceeded the pending control request limit")
+	if err := state.enqueue(interactionJob{toolRequest: request, bytes: frame.bytes}); err != nil {
+		return err
 	}
-	state.requestIDs[request.requestID], state.toolIDs[request.toolID] = true, true
-	state.pending = append(state.pending, request)
+	state.toolIDs[request.toolID] = true
 	state.errorReply = ""
 	return nil
 }
@@ -380,8 +440,9 @@ func (h *Handle) withdrawInteraction(ctx context.Context, state *turnInteraction
 		}
 		return err
 	}
-	for i, request := range state.pending {
-		if request.requestID == frame.RequestID {
+	for i, job := range state.pending {
+		if job.requestID == frame.RequestID {
+			state.requestBytes -= job.bytes
 			state.pending = slices.Delete(state.pending, i, i+1)
 			break
 		}
@@ -390,24 +451,34 @@ func (h *Handle) withdrawInteraction(ctx context.Context, state *turnInteraction
 }
 
 func (h *Handle) prepareNextInteraction(turn *turnProjection, state *turnInteractions) (*runningInteraction, error) {
-	request := state.pending[0]
-	owned, err := turn.checkOwner(request)
-	if err != nil {
-		state.errorReply = request.requestID
-		return nil, err
+	job := state.pending[0]
+	if job.toolID != "" {
+		owned, err := turn.checkOwner(job.toolRequest)
+		if err != nil {
+			if job.task == nil && job.reply == nil {
+				state.errorReply = job.requestID
+			}
+			return nil, err
+		}
+		if !owned {
+			return nil, nil
+		}
 	}
-	policy := h.initTools.Load()
-	if policy == nil || !owned {
-		return nil, nil
-	}
-	if !slices.Contains(*policy, request.name) {
-		state.errorReply = request.requestID
-		return nil, errPermissionPolicy
-	}
-	job, err := h.prepareInteraction(request)
-	if err != nil {
-		state.errorReply = request.requestID
-		return nil, err
+	if job.task == nil && job.reply == nil {
+		policy := h.initTools.Load()
+		if policy == nil {
+			return nil, nil
+		}
+		if !slices.Contains(*policy, job.name) {
+			state.errorReply = job.requestID
+			return nil, errPermissionPolicy
+		}
+		var err error
+		job, err = h.prepareInteraction(job)
+		if err != nil {
+			state.errorReply = job.requestID
+			return nil, err
+		}
 	}
 	interaction := &runningInteraction{job: job}
 	if len(job.questions) != 0 {
@@ -417,10 +488,14 @@ func (h *Handle) prepareNextInteraction(turn *turnProjection, state *turnInterac
 }
 
 func (h *Handle) checkDecision(ctx context.Context, turn *turnProjection, state *turnInteractions) error {
-	if err := state.answer.err; err != nil {
-		return bridgeFailure{err}
-	}
 	job := state.active.job
+	if err := state.answer.err; err != nil {
+		operation := "approval"
+		if job.task != nil {
+			operation = "task dispatch"
+		}
+		return bridgeFailure{operation, err}
+	}
 	owned, err := turn.checkOwner(job.toolRequest)
 	if err != nil || !owned {
 		return errToolOwnership
@@ -435,6 +510,11 @@ func (h *Handle) checkDecision(ctx context.Context, turn *turnProjection, state 
 func (h *Handle) deliverDecision(ctx context.Context, state *turnInteractions, steps chan<- bridgeStep) error {
 	active, answer := state.active, *state.answer
 	state.answer = nil
+	if active.job.task != nil {
+		var err error
+		state.write, err = h.beginResponse(ctx, answer.task, active.job)
+		return err
+	}
 	var payload any
 	if len(active.job.questions) != 0 {
 		if answer.answer == "" || len(answer.answer) > maxAnswerBytes || !utf8.ValidString(answer.answer) {
@@ -458,6 +538,7 @@ func (h *Handle) deliverDecision(ctx context.Context, state *turnInteractions, s
 	} else {
 		switch answer.decision {
 		case driver.Allow:
+			active.taskAllowed = active.job.name == hostTaskTool
 			payload = map[string]any{"behavior": "allow", "updatedInput": active.job.input}
 		case driver.Deny:
 			payload = map[string]string{"behavior": "deny", "message": "User denied this operation"}
@@ -470,9 +551,12 @@ func (h *Handle) deliverDecision(ctx context.Context, state *turnInteractions, s
 	return err
 }
 
-type bridgeFailure struct{ cause error }
+type bridgeFailure struct {
+	operation string
+	cause     error
+}
 
-func (e bridgeFailure) Error() string { return "Claude Code approval bridge failed" }
+func (e bridgeFailure) Error() string { return "Claude Code " + e.operation + " bridge failed" }
 func (e bridgeFailure) Unwrap() error { return e.cause }
 
 const (
@@ -485,25 +569,35 @@ const (
 )
 
 type responseWrite struct {
-	state  atomic.Uint32
-	result chan error
+	state        atomic.Uint32
+	result       chan error
+	cutoff       *time.Timer
+	timeoutReply atomic.Bool
+	timeoutGrace bool
 }
 
 // Both the initial and final write boundaries honor withdrawal. Only the
 // newline makes the JSONL decision visible to the peer.
 func (h *Handle) beginResponse(ctx context.Context, message any, job interactionJob) (*responseWrite, error) {
-	line, err := encodeFrame(message)
-	if err != nil {
-		return nil, err
-	}
 	select {
 	case h.writeSlot <- struct{}{}:
 	default:
 		return nil, errors.New("Claude Code already has a stdin write in progress")
 	}
 	write := &responseWrite{result: make(chan error, 1)}
+	if !job.deadline.IsZero() {
+		remaining := time.Until(job.deadline)
+		if job.task != nil || len(job.mcpID) != 0 {
+			write.timeoutGrace = remaining > 0
+			if remaining <= 0 {
+				// A timeout response still needs a short write once the parent has a slot.
+				remaining = interruptWriteWait
+			}
+		}
+		write.cutoff = time.NewTimer(remaining)
+	}
 	go func() {
-		err := h.writeResponse(ctx, write, line, job)
+		err := h.writeResponse(ctx, write, message, job)
 		<-h.writeSlot
 		if err == nil {
 			write.state.Store(responseComplete)
@@ -513,9 +607,38 @@ func (h *Handle) beginResponse(ctx context.Context, message any, job interaction
 	return write, nil
 }
 
-func (h *Handle) writeResponse(ctx context.Context, write *responseWrite, line []byte, job interactionJob) error {
+func (h *Handle) writeResponse(ctx context.Context, write *responseWrite, message any, job interactionJob) error {
 	if !h.verifyTargets(job) {
 		return errApprovalTarget
+	}
+	if err := h.checkLive(ctx); err != nil {
+		return err
+	}
+	deadline := job.deadline
+	var result driver.TaskResult
+	if job.task != nil {
+		result = message.(driver.TaskResult)
+		message = taskReply(job.requestID, job.task.id, result)
+	}
+	line, err := encodeFrame(message)
+	if err != nil {
+		return err
+	}
+	if !deadline.IsZero() && !time.Now().Before(deadline) {
+		if job.task == nil && len(job.mcpID) == 0 {
+			return driver.Cancellation{At: deadline, Cause: context.DeadlineExceeded}
+		}
+		id := job.mcpID
+		if job.task != nil {
+			id = job.task.id
+		}
+		result.Err, result.Text = context.DeadlineExceeded, ""
+		line, err = encodeFrame(taskReply(job.requestID, id, result))
+		if err != nil {
+			return err
+		}
+		write.timeoutReply.Store(true)
+		deadline = time.Time{}
 	}
 	if err := h.checkLive(ctx); err != nil {
 		return err
@@ -533,11 +656,17 @@ func (h *Handle) writeResponse(ctx context.Context, write *responseWrite, line [
 	if err := h.checkLive(ctx); err != nil {
 		return err
 	}
+	if !deadline.IsZero() && !time.Now().Before(deadline) {
+		return errors.Join(context.DeadlineExceeded, errWriteUnknown)
+	}
 	if !write.state.CompareAndSwap(responseBody, responseDelimiter) {
 		return errWithdrawn
 	}
 	if err := h.writeStdin([]byte{'\n'}); err != nil {
 		return errors.Join(err, errWriteUnknown)
+	}
+	if !deadline.IsZero() && !time.Now().Before(deadline) {
+		return errors.Join(context.DeadlineExceeded, errWriteUnknown)
 	}
 	h.partialResponse.Store(false)
 	return nil
@@ -556,6 +685,13 @@ func (s *turnInteractions) written() <-chan error {
 	return s.write.result
 }
 
+func (s *turnInteractions) writeCutoff() <-chan time.Time {
+	if s.write == nil || s.write.cutoff == nil {
+		return nil
+	}
+	return s.write.cutoff.C
+}
+
 func (s *turnInteractions) pollWrite() error {
 	if s.write != nil && s.write.state.Load() == responseComplete {
 		return s.finishWrite(nil)
@@ -569,8 +705,15 @@ func (s *turnInteractions) pollWrite() error {
 }
 
 func (s *turnInteractions) finishWrite(err error) error {
+	if s.write.cutoff != nil {
+		s.write.cutoff.Stop()
+	}
 	s.write = nil
 	if err == nil {
+		if s.active.taskAllowed {
+			s.taskApproved[s.active.job.toolID] = true
+		}
+		s.requestBytes -= s.active.job.bytes
 		s.active = nil
 	}
 	return err

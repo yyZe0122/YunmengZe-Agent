@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
@@ -42,6 +43,11 @@ type interactionJob struct {
 	paths             []checkedPath
 	questions         []questionItem
 	originalQuestions json.RawMessage
+	task              *taskInvocation
+	mcpID             json.RawMessage
+	reply             any
+	deadline          time.Time
+	bytes             int
 }
 
 func (h *Handle) parseToolRequest(frame streamFrame) (toolRequest, error) {
@@ -68,9 +74,17 @@ func (h *Handle) parseToolRequest(frame streamFrame) (toolRequest, error) {
 	if frame.SessionID != nil || controlID.MatchString(request.ToolID) {
 		rejected.requestID = frame.RequestID
 	}
-	if request.Subtype != "can_use_tool" || !controlID.MatchString(request.ToolID) || !allowedTool(request.Tool) ||
-		(request.RequiresUI && request.Tool != "AskUserQuestion") || request.DefaultToNo || len(request.MCP) != 0 ||
+	if request.Subtype != "can_use_tool" || !controlID.MatchString(request.ToolID) || !allowedTool(request.Tool, h.taskRegistered) ||
+		(request.RequiresUI && request.Tool != "AskUserQuestion" && request.Tool != hostTaskTool) || request.DefaultToNo ||
 		(request.ClassifierApprovable != nil && !*request.ClassifierApprovable) {
+		return rejected, errControlRequest
+	}
+	if request.Tool == hostTaskTool {
+		var server reportedMCPServer
+		if json.Unmarshal(request.MCP, &server) != nil || !server.isHost() || !frame.belongsToUser(h.turnUser.Load().UUID) {
+			return rejected, errControlRequest
+		}
+	} else if request.MCP != nil {
 		return rejected, errControlRequest
 	}
 	switch request.Reason {
@@ -98,8 +112,12 @@ func inputFingerprint(raw []byte) ([sha256.Size]byte, bool) {
 	return sha256.Sum256(canonical), err == nil
 }
 
-func (h *Handle) prepareInteraction(request toolRequest) (interactionJob, error) {
-	job := interactionJob{toolRequest: request}
+func (h *Handle) prepareInteraction(job interactionJob) (interactionJob, error) {
+	request := job.toolRequest
+	if request.name == hostTaskTool {
+		job.approval = driver.ApprovalRequest{Effects: driver.Task, Summary: "Delegate a StarsCode task"}
+		return job, nil
+	}
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(request.input, &fields) != nil {
 		return job, errControlRequest

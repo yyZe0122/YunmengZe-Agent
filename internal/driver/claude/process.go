@@ -3,6 +3,7 @@ package claude
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"io"
@@ -102,34 +103,37 @@ type queuedTurnFrame struct {
 }
 
 type Handle struct {
-	ref              string
-	workspace        string
-	bindingRequestID string
-	initTools        atomic.Pointer[reportedTools]
-	rules            driver.RuleBundle
-	resuming         bool
-	process          *proctree.InteractiveProcess
-	work             context.Context
-	stopping         chan struct{}
-	stopOnce         sync.Once
-	stopWork         func() bool
-	ran              atomic.Bool
-	userStarted      atomic.Bool
-	userComplete     atomic.Bool
-	receiving        atomic.Bool
-	turnUser         atomic.Pointer[userFrame]
-	turnDone         chan struct{}
-	interruptedUsage *providerapi.Usage
-	turnMu           sync.Mutex
-	turnQueue        []queuedTurnFrame
-	turnQueueBytes   int
-	turnReady        chan struct{}
-	writeSlot        chan struct{}
-	partialResponse  atomic.Bool
-	stdoutDone       chan struct{}
-	streamFailed     chan struct{}
-	streamErr        error // published by closing streamFailed
-	reclaimed        atomic.Pointer[proctree.Termination]
+	ref                  string
+	workspace            string
+	taskRegistered       bool
+	taskApprovalRequired bool
+	initTools            atomic.Pointer[reportedTools]
+	rules                driver.RuleBundle
+	resuming             bool
+	process              *proctree.InteractiveProcess
+	work                 context.Context
+	stopping             chan struct{}
+	stopOnce             sync.Once
+	stopWork             func() bool
+	ran                  atomic.Bool
+	userStarted          atomic.Bool
+	userComplete         atomic.Bool
+	handoffReady         atomic.Bool
+	receiving            atomic.Bool
+	turnUser             atomic.Pointer[userFrame]
+	turnDone             chan struct{}
+	interruptedUsage     *providerapi.Usage
+	turnMu               sync.Mutex
+	turnQueue            []queuedTurnFrame
+	turnQueueBytes       int
+	turnQueueRequests    int
+	turnReady            chan struct{}
+	writeSlot            chan struct{}
+	partialResponse      atomic.Bool
+	stdoutDone           chan struct{}
+	streamFailed         chan struct{}
+	streamErr            error // published by closing streamFailed
+	reclaimed            atomic.Pointer[proctree.Termination]
 }
 
 var _ driver.Handle = (*Handle)(nil)
@@ -209,10 +213,14 @@ func (h *Handle) ReclaimScope() string {
 func (h *Handle) readStdout(binding chan<- streamFrame, bound <-chan struct{}) {
 	defer close(h.stdoutDone)
 	r := bufio.NewReaderSize(h.process.Stdout, maxProtocolLine)
+	controlIDs := make(map[string]bool)
+	mcpIDs := make(map[[sha256.Size]byte]bool)
 	var turnStarted bool
 read:
 	for {
 		line, readErr := r.ReadSlice('\n')
+		receivedAt := time.Now()
+		handoffReady := h.handoffReady.Load()
 		frame, err := h.decodeFrame(line, readErr)
 		if err != nil {
 			if err != io.EOF {
@@ -224,6 +232,28 @@ read:
 			h.failStream(err)
 			break
 		}
+		if frame.Type == "control_request" {
+			request, key, err := h.decodeMCP(frame)
+			if err != nil || controlIDs[frame.RequestID] {
+				h.failStream(errControlRequest)
+				break
+			}
+			controlIDs[frame.RequestID] = true
+			if key != "" {
+				id := sha256.Sum256([]byte(key))
+				if mcpIDs[id] {
+					h.failStream(errControlRequest)
+					break
+				}
+				mcpIDs[id] = true
+			}
+			if request != nil {
+				frame.mcp, frame.Request = request, nil
+				frame.taskPolicyReady = h.initTools.Load() != nil
+				frame.handoffReady = handoffReady
+			}
+			frame.receivedAt, frame.bytes = receivedAt, len(line)
+		}
 		select {
 		case binding <- frame:
 			continue
@@ -234,12 +264,30 @@ read:
 		user := h.turnUser.Load()
 		switch frame.Type {
 		case "control_request", "control_cancel_request":
+			if frame.Type == "control_cancel_request" && user != nil &&
+				(!frame.belongsToUser(user.UUID) || (frame.UserUUID != "" && frame.UserUUID != user.UUID)) {
+				continue
+			}
+			if frame.mcp != nil && user != nil && !frame.belongsToUser(user.UUID) {
+				h.failStream(errControlRequest)
+				break read
+			}
 			if !turnStarted && (user == nil || h.resuming || user.ClientComposed || !h.userComplete.Load()) {
 				if frame.Type == "control_cancel_request" {
 					continue
 				}
-				h.failStream(errControlRequest)
-				break read
+				if frame.mcp == nil {
+					h.failStream(errControlRequest)
+					break read
+				}
+				ctx, cancel := context.WithTimeout(h.work, startupWait)
+				err := h.replyBeforeTurn(ctx, frame)
+				cancel()
+				if err != nil {
+					h.failStream(err)
+					break read
+				}
+				continue
 			}
 		case "system":
 			if !turnStarted || !frame.rootOf(h.ref) || frame.Subtype != "init" {
@@ -267,8 +315,8 @@ read:
 		default:
 			continue
 		}
-		if !h.enqueueTurnFrame(frame, len(line)) {
-			h.failStream(errors.New("Claude Code output exceeded the interaction buffer limit"))
+		if err := h.enqueueTurnFrame(frame, len(line)); err != nil {
+			h.failStream(err)
 			break read
 		}
 		if frame.Type == "result" {
@@ -401,12 +449,12 @@ func (h *Handle) next(ctx context.Context, frames <-chan streamFrame) (streamFra
 	}
 }
 
-func (h *Handle) enqueueTurnFrame(frame streamFrame, size int) bool {
+func (h *Handle) enqueueTurnFrame(frame streamFrame, size int) error {
 	select {
 	case <-h.turnDone:
-		return true
+		return nil
 	case <-h.stopping:
-		return true
+		return nil
 	default:
 	}
 	if size <= 0 {
@@ -415,7 +463,14 @@ func (h *Handle) enqueueTurnFrame(frame streamFrame, size int) bool {
 	h.turnMu.Lock()
 	if h.turnQueueBytes+size > maxBufferedOutput {
 		h.turnMu.Unlock()
-		return false
+		return errors.New("Claude Code output exceeded the interaction buffer limit")
+	}
+	if frame.Type == "control_request" {
+		if h.turnQueueRequests == maxPendingRequests {
+			h.turnMu.Unlock()
+			return errPendingRequestLimit
+		}
+		h.turnQueueRequests++
 	}
 	h.turnQueue = append(h.turnQueue, queuedTurnFrame{frame: frame, bytes: size})
 	h.turnQueueBytes += size
@@ -424,7 +479,7 @@ func (h *Handle) enqueueTurnFrame(frame streamFrame, size int) bool {
 	case h.turnReady <- struct{}{}:
 	default:
 	}
-	return true
+	return nil
 }
 
 func (h *Handle) dequeueTurnFrame() (streamFrame, bool) {
@@ -437,6 +492,9 @@ func (h *Handle) dequeueTurnFrame() (streamFrame, bool) {
 	h.turnQueue[0] = queuedTurnFrame{}
 	h.turnQueue = h.turnQueue[1:]
 	h.turnQueueBytes -= item.bytes
+	if item.frame.Type == "control_request" {
+		h.turnQueueRequests--
+	}
 	more := len(h.turnQueue) != 0
 	if !more {
 		h.turnQueue = nil

@@ -28,6 +28,7 @@ var uuid = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][
 type scenario struct {
 	Mode     string
 	AuthRoot string
+	TaskRule *fixturePermissionRule
 }
 
 type event struct {
@@ -44,6 +45,8 @@ type event struct {
 	ClientComposed                             bool            `json:",omitempty"`
 	ResponseID, ResponseSubtype, ResponseError string          `json:",omitempty"`
 	Reply                                      json.RawMessage `json:",omitempty"`
+	SDKMCPServers                              json.RawMessage `json:",omitempty"`
+	MCPNonblocking                             string          `json:",omitempty"`
 }
 
 type inputFrame struct {
@@ -58,9 +61,10 @@ type inputFrame struct {
 		Content string `json:"content"`
 	} `json:"message"`
 	Request struct {
-		Subtype              string  `json:"subtype"`
-		AppendSystemPrompt   *string `json:"appendSystemPrompt"`
-		SystemPromptSnapshot *bool   `json:"systemPromptSnapshot"`
+		Subtype              string          `json:"subtype"`
+		AppendSystemPrompt   *string         `json:"appendSystemPrompt"`
+		SystemPromptSnapshot *bool           `json:"systemPromptSnapshot"`
+		SDKMCPServers        json.RawMessage `json:"sdkMcpServers"`
 		Hooks                map[string][]struct {
 			CallbackIDs []string `json:"hookCallbackIds"`
 		} `json:"hooks"`
@@ -114,6 +118,7 @@ func run(args []string) error {
 		Kind: "session", PID: pid, Executable: exe, Cwd: cwd, Args: args,
 		AuthRoot: os.Getenv("CLAUDE_CONFIG_DIR"), Home: os.Getenv("HOME"),
 		UserProfile: os.Getenv("USERPROFILE"), Lang: os.Getenv("LANG"),
+		MCPNonblocking: os.Getenv("MCP_CONNECTION_NONBLOCKING"),
 	}
 	if probe {
 		started.Kind = "probe"
@@ -152,9 +157,14 @@ func run(args []string) error {
 		len(hooks) != 1 || len(hooks[0].CallbackIDs) != 1 || hooks[0].CallbackIDs[0] == "" {
 		return errors.New("fixture expected initialize with a SessionStart callback")
 	}
+	taskRegistered, err := checkTaskRegistration(args, init.Request.SDKMCPServers)
+	if err != nil {
+		return err
+	}
 	if err := record(event{
 		Kind: "initialize", PID: pid, SessionID: ref, Source: source,
 		AppendSystemPrompt: init.Request.AppendSystemPrompt, SystemPromptSnapshot: init.Request.SystemPromptSnapshot,
+		SDKMCPServers: init.Request.SDKMCPServers,
 	}); err != nil {
 		return err
 	}
@@ -185,6 +195,18 @@ func run(args []string) error {
 		const pre, post = `{"type":"system","message":"`, "\"}\n"
 		padding := (1 << 20) - len(pre) - len(post)
 		fmt.Fprint(os.Stdout, pre+strings.Repeat("x", padding)+post)
+	}
+	if test.Mode == "turn-task-discovery" {
+		if err := exchangeMCP(in, "binding-mcp", "initialize", json.RawMessage("9007199254740993"),
+			map[string]string{"protocolVersion": "2025-06-18"}); err != nil {
+			return err
+		}
+	}
+	if test.Mode == "task-before-binding" {
+		if err := sendMCP("early-call", "tools/call", 1, map[string]string{"name": "task"}); err != nil {
+			return err
+		}
+		return collectInput(in)
 	}
 
 	reportVersion := version
@@ -319,11 +341,19 @@ func run(args []string) error {
 	if policy.Type != "control_request" || policy.Request.Subtype != "list_permission_rules" || policy.RequestID == "" {
 		return errors.New("fixture expected a permission rules query")
 	}
+	if test.Mode == "turn-task-discovery" {
+		if err := exchangeMCP(in, "policy-mcp-notification", "notifications/initialized", nil, nil); err != nil {
+			return err
+		}
+		if err := exchangeMCP(in, "policy-mcp-list", "tools/list", "9007199254740993", nil); err != nil {
+			return err
+		}
+	}
 	workdir, err := os.Getwd()
 	if err != nil {
 		return err
 	}
-	if err := sendPermissionRules(test.Mode, workdir, policy.RequestID); err != nil {
+	if err := sendPermissionRules(test, workdir, policy.RequestID, taskRegistered); err != nil {
 		return err
 	}
 	if test.Mode == "malformed-after-binding" {
@@ -344,8 +374,24 @@ func run(args []string) error {
 			return err
 		}
 	}
+	if test.Mode == "turn-task-idle-discovery" {
+		if err := exchangeMCP(in, "idle-mcp", "tools/list", 2, nil); err != nil {
+			return err
+		}
+		if err := record(event{Kind: "idle_discovery_done", PID: pid}); err != nil {
+			return err
+		}
+	}
+	if test.Mode == "task-before-user" {
+		if err := waitSignal("fixture-early-task"); err != nil {
+			return err
+		}
+		if err := sendMCP("early-call", "tools/call", 1, map[string]string{"name": "task"}); err != nil {
+			return err
+		}
+	}
 	if strings.HasPrefix(test.Mode, "turn-") {
-		return runTurn(in, test.Mode, ref, slices.Contains(args, "--replay-user-messages"))
+		return runTurn(in, test.Mode, ref, slices.Contains(args, "--replay-user-messages"), taskRegistered)
 	}
 	return collectInput(in)
 }
