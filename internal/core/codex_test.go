@@ -32,61 +32,69 @@ import (
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
-type codexInstall struct{ path, root string }
+type coreFixtureInstall struct{ path, root string }
 
-var fixtureInstall struct {
+type coreFixtureBuild struct {
 	sync.Once
-	install codexInstall
+	install coreFixtureInstall
 	err     error
 }
 
+var codexFixture, claudeFixture coreFixtureBuild
+
 func TestMain(m *testing.M) {
 	status := m.Run()
-	if root := fixtureInstall.install.root; root != "" {
-		if err := os.RemoveAll(root); err != nil {
-			fmt.Fprintln(os.Stderr, "remove Codex fixture directory:", err)
-			status = 1
+	for _, fixture := range []*coreFixtureBuild{&codexFixture, &claudeFixture} {
+		if root := fixture.install.root; root != "" {
+			if err := os.RemoveAll(root); err != nil {
+				fmt.Fprintln(os.Stderr, "remove Core fixture directory:", err)
+				status = 1
+			}
 		}
 	}
 	os.Exit(status)
 }
 
-func newCodexInstall(t *testing.T) codexInstall {
+func newCodexInstall(t *testing.T) coreFixtureInstall {
 	t.Helper()
-	fixtureInstall.Do(func() {
-		fixtureInstall.install, fixtureInstall.err = buildCodexFixture()
-	})
-	if fixtureInstall.err != nil {
-		t.Fatal(fixtureInstall.err)
-	}
-	return fixtureInstall.install
+	return codexFixture.get(t, codexfixture.Name, "./testdata/codexfixture/cmd")
 }
 
-func buildCodexFixture() (codexInstall, error) {
+func (fixture *coreFixtureBuild) get(t *testing.T, name, pkg string) coreFixtureInstall {
+	t.Helper()
+	fixture.Do(func() {
+		fixture.install, fixture.err = buildCoreFixture(name, pkg)
+	})
+	if fixture.err != nil {
+		t.Fatal(fixture.err)
+	}
+	return fixture.install
+}
+
+func buildCoreFixture(name, pkg string) (coreFixtureInstall, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return codexInstall{}, err
+		return coreFixtureInstall{}, err
 	}
 	// Real agentenv excludes system temp directories for installations and
 	// credential roots. A private, disposable sibling passes that check.
-	base, err := os.MkdirTemp(home, "starscode-codex-fixture-")
+	base, err := os.MkdirTemp(home, name+"-")
 	if err != nil {
-		return codexInstall{}, err
+		return coreFixtureInstall{}, err
 	}
-	install := codexInstall{root: base}
+	install := coreFixtureInstall{root: base}
 	dir, err := pathsecurity.RealPath(base)
 	if err != nil {
 		return install, err
 	}
-	name := codexfixture.Name
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
 	install.root, install.path = dir, filepath.Join(dir, name)
-	cmd := exec.Command("go", "build", "-o", install.path, "./testdata/codexfixture/cmd")
+	cmd := exec.Command("go", "build", "-o", install.path, pkg)
 	cmd.Env = append(cmd.Environ(), "GOPROXY=off", "GOSUMDB=off", "GOTOOLCHAIN=local")
 	if output, err := cmd.CombinedOutput(); err != nil {
-		return install, fmt.Errorf("build the native Codex fixture: %w\n%s", err, output)
+		return install, fmt.Errorf("build the native %s fixture: %w\n%s", name, err, output)
 	}
 	return install, nil
 }
@@ -98,7 +106,7 @@ type codexCase struct {
 	host         *Core
 }
 
-func (install codexInstall) scenario(t *testing.T, behavior, configFields string) *codexCase {
+func (install coreFixtureInstall) scenario(t *testing.T, behavior, configFields string) *codexCase {
 	t.Helper()
 	base, err := os.MkdirTemp(install.root, "case-")
 	if err != nil {

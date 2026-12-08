@@ -123,7 +123,7 @@ func (r *rulesRecord) validate(driverID string) error {
 	if driverID == driver.NativeID {
 		delivery.Method = driver.NativeSystemPrompt
 	}
-	if kept == 0 && (driverID == driver.NativeID || driverID == codex.ID) {
+	if kept == 0 && (driverID == driver.NativeID || isOfficialDriver(driverID)) {
 		delivery.State = driver.RulesEmpty
 	}
 	if r.Delivery != delivery {
@@ -143,7 +143,7 @@ func validRuleFile(level driver.RuleLevel, file string) bool {
 
 func (s *treeState) checkRootRules(row startRecord) error {
 	if row.Rules == nil {
-		if s.recordedRules || row.Selection.Driver == codex.ID {
+		if s.recordedRules || isOfficialDriver(row.Selection.Driver) {
 			return errors.New("committed root rules disappeared")
 		}
 		return nil

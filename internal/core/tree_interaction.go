@@ -6,6 +6,7 @@ import (
 	"strconv"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/claude"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 )
 
@@ -51,6 +52,9 @@ type interactionAnswerRecord struct {
 func (s *treeState) interactionPath(ref driver.ParentRef) ([]localipc.LineageEntry, driver.Permission, error) {
 	if ref.TreeID != s.view.TreeID || ref.RunID != s.active || s.active == "" || ref.Seq <= 0 ||
 		s.interactionVersion != interactionVersion || s.cancelledScope(ref.TaskID) || !s.handoffReady() {
+		return nil, 0, driver.TaskParentMismatch
+	}
+	if s.calls[ref.TaskID].selection.Driver == claude.ID && !s.rulesReady(ref.TaskID) {
 		return nil, 0, driver.TaskParentMismatch
 	}
 	effects := driver.AllEffects

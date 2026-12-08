@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/claude"
 	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
@@ -72,11 +73,17 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (_ localipc.StartTurnR
 		handoff   *handoffRecord
 		accepted  bool
 	)
+	var closeCtx context.Context = c.cutoff
+	var stopClose context.CancelFunc
 	defer func() {
+		if stopClose != nil {
+			defer stopClose()
+		}
 		if handle != nil {
-			if err := handle.Close(c.cutoff); err != nil {
+			if err := handle.Close(closeCtx); err != nil {
 				c.recordShutdownError(err)
-				if _, ok := handle.(*codex.Handle); ok {
+				switch handle.(type) {
+				case *codex.Handle, *claude.Handle:
 					resultErr = errors.Join(resultErr, err)
 				}
 			}
@@ -280,17 +287,16 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (_ localipc.StartTurnR
 	}
 	at := time.Now()
 	appendCtx := c.life
-	var confirmation context.Context = c.cutoff
 	if params.TimeoutMS != nil {
 		budget.Deadline = at.Add(time.Duration(*params.TimeoutMS) * time.Millisecond).UTC()
 		cutoff := budget.Deadline.Add(closeGrace)
-		var stopAppend, stopConfirm context.CancelFunc
+		var stopAppend context.CancelFunc
 		appendCtx, stopAppend = context.WithDeadline(appendCtx, cutoff)
-		confirmation, stopConfirm = context.WithDeadline(confirmation, cutoff)
 		defer stopAppend()
-		defer stopConfirm()
+		commitCtx, stopConfirm := context.WithDeadline(c.cutoff, cutoff)
+		closeCtx, stopClose = commitCtx, stopConfirm
 	}
-	if err := c.commitWithConfirmation(appendCtx, confirmation, t, runStarted, started); err != nil {
+	if err := c.commitWithConfirmation(appendCtx, closeCtx, t, runStarted, started); err != nil {
 		c.endActivity()
 		if err == context.Canceled {
 			return noRun, errClosing

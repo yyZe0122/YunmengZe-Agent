@@ -4,6 +4,7 @@ import (
 	"errors"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/claude"
 	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
@@ -138,15 +139,15 @@ func (s *treeState) setRootBinding(seq int64, selected driver.Selection) {
 	s.nodes[s.view.TreeID] = node
 }
 
-func (s *treeState) codexUsage(id string) providerapi.Usage {
+func (s *treeState) backendUsage(id string) providerapi.Usage {
 	if id == s.view.TreeID {
 		return s.rootBackends[identityOf(s.calls[id].selection)].usage
 	}
 	return s.nodes[id].usage
 }
 
-func (s *treeState) recordCodexUsage(id string, delta *providerapi.Usage) {
-	usage, _ := addCodexUsage(s.codexUsage(id), delta)
+func (s *treeState) recordBackendUsage(id string, delta *providerapi.Usage) {
+	usage, _ := addBackendUsage(s.backendUsage(id), delta)
 	if id == s.view.TreeID {
 		key := identityOf(s.calls[id].selection)
 		backend := s.rootBackends[key]
@@ -165,6 +166,8 @@ func validRootReference(s driver.Selection) bool {
 		return idPattern.MatchString(s.BackendRef)
 	case codex.ID:
 		return codex.ValidThreadID(s.BackendRef)
+	case claude.ID:
+		return claude.ValidSessionID(s.BackendRef)
 	default:
 		return driver.SelectionValue(s.BackendRef)
 	}

@@ -297,10 +297,14 @@ func (h *Handle) handleTurnFrame(ctx context.Context, turn *turnProjection, stat
 		}
 	case "result":
 		if frame.IsError != nil && frame.interrupted() {
-			if state.active == nil && len(state.pending) == 0 {
-				return true, turn.finish(frame)
+			at := time.Now()
+			usage, err := frame.resultUsage()
+			if err != nil {
+				return true, err
 			}
-			return true, ErrInterrupted
+			// The turn seals on return. The host commits usage with the finish.
+			h.interruptedUsage = usage
+			return true, driver.Cancellation{At: at, Cause: ErrInterrupted}
 		}
 		if err := state.settleWrite(ctx, errUnresolved); err != nil {
 			return true, err

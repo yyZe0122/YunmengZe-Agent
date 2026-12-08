@@ -241,31 +241,40 @@ type resultUsage struct {
 	CacheRead  providerapi.TokenCount `json:"cache_read_input_tokens"`
 }
 
+func (f streamFrame) resultUsage() (*providerapi.Usage, error) {
+	if len(f.Usage) == 0 {
+		return nil, nil
+	}
+	var usage *resultUsage
+	if json.Unmarshal(f.Usage, &usage) != nil {
+		return nil, errors.New("invalid Claude Code result usage")
+	}
+	if usage == nil {
+		return nil, nil
+	}
+	var total providerapi.TokenCount
+	for _, count := range []providerapi.TokenCount{usage.Input, usage.Output, usage.CacheWrite, usage.CacheRead} {
+		if count < 0 || count > math.MaxInt64-total {
+			return nil, errors.New("invalid Claude Code result token counts")
+		}
+		total += count
+	}
+	return &providerapi.Usage{
+		InputTokens: usage.Input, OutputTokens: usage.Output, TotalTokens: total,
+		CacheWriteTokens: usage.CacheWrite, CacheReadTokens: usage.CacheRead,
+	}, nil
+}
+
 func (p *turnProjection) finish(frame streamFrame) error {
 	if frame.IsError == nil {
 		return errors.New("Claude Code result lacks an explicit is_error flag")
 	}
-	if len(frame.Usage) > 0 {
-		var usage *resultUsage
-		if json.Unmarshal(frame.Usage, &usage) != nil {
-			return errors.New("invalid Claude Code result usage")
-		}
-		if usage != nil {
-			var total providerapi.TokenCount
-			for _, count := range []providerapi.TokenCount{usage.Input, usage.Output, usage.CacheWrite, usage.CacheRead} {
-				if count < 0 || count > math.MaxInt64-total {
-					return errors.New("invalid Claude Code result token counts")
-				}
-				total += count
-			}
-			p.emit(driver.Event{Type: "usage", Usage: &providerapi.Usage{
-				InputTokens: usage.Input, OutputTokens: usage.Output, TotalTokens: total,
-				CacheWriteTokens: usage.CacheWrite, CacheReadTokens: usage.CacheRead,
-			}})
-		}
+	usage, err := frame.resultUsage()
+	if err != nil {
+		return err
 	}
-	if frame.interrupted() {
-		return ErrInterrupted
+	if usage != nil {
+		p.emit(driver.Event{Type: "usage", Usage: usage})
 	}
 	switch frame.TerminalReason {
 	case "", "completed", "end_turn":

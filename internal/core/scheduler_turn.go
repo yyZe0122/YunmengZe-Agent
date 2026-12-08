@@ -8,7 +8,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/claude"
 	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
+	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
 )
 
 func (c *Core) startScheduled(r *turn, seq int64, at time.Time, budget budgetRecord, handle driver.Handle, input, driverID string, handoff *driver.Handoff) {
@@ -36,7 +38,7 @@ func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, hand
 		runErr = c.markRunning(root)
 		if runErr == nil && c.canExecute(root) {
 			opts := c.turnOptions(root)
-			if driverID == driver.NativeID || driverID == codex.ID || handoff != nil {
+			if driverID == driver.NativeID || isOfficialDriver(driverID) || handoff != nil {
 				opts.RulesApplied = c.ruleReceipt(root, root.ref.Seq)
 			}
 			if handoff != nil {
@@ -55,11 +57,26 @@ func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, hand
 			state = failed
 		}
 	}
-	if official, ok := handle.(*codex.Handle); ok {
-		finish.ReclaimScope = official.ReclaimScope()
-		finish.ReclaimError = boundedTurnError(closeErr)
+	switch h := handle.(type) {
+	case *codex.Handle:
+		finish.ReclaimScope = h.ReclaimScope()
+	case *claude.Handle:
+		finish.ReclaimScope = h.ReclaimScope()
+		if interrupted {
+			finish.Usage = h.InterruptedUsage()
+		}
+	}
+	if finish.ReclaimScope != "" {
+		var reclaimErr *proctree.CleanupError
+		if errors.As(closeErr, &reclaimErr) {
+			finish.ReclaimError = boundedTurnError(reclaimErr)
+		}
 		if runErr == nil {
 			runErr = context.Cause(root.ctx)
+			// Claude Close can also return a stream failure.
+			if closeErr != nil && closeErr != reclaimErr {
+				runErr = closeErr
+			}
 		}
 		finish.Error = boundedTurnError(runErr)
 	}
@@ -187,7 +204,8 @@ func (c *Core) turnOptions(call *scheduledCall) driver.TurnOptions {
 				c.expireCallLocked(call, signal.At)
 				if !call.retired {
 					reason := cancelFailure
-					if errors.Is(signal.Cause, codex.ErrInterrupted) {
+					if errors.Is(signal.Cause, codex.ErrInterrupted) ||
+						(call.parent == nil && errors.Is(signal.Cause, claude.ErrInterrupted)) {
 						reason = cancelBackendInterrupted
 					}
 					c.cancelCallLocked(call, reason, signal)

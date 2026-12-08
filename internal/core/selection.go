@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/claude"
 	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 	"github.com/yyZe0122/starscode/v2/internal/driver/native"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
@@ -29,7 +30,8 @@ func registerDrivers(extra []driverRegistration) (map[string]registeredDriver, e
 			capabilities: (native.Driver{}).Describe(),
 			bind:         func(engine native.Engine) driver.Driver { return native.NewDriver(engine) },
 		},
-		codex.ID: {capabilities: (codex.Driver{}).Describe()},
+		codex.ID:  {capabilities: (codex.Driver{}).Describe()},
+		claude.ID: {capabilities: (claude.Driver{}).Describe()},
 	}
 	for _, entry := range extra {
 		if _, exists := registered[entry.id]; exists {
@@ -54,8 +56,12 @@ type rootChoice struct {
 	budget   budgetRecord
 }
 
+func isOfficialDriver(id string) bool {
+	return id == codex.ID || id == claude.ID
+}
+
 func (choice rootChoice) backend(w *workspace) (driver.Driver, error) {
-	if choice.spec.Selection.Driver == codex.ID {
+	if isOfficialDriver(choice.spec.Selection.Driver) {
 		return choice.official, nil
 	}
 	if choice.spec.Selection.Driver == driver.NativeID {
@@ -126,6 +132,10 @@ func (c *Core) chooseRoot(params localipc.StartTurnParams, workspace string, pre
 	if params.Model != nil {
 		ref = *params.Model
 	}
+	if resuming && selected.Driver == claude.ID &&
+		(ref != previous.Model || params.Provider != nil && *params.Provider != previous.Provider) {
+		return rootChoice{}, selectionFailure(driver.BindingMismatch)
+	}
 	if params.Provider != nil {
 		prefix, _, _ := strings.Cut(ref, "/")
 		if *params.Provider != strings.TrimSpace(prefix) {
@@ -156,26 +166,44 @@ func (c *Core) chooseRoot(params localipc.StartTurnParams, workspace string, pre
 		Steps: snapshot.Chat.MaxIterations, LimitedSteps: snapshot.Chat.MaxIterations > 0, Duration: snapshot.Chat.MaxDuration,
 	}}
 	var modelID string
-	if selected.Driver == codex.ID {
-		if err := codex.CheckSelection(selected); err != nil {
-			return rootChoice{}, selectionFailure(err)
-		}
-		if resuming && selected.Permission != previous.Permission {
-			return rootChoice{}, selectionFailure(driver.PermissionUnsupported)
-		}
-		if choice.budget.LimitedSteps {
-			return rootChoice{}, selectionFailure(codex.LimitedSteps)
+	if isOfficialDriver(selected.Driver) {
+		switch selected.Driver {
+		case codex.ID:
+			if err := codex.CheckSelection(selected); err != nil {
+				return rootChoice{}, selectionFailure(err)
+			}
+			if resuming && selected.Permission != previous.Permission {
+				return rootChoice{}, selectionFailure(driver.PermissionUnsupported)
+			}
+			if choice.budget.LimitedSteps {
+				return rootChoice{}, selectionFailure(codex.LimitedSteps)
+			}
+		case claude.ID:
+			if err := claude.CheckSelection(selected); err != nil {
+				return rootChoice{}, selectionFailure(err)
+			}
+			if choice.budget.LimitedSteps {
+				return rootChoice{}, selectionFailure(claude.LimitedSteps)
+			}
+			if !c.log.Persistent() {
+				return rootChoice{}, selectionFailure(fmt.Errorf("%w: Claude Code requires persistent authentication", providerconfig.ConfigError))
+			}
 		}
 		provider, model, ok := driver.SplitModelRef(ref)
 		if !ok {
 			return rootChoice{}, selectionFailure(driver.InvalidSelection)
 		}
-		instance, err := snapshot.OfficialInstance(codex.ID, provider)
+		instance, err := snapshot.OfficialInstance(selected.Driver, provider)
 		if err != nil {
 			return rootChoice{}, selectionFailure(err)
 		}
 		selected.Model, selected.Provider, modelID = ref, provider, model
-		choice.official = codex.NewDriver(instance, c.endpoint.ConfigDir(), !c.log.Persistent(), c.codexPolicy)
+		switch selected.Driver {
+		case codex.ID:
+			choice.official = codex.NewDriver(instance, c.endpoint.ConfigDir(), !c.log.Persistent(), c.codexPolicy)
+		case claude.ID:
+			choice.official = claude.NewDriver(instance, c.endpoint.ConfigDir(), false)
+		}
 	} else {
 		resolved, err := snapshot.Resolve(ref)
 		if err != nil {
@@ -200,7 +228,7 @@ func (c *Core) resolveTurnRules(workspace string, selected driver.Selection) (dr
 	if err != nil {
 		return driver.RuleBundle{}, err
 	}
-	if selected.Driver == codex.ID && rules.Text == "" {
+	if isOfficialDriver(selected.Driver) && rules.Text == "" {
 		summary := rules.Summary()
 		summary.Delivery.State = driver.RulesEmpty
 		rules = driver.NewRuleBundle("", summary)

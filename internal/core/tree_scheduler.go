@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/claude"
 	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 )
@@ -72,8 +73,9 @@ func (s *treeState) checkTaskCancel(row taskCancelRecord) error {
 			return errors.New("root cancellation requires the root call")
 		}
 	case cancelBackendInterrupted:
-		if call.selection.Driver != codex.ID || !call.started || !s.rulesReady(row.TaskID) {
-			return errors.New("backend interruption requires a started Codex turn with confirmed rules")
+		claudeRoot := call.selection.Driver == claude.ID && row.TaskID == s.view.TreeID && s.handoffReady()
+		if (call.selection.Driver != codex.ID && !claudeRoot) || !call.started || !s.rulesReady(row.TaskID) {
+			return errors.New("backend interruption requires a started official turn with confirmed rules")
 		}
 	case cancelSubtree, cancelDeadline, cancelFailure:
 	default:

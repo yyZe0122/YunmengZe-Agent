@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/claude"
 	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
@@ -183,6 +184,9 @@ func (s *treeState) checkAdmission(row taskAdmissionRecord, drivers map[string]r
 	next := driver.Selection(row.Selection)
 	if err := validateRecordedSelection(next); err != nil {
 		return err
+	}
+	if next.Driver == claude.ID {
+		return errors.New("Claude Code cannot be admitted as a child")
 	}
 	parent := s.calls[row.ParentID].selection
 	switch row.Source {
@@ -480,6 +484,9 @@ func (c *Core) chooseChild(req NodeSpec, parent driver.Selection, first taskNode
 		if err != nil {
 			return driver.Selection{}, err
 		}
+	}
+	if selected.Driver == claude.ID {
+		return driver.Selection{}, driver.PermissionUnsupported
 	}
 	provider, _, valid := driver.SplitModelRef(selected.Model)
 	if !valid || provider != selected.Provider || !driver.ValidRole(selected.Role) || !selected.RequestedMode.Valid() {

@@ -16,6 +16,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 const (
@@ -118,6 +119,7 @@ type Handle struct {
 	receiving        atomic.Bool
 	turnUser         atomic.Pointer[userFrame]
 	turnDone         chan struct{}
+	interruptedUsage *providerapi.Usage
 	turnMu           sync.Mutex
 	turnQueue        []queuedTurnFrame
 	turnQueueBytes   int
@@ -159,6 +161,9 @@ func newHandle(work context.Context, process *proctree.InteractiveProcess, ref s
 }
 
 func (h *Handle) Ref() string { return h.ref }
+
+// InterruptedUsage returns any usage reported by the interrupting result after RunTurn returns.
+func (h *Handle) InterruptedUsage() *providerapi.Usage { return h.interruptedUsage }
 
 func (h *Handle) Close(ctx context.Context) error {
 	if ctx == nil {

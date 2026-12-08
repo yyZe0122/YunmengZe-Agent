@@ -9,6 +9,7 @@ import (
 	"slices"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/claude"
 	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 )
@@ -102,8 +103,9 @@ func (s *treeState) checkRootSelection(row startRecord, drivers map[string]regis
 		(s.workspace != "" && previous.Driver == "" && next.Driver != driver.NativeID) {
 		return errors.New("invalid committed root binding")
 	}
-	if next.Driver == codex.ID && codex.CheckSelection(next) != nil {
-		return errors.New("invalid committed Codex thread binding or permission")
+	if (next.Driver == codex.ID && codex.CheckSelection(next) != nil) ||
+		(next.Driver == claude.ID && claude.CheckSelection(next) != nil) {
+		return errors.New("invalid committed official root permissions")
 	}
 	if limit := s.rootPermissionLimit(); limit != nil && next.Permission&^*limit != 0 {
 		return errors.New("committed explore root exceeded its permission ceiling")
