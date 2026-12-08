@@ -37,6 +37,16 @@ type scenario struct {
 	SessionResult    json.RawMessage `json:",omitempty"`
 	Callback         string
 	CallbackID       json.RawMessage `json:",omitempty"`
+	EarlyRef         string
+	HistoryModel     json.RawMessage `json:",omitempty"`
+	IdleUpdates      []json.RawMessage
+	Setter           string
+	SetNotice        json.RawMessage `json:",omitempty"`
+	SetResult        json.RawMessage `json:",omitempty"`
+	Turn, Rules      string
+	Updates, Tail    []json.RawMessage
+	AfterTurn        []json.RawMessage
+	PromptResult     json.RawMessage `json:",omitempty"`
 }
 
 type wireMessage struct {
@@ -129,6 +139,14 @@ func writeJSON(t *testing.T, path string, value any) {
 	}
 }
 
+func writeScenario(t *testing.T, f fixture, script scenario) {
+	t.Helper()
+	if err := os.Remove(filepath.Join(f.workspace, "events.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	writeJSON(t, filepath.Join(f.workspace, "scenario.json"), script)
+}
+
 func (f fixture) launch() agentenv.Launch {
 	return agentenv.Launch{Path: fixtureBinary, Dir: f.workspace, Env: []string{}}
 }
@@ -210,6 +228,12 @@ func (f fixture) transcript(t *testing.T, wantMethods ...string) (requests, repl
 	}
 	seen := make(map[int64]bool, len(requests))
 	for _, m := range requests {
+		if m.Method == "session/cancel" {
+			if m.ID != nil {
+				t.Errorf("session/cancel must be a notification, received ID %s", m.ID)
+			}
+			continue
+		}
 		id, err := strconv.ParseInt(string(m.ID), 10, 64)
 		if err != nil || id <= 0 || id > maxRequestID || seen[id] {
 			t.Errorf("%s ID = %s, want a fresh positive JSON-safe integer", m.Method, m.ID)
@@ -392,6 +416,14 @@ func requireParams(t *testing.T, raw json.RawMessage, want any) {
 		t.Fatal(err)
 	}
 	expected, err := json.Marshal(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var expectedObject map[string]any
+	if err := json.Unmarshal(expected, &expectedObject); err != nil {
+		t.Fatal(err)
+	}
+	expected, err = json.Marshal(expectedObject)
 	if err != nil {
 		t.Fatal(err)
 	}

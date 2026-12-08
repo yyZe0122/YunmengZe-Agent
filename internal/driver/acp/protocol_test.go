@@ -20,15 +20,15 @@ func TestLoadDiscardsHistoryWithoutHostEffects(t *testing.T) {
 		t.Fatalf("load with history failed: %v", err)
 	}
 	f.waitEvent(t, "history-written", "")
-	requireTurnRejected(t, h)
+	requireTurnRejected(t, h, driver.ModelUnavailable)
 	requireTreeClose(t, h.(*Handle))
-	requireTurnRejected(t, h)
+	requireTurnRejected(t, h, errTurnUsed)
 	reqs := f.requests(t, "initialize", "session/load")
 	requireParams(t, reqs[1].Params, map[string]any{"sessionId": opaqueRef, "cwd": f.workspace, "mcpServers": []string{}})
 	f.checkExited(t)
 }
 
-func requireTurnRejected(t *testing.T, h driver.Handle) {
+func requireTurnRejected(t *testing.T, h driver.Handle, want error) {
 	t.Helper()
 	text, err := h.RunTurn(t.Context(), wireSecret, driver.TurnOptions{
 		Emit: func(driver.Event) { t.Error("unexpected event or usage") },
@@ -47,8 +47,8 @@ func requireTurnRejected(t *testing.T, h driver.Handle) {
 		RulesApplied:   func(string) error { t.Error("unexpected rules receipt"); return nil },
 		HandoffApplied: func(string) error { t.Error("unexpected handoff receipt"); return nil },
 	})
-	if text != "" || !errors.Is(err, ErrTurnUnsupported) {
-		t.Fatalf("RunTurn = %q, %v, want controlled refusal", text, err)
+	if text != "" || !errors.Is(err, want) {
+		t.Fatalf("RunTurn = %q, %v, want %v", text, err, want)
 	}
 }
 

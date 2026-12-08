@@ -24,6 +24,16 @@ type scenario struct {
 	SessionResult    json.RawMessage
 	Callback         string
 	CallbackID       json.RawMessage
+	EarlyRef         string
+	HistoryModel     json.RawMessage
+	IdleUpdates      []json.RawMessage
+	Setter           string
+	SetNotice        json.RawMessage
+	SetResult        json.RawMessage
+	Turn, Rules      string
+	Updates, Tail    []json.RawMessage
+	AfterTurn        []json.RawMessage
+	PromptResult     json.RawMessage
 }
 
 type message struct {
@@ -228,12 +238,32 @@ func run() error {
 			return f.callback(bind.ID)
 		}
 	}
+	if f.HistoryModel != nil {
+		if err := modelUpdate(params.SessionID, f.HistoryModel); err != nil {
+			return err
+		}
+	}
+	if f.EarlyRef != "" {
+		if err := update(f.EarlyRef, object{"sessionUpdate": "available_commands_update", "availableCommands": []object{}}); err != nil {
+			return err
+		}
+	}
 	res := any(object{})
 	if bind.Method == "session/new" {
 		res = object{"sessionId": session}
+		params.SessionID = session
 	}
 	if f.SessionResult != nil {
 		res = f.SessionResult
+		var resultParams struct{ SessionID string }
+		if json.Unmarshal(f.SessionResult, &resultParams) == nil && resultParams.SessionID != "" {
+			params.SessionID = resultParams.SessionID
+		}
+	}
+	if f.Rules != "" {
+		if err := f.applyRules(bind); err != nil {
+			return err
+		}
 	}
 	if err := result(bind.ID, res); err != nil {
 		return err
@@ -280,6 +310,17 @@ func run() error {
 			_ = os.Stdout.Close()
 		}
 	}
+	if f.IdleUpdates != nil {
+		if err := sendUpdates(params.SessionID, f.IdleUpdates); err != nil {
+			return err
+		}
+		if err := record("idle-written", nil); err != nil {
+			return err
+		}
+	}
+	if f.Turn != "" {
+		return f.runTurn(params.SessionID)
+	}
 	return f.collect()
 }
 
@@ -299,7 +340,7 @@ func history(ref string) error {
 		updates := []object{
 			{"sessionUpdate": "user_message_chunk", "content": object{"type": "text", "text": strings.Repeat(secret, 900)}},
 			{"sessionUpdate": "tool_call", "toolCallId": "tool-1", "title": "historical tool call", "status": "completed"},
-			{"sessionUpdate": "usage_update", "used": 42, "size": 100},
+			{"sessionUpdate": "usage_update", "used": 42, "size": 100, "cost": object{"amount": 2.50, "currency": "USD"}},
 		}
 		for _, u := range updates {
 			if err := update(ref, u); err != nil {

@@ -181,13 +181,20 @@ func TestCancelUnblocksActualStdinWrite(t *testing.T) {
 	transport := newTransport(work, p)
 	go transport.readStdout()
 	go transport.drainStderr()
-	t.Cleanup(func() { _ = transport.reclaim(context.Background()) })
+	sent := false
+	t.Cleanup(func() {
+		if !sent {
+			_ = transport.reclaimAfter(work, context.Canceled)
+		}
+		waitForResult(t, transport.cleaned)
+	})
 	f.waitEvent(t, "start", "")
 
 	done := make(chan error, 1)
+	sent = true
 	go func() {
 		params := map[string]string{"data": strings.Repeat("w", maxProtocolLine/2)}
-		err := transport.send(work, rpcRequest{Version: rpcVersion, ID: 1, Method: "initialize", Params: params})
+		_, err := transport.send(work, rpcRequest{Version: rpcVersion, ID: 1, Method: "initialize", Params: params})
 		done <- errors.Join(err, transport.reclaimAfter(work, err))
 	}()
 	waitForResult(t, stdin.started)
@@ -309,6 +316,52 @@ func TestBoundPeerFaultPersistsAcrossClose(t *testing.T) {
 	}
 }
 
+func TestIdleReadFailureWinsConcurrentClose(t *testing.T) {
+	for _, stopWork := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stopWork=%t", stopWork), func(t *testing.T) {
+			f := newFixture(t, scenario{Idle: "malformed"})
+			work, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			launch := f.launch()
+			transport, err := startTransport(work, launch)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h, err := f.backend().bindSession(work, transport, launch, "", f.spec(""))
+			if err != nil {
+				t.Fatal(err)
+			}
+			serve := sync.OnceFunc(func() { go h.serve() })
+			t.Cleanup(func() {
+				serve()
+				_ = h.Close(context.Background())
+			})
+			f.releaseGate(t)
+			waitForResult(t, transport.failed)
+			at := transport.readFailure.At
+			closes := closeConcurrently(h, 5, context.Background())
+			waitForResult(t, transport.closing.Done())
+			if stopWork {
+				cancel()
+			}
+			// Both the earlier read failure and shutdown are ready before serve selects.
+			serve()
+			for range cap(closes) {
+				err := waitForResult(t, closes)
+				var failure driver.Cancellation
+				if !errors.Is(err, errInvalidFrame) || !errors.As(err, &failure) || !failure.At.Equal(at) {
+					t.Fatalf("Close = %v (failure time %v), want invalid frame at %v", err, failure.At, at)
+				}
+			}
+			if anchor, _ := transport.budget.times(); !anchor.Equal(at) || h.ReclaimScope() != proctree.Tree {
+				t.Fatalf("cleanup started at %v with scope %q, want %v and Tree", anchor, h.ReclaimScope(), at)
+			}
+			f.requests(t, "initialize", "session/new")
+			f.checkExited(t)
+		})
+	}
+}
+
 func TestBoundRootExitBeforeWorkCancelPersistsAcrossClose(t *testing.T) {
 	f := newFixture(t, scenario{Idle: "root-exit"})
 	work, cancel := context.WithCancelCause(t.Context())
@@ -358,7 +411,6 @@ func TestConcurrentAndRepeatedCloseWithDescendant(t *testing.T) {
 	if isExited(t, branch.Child) || h.ReclaimScope() != proctree.Unconfirmed {
 		t.Fatal("reclaim reported before Close while the fixture descendant was alive")
 	}
-	requireTurnRejected(t, h)
 	at := time.Now()
 	results := closeConcurrently(h, 8, context.Background())
 	for range cap(results) {
@@ -370,7 +422,7 @@ func TestConcurrentAndRepeatedCloseWithDescendant(t *testing.T) {
 		t.Fatalf("concurrent closes took %v", elapsed)
 	}
 	requireTreeClose(t, h)
-	requireTurnRejected(t, h)
+	requireTurnRejected(t, h, errClosing)
 	f.requests(t, "initialize", "session/new")
 	f.checkExited(t)
 }
@@ -394,7 +446,8 @@ func TestConcurrentCloseSharesCutoff(t *testing.T) {
 			p := f.startManaged(t)
 			// Leave the managed output pipes unread to hold cleanup open even
 			// after proctree has observed the root and tree exit.
-			h := &Handle{transport: newTransport(t.Context(), p)}
+			h := &Handle{transport: newTransport(t.Context(), p), turns: make(chan turnRequest)}
+			go h.serve()
 			t.Cleanup(func() {
 				_ = p.Stdout.Close()
 				_ = p.Stderr.Close()

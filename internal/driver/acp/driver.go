@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -20,10 +22,9 @@ import (
 )
 
 const (
-	ID                 = providerconfig.ACPDriver
-	ErrAuthRequired    = driver.SelectionError("auth_required")
-	ErrUnknownSession  = driver.SelectionError("unknown_session")
-	ErrTurnUnsupported = driver.SelectionError("acp_turn_unsupported")
+	ID                = providerconfig.ACPDriver
+	ErrAuthRequired   = driver.SelectionError("auth_required")
+	ErrUnknownSession = driver.SelectionError("unknown_session")
 
 	startupWait       = 10 * time.Second
 	maxSessionIDBytes = 4 << 10
@@ -34,12 +35,17 @@ type Driver struct {
 	configDir     string
 	ephemeral     bool
 	prepareLaunch func(providerconfig.OfficialInstance, string, string, bool) (agentenv.Launch, error)
+	ruleOrigins   *sync.Map
+	fixtureRules  ruleDelivery
 }
 
 var _ driver.Driver = Driver{}
 
 func NewDriver(instance providerconfig.OfficialInstance, configDir string, ephemeral bool) Driver {
-	return Driver{instance: instance, configDir: configDir, ephemeral: ephemeral, prepareLaunch: agentenv.Prepare}
+	return Driver{
+		instance: instance, configDir: configDir, ephemeral: ephemeral,
+		prepareLaunch: agentenv.Prepare, ruleOrigins: &sync.Map{},
+	}
 }
 
 func (Driver) Describe() driver.Capabilities {
@@ -109,7 +115,7 @@ func verifyLaunch(workspace string, launch agentenv.Launch) error {
 	return nil
 }
 
-func (d Driver) bind(work context.Context, ref string, spec driver.TurnSpec) (_ driver.Handle, err error) {
+func (d Driver) bind(work context.Context, ref string, spec driver.TurnSpec) (driver.Handle, error) {
 	if err := d.checkBinding(spec); err != nil {
 		return nil, err
 	}
@@ -132,6 +138,26 @@ func (d Driver) bind(work context.Context, ref string, spec driver.TurnSpec) (_ 
 	if err != nil {
 		return nil, err
 	}
+	type binding struct {
+		handle *Handle
+		err    error
+	}
+	bound := make(chan binding, 1)
+	go func() {
+		h, err := d.bindSession(startup, t, launch, ref, spec)
+		bound <- binding{h, err}
+		if err == nil {
+			h.serve()
+		}
+	}()
+	outcome := <-bound
+	if outcome.err != nil {
+		return nil, outcome.err
+	}
+	return outcome.handle, nil
+}
+
+func (d Driver) bindSession(startup context.Context, t *transport, launch agentenv.Launch, ref string, spec driver.TurnSpec) (_ *Handle, err error) {
 	method := "initialize"
 	defer func() {
 		if err != nil {
@@ -149,11 +175,14 @@ func (d Driver) bind(work context.Context, ref string, spec driver.TurnSpec) (_ 
 		"protocolVersion":    1,
 		"clientInfo":         map[string]string{"name": "starscode", "title": "StarsCode", "version": version.Version},
 		"clientCapabilities": struct{}{},
-	}, "")
+	}, func(m rpcMessage) error {
+		_, err := checkUpdateSession(m, "")
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	resumeMethod, err := initializeResult(raw)
+	caps, err := initializeResult(raw)
 	if err != nil {
 		return nil, err
 	}
@@ -161,27 +190,58 @@ func (d Driver) bind(work context.Context, ref string, spec driver.TurnSpec) (_ 
 	method = "session/new"
 	params := sessionParams{Cwd: launch.Dir, MCPServers: [0]struct{}{}, SessionID: ref}
 	if ref != "" {
-		method = resumeMethod
+		method = caps.resumeMethod
 	}
-	raw, err = t.call(startup, method, params, ref)
+	params.SystemPrompt, err = d.planRules(launch, ref, caps.systemPrompt, spec.Rules)
+	ruleErr := err
+	var earlyRef string
+	raw, err = t.call(startup, method, params, func(m rpcMessage) error {
+		if ref != "" {
+			_, err := checkUpdateSession(m, ref)
+			return err
+		}
+		if m.method != "session/update" {
+			return nil
+		}
+		id, _, err := readUpdate(m)
+		if err != nil {
+			return err
+		}
+		if earlyRef != "" && earlyRef != id {
+			return errSessionUpdateID
+		}
+		earlyRef = id
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	ref, err = sessionResult(raw, ref)
+	boundRef, err := sessionResult(raw, ref)
 	if err != nil {
 		return nil, err
+	}
+	if earlyRef != "" && earlyRef != boundRef {
+		return nil, errSessionUpdateID
 	}
 	if err := t.checkLive(startup); err != nil {
 		return nil, err
 	}
-	go t.watchBound(work, ref)
-	return &Handle{transport: t, ref: ref}, nil
+	if ref == "" {
+		d.rememberRules(launch, boundRef, params.SystemPrompt == nil)
+	}
+	model, modelErr := readModel(configOptions(raw), spec.ModelID)
+	return &Handle{
+		transport: t, ref: boundRef, turns: make(chan turnRequest),
+		modelID: spec.ModelID, model: model, modelErr: modelErr,
+		rules: spec.Rules, ruleErr: ruleErr,
+	}, nil
 }
 
 type sessionParams struct {
-	Cwd        string      `json:"cwd"`
-	MCPServers [0]struct{} `json:"mcpServers"`
-	SessionID  string      `json:"sessionId,omitempty"`
+	Cwd          string        `json:"cwd"`
+	MCPServers   [0]struct{}   `json:"mcpServers"`
+	SessionID    string        `json:"sessionId,omitempty"`
+	SystemPrompt *systemPrompt `json:"systemPrompt,omitempty"`
 }
 
 func validSessionID(id string) bool {
@@ -205,27 +265,32 @@ func sessionResult(raw json.RawMessage, ref string) (string, error) {
 type Handle struct {
 	transport *transport
 	ref       string
+	turns     chan turnRequest
+	ran       atomic.Bool
+
+	// After binding, only the receiver accesses the model snapshot.
+	modelID  string
+	model    modelSelector
+	modelErr error
+	rules    driver.RuleBundle
+	ruleErr  error
 }
 
 var _ driver.Handle = (*Handle)(nil)
 
 func (h *Handle) Ref() string { return h.ref }
 
-func (*Handle) RunTurn(context.Context, string, driver.TurnOptions) (string, error) {
-	return "", ErrTurnUnsupported
-}
-
 func (h *Handle) Close(cleanup context.Context) error {
 	t := h.transport
-	cleanup, cancel := bindTeardownContext(cleanup)
-	defer cancel()
-	cleanupErr := t.reclaim(cleanup)
-	terminal := *t.terminal.Load()
-	if terminal.Cause == errClosing {
-		return cleanupErr
+	if cleanup == nil {
+		cleanup = context.Background()
 	}
-	if cleanupErr == nil {
-		return terminal
+	at := cleanupStart(context.Background(), context.Cause(cleanup))
+	t.budget.closeAt(cleanup, at)
+	t.closeNow(driver.Cancellation{At: at, Cause: context.Canceled})
+	<-t.cleaned
+	if err := reclaimError(*t.reclaimed.Load()); err != nil {
+		return errors.Join(t.idleFault, err)
 	}
-	return errors.Join(terminal, cleanupErr)
+	return t.idleFault
 }

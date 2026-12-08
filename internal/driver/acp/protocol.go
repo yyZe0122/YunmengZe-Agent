@@ -28,6 +28,12 @@ type rpcRequest struct {
 	Params  any    `json:"params"`
 }
 
+type rpcNotification struct {
+	Version string `json:"jsonrpc"`
+	Method  string `json:"method"`
+	Params  any    `json:"params"`
+}
+
 type rpcError struct {
 	Code    int64  `json:"code"`
 	Message string `json:"message"`
@@ -46,6 +52,7 @@ type rpcMessage struct {
 	params   json.RawMessage
 	result   json.RawMessage
 	code     *int64
+	window   int64
 }
 
 func decodeMessage(line []byte) (rpcMessage, bool) {
@@ -169,16 +176,14 @@ func hasToken(raw json.RawMessage, token byte) bool {
 func readString(raw json.RawMessage) (string, bool) {
 	var value string
 	ok := hasToken(raw, '"') && json.Unmarshal(raw, &value) == nil
-	return value, ok
+	// encoding/json replaces unpaired UTF-16 escapes, which could make
+	// distinct wire IDs compare equal.
+	return value, ok && (!strings.ContainsRune(value, utf8.RuneError) || pairedSurrogates(raw))
 }
 
 func readSessionID(raw json.RawMessage) (string, bool) {
 	id, ok := readString(raw)
-	if !ok || !validSessionID(id) {
-		return "", false
-	}
-	// encoding/json replaces unpaired UTF-16 escapes. An opaque ID must round-trip.
-	return id, !strings.ContainsRune(id, utf8.RuneError) || pairedSurrogates(raw)
+	return id, ok && validSessionID(id)
 }
 
 func pairedSurrogates(raw []byte) bool {
@@ -209,27 +214,33 @@ func pairedSurrogates(raw []byte) bool {
 	return true
 }
 
-func initializeResult(raw json.RawMessage) (string, error) {
+type sessionCapabilities struct {
+	resumeMethod string
+	systemPrompt bool
+}
+
+func initializeResult(raw json.RawMessage) (sessionCapabilities, error) {
 	fields, ok := decodeObject(raw)
 	var protocol uint16
 	if !ok || json.Unmarshal(fields["protocolVersion"], &protocol) != nil || string(fields["protocolVersion"]) == "null" {
-		return "", errors.New("invalid initialize result")
+		return sessionCapabilities{}, errors.New("invalid initialize result")
 	}
 	if protocol != 1 {
-		return "", errors.New("unsupported protocol version")
+		return sessionCapabilities{}, errors.New("unsupported protocol version")
 	}
 	return resumeCapability(fields["agentCapabilities"])
 }
 
-func resumeCapability(raw json.RawMessage) (string, error) {
+func resumeCapability(raw json.RawMessage) (sessionCapabilities, error) {
+	var result sessionCapabilities
 	// An omitted agentCapabilities has the v1 default of no optional support.
 	if raw == nil {
-		return "", driver.ResumeUnsupported
+		return result, driver.ResumeUnsupported
 	}
 	invalid := errors.New("invalid agent capabilities")
 	caps, ok := capabilityObject(raw)
 	if !ok || !booleanCapabilities(caps, "loadSession") {
-		return "", invalid
+		return result, invalid
 	}
 	for _, group := range []struct {
 		name  string
@@ -243,23 +254,27 @@ func resumeCapability(raw json.RawMessage) (string, error) {
 			fields, ok := capabilityObject(value)
 			if !ok || !booleanCapabilities(fields, group.flags...) ||
 				(group.name == "auth" && !capabilityMarkers(fields, "logout")) {
-				return "", invalid
+				return result, invalid
 			}
 		}
+	}
+	if string(caps["loadSession"]) == "true" {
+		result.resumeMethod = "session/load"
 	}
 	if raw := caps["sessionCapabilities"]; raw != nil {
 		session, ok := capabilityObject(raw)
 		if !ok || !validSessionCapabilities(session) {
-			return "", invalid
+			return result, invalid
 		}
+		result.systemPrompt = hasToken(session["systemPrompt"], '{')
 		if hasToken(session["resume"], '{') {
-			return "session/resume", nil
+			result.resumeMethod = "session/resume"
 		}
 	}
-	if string(caps["loadSession"]) == "true" {
-		return "session/load", nil
+	if result.resumeMethod == "" {
+		return result, driver.ResumeUnsupported
 	}
-	return "", driver.ResumeUnsupported
+	return result, nil
 }
 
 func booleanCapabilities(fields map[string]json.RawMessage, names ...string) bool {
@@ -307,17 +322,28 @@ func capabilityObject(raw json.RawMessage) (map[string]json.RawMessage, bool) {
 	return fields, ok && (meta == nil || string(meta) == "null" || hasToken(meta, '{'))
 }
 
-func discardUpdate(m rpcMessage, ref string) error {
-	if m.method != "session/update" {
-		return nil
-	}
+var errInvalidUpdate = errors.New("invalid ACP session update")
+
+func readUpdate(m rpcMessage) (string, map[string]json.RawMessage, error) {
 	fields, ok := decodeObject(m.params)
-	if !ok || !hasToken(fields["update"], '{') {
-		return errors.New("invalid session update")
+	update, valid := decodeObject(fields["update"])
+	if !ok || !valid {
+		return "", nil, errInvalidUpdate
 	}
 	id, ok := readSessionID(fields["sessionId"])
-	if !ok || id != ref {
-		return errSessionUpdateID
+	if !ok {
+		return "", nil, errSessionUpdateID
 	}
-	return nil
+	return id, update, nil
+}
+
+func checkUpdateSession(m rpcMessage, ref string) (map[string]json.RawMessage, error) {
+	if m.method != "session/update" {
+		return nil, nil
+	}
+	id, update, err := readUpdate(m)
+	if err == nil && id != ref {
+		err = errSessionUpdateID
+	}
+	return update, err
 }
