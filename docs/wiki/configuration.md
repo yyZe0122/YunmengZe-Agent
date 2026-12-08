@@ -11,7 +11,7 @@
 - provider 的 `apiKey` / `headers`、MCP 的 `env` / `headers`、当前搜索后端的 `searxng_url` / `tavily_key` 支持整个值为 `{env:NAME}` 或 `{file:path}`。相对文件基于配置目录，主模型或已启用功能的引用值缺失或为空时阻止启动；其他模型记录为不可用，选择时明确报错。不支持嵌入字符串。认证头的引用值应包含完整 `Bearer ...`。
 - 修改 JSON 或密钥后重启。启动一次读取 JSON、环境和密钥引用，固定为 Engine 快照；以后首次使用其他模型也不重读文件，启动时记录的解析失败也不会重试读取。禁用的 web / MCP 不解析专用密钥引用；未知 JSON 字段仍拒绝。适配器按模型引用惰性创建。已启用的技能在每次运行开始发现，正文按需读取。[文件技能](skills.md#文件技能)
 
-全局 `<config>` 和项目 `<workspace>/.starscode` 各可放置默认 `AGENTS.md`，并用各自的 `agents/index.json` 配置 Provider 实例、完整模型引用和任务角色的规则。规则在每次根轮或 Native 子任务调用时读取。[运行规则](skills.md#运行规则) · [规则索引 Schema](../../configs/agents-index.schema.json)
+全局 `<config>` 和项目 `<workspace>/.starscode` 各可放置默认 `AGENTS.md`，并用各自的 `agents/index.json` 配置 Provider 实例、完整模型引用和任务角色的规则。规则在每次根轮或子任务调用时读取。[运行规则](skills.md#运行规则) · [规则索引 Schema](../../configs/agents-index.schema.json)
 
 `starscode config validate` 使用同一套启动快照规则。主模型和已启用功能依赖通过时返回成功，其他模型的不可用原因写入 stderr；这只确认本地配置解析，不验证远端认证或模型能力，也不逐个创建适配器。未使用模型的缺失凭证可以保留，但 JSON 结构错误、未知字段、非法任务角色名或模型用途槽引用格式错误仍会拒绝加载。
 
@@ -74,9 +74,17 @@ HTTP 条目必填 `options` 对象并在其中提供 `baseURL`。`type: "claude"
 
 认证目录由宿主固定推导为 `<config>/platform/v2/auth/<driver>/<id>/`。`auth` 子树与工作区不得相互包含，实例目录须位于 Git 工作树、Git 管理目录、系统桌面和临时目录之外。首次装配时按需创建，复用前逐段校验目录并检查已知认证入口，拒绝链接、重定向和权限不符的条目。`--ephemeral` 模式在访问目录和探测程序之前拒绝官方实例，包括已存在登录资料的实例。[装配与认证隔离](architecture.md#官方实例环境与认证隔离)
 
-`starscode config validate` 可接受仅声明官方实例的合法配置。程序定位和认证目录检查在装配时执行。生产 Driver 为 `native`（默认）与 `codex`，Native 模型由 HTTP Provider 解析。
+`starscode config validate` 可接受仅声明官方实例的合法配置。程序定位和认证目录检查在装配时执行。生产 Driver 为 `native`（默认）、`codex` 和 `claude`，Native 模型由 HTTP Provider 解析。
 
 使用 Codex 时，在协商 `turn_selection` 的本机 IPC 连接上将 `start_turn.driver` 设为 `codex`，并通过 `model` 提供完整模型引用。若引用为 `codex-work/vendor/model`，Core 选择 `provider.codex-work`，将 `vendor/model` 交给 app-server。Codex 要求本机官方 `codex-cli 0.171.0`、持久化运行、`agent` 模式、`mcp.enabled=true` 和 `chat.max_iterations=0`。登录凭据和 MCP OAuth 凭据使用实例目录内的文件存储。[Codex app-server 驱动](architecture.md#codex-app-server-驱动)
+
+#### Claude Code 实例
+
+在 `provider` 内声明 `"claude-work": {"driver": "claude", "executable": "claude"}`。使用本机官方 Claude Code `2.1.332`，其登录资料由 CLI 在 `CLAUDE_CONFIG_DIR=<config>/platform/v2/auth/claude/claude-work/` 对应的实例认证目录中管理。持久化运行才可装配该实例，`--ephemeral` 返回 `config_error`。[认证隔离](architecture.md#官方实例环境与认证隔离) · [版本校验](architecture.md#claude-code-官方-cli-驱动)
+
+在协商 `turn_selection` 的本机 IPC 连接上设置 `start_turn.driver = "claude"`，并在 `start_turn.model` 填写 `claude-work/<模型名>`。完整引用按第一个 `/` 拆分，前缀须匹配声明为 `claude` 的实例，填写 `start_turn.provider` 时也须与前缀一致。引用两段均须为非空 UTF-8，且无首尾空白。模型段不得以 `-` 开头或含控制字符，余下内容原样传给 `--model`。非法引用返回 `invalid_selection`，实例缺失或 Driver 不匹配返回 `config_error`。普通续轮用树 ID 作为 `session_id` 并沿用绑定的实例和模型，变更官方实例或模型走根轮交接。[引用校验](../../internal/driver/selection.go) · [Claude 模型名校验](../../internal/driver/claude/driver.go) · [根轮选择](../../internal/core/selection.go) · [根轮交接](architecture.md#根轮交接与后端切换)
+
+轮次要求 `agent` 模式、Core 人工交互桥、`chat.max_iterations=0`，以及包含 `FileWrite | Shell | MCP` 的有效权限，因此须启用 `mcp.enabled`。Claude 进程的 MCP 服务限于有 `Task` 权限时注册的宿主工具。关闭 `chat.task.enabled` 或将新树的 `chat.task.max_depth` 设为 `0` 时，Claude 根轮只注册内置工具。续接时保留原工具注册权限。`chat.max_duration` 约束根轮及子任务的有效耗时，等待人工应答仅暂停发起调用的计时，`start_turn.timeout_ms` 及继承的绝对截止继续按墙钟推进。当前 `starscode run` 和 TUI 使用进程内 Native。[Claude 原生审批与提问](architecture.md#claude-原生审批与提问) · [Core 人工交互](architecture.md#core-人工交互) · [本机 IPC 线协议](architecture.md#本机-ipc-线协议)
 
 ## 模型角色
 
@@ -104,7 +112,7 @@ HTTP 条目必填 `options` 对象并在其中提供 `baseURL`。`type: "claude"
 
 | 字段 | 默认值 | 约束 |
 | --- | --- | --- |
-| `max_iterations` | `0` | 整数 0–256。省略或设为 0 时 Native 和 Codex 均不限步数。正数限制 Native 本次提交共享的逻辑模型请求数，Core 在启动 Codex 前拒绝正数 |
+| `max_iterations` | `0` | 整数 0–256。省略或设为 0 时不限步数。正数限制 Native 本次提交共享的逻辑模型请求数，Core 对 Codex 和 Claude 调用拒绝有限步数 |
 | `max_duration` | `"30m"` | Go duration 字符串，范围 1 秒至 24 小时（含边界），如 `"1.5s"`、`"1m30s"`。TUI 问答等待时间从有效耗时中扣除 |
 | `repeat_limit` | `3` | 整数 2–8。相同工具批次连续达到此次数，或两个不同批次交替达到此对数，结束当前 Native 会话运行 |
 | `compaction.enabled` | `true` | 自动压缩和超限重试；不关闭基础打包与手动压缩 |
@@ -120,7 +128,7 @@ HTTP 条目必填 `options` 对象并在其中提供 `baseURL`。`type: "claude"
 | `web.searxng_url` | 空 | searxng 必填 HTTP(S) 基址，无 userinfo；末尾追加 `/search`，勿带尾斜杠或查询参数 |
 | `web.tavily_key` | 空 | tavily 必填密钥 |
 
-省略 `chat`、使用 `chat: null` 或省略单项时使用默认值。三个运行上限字段的显式 `null` 和错型值都会报错。Native 每次用户提交新建预算，父会话、子任务和自动压缩共享。手动 `/compact` 独立运行。Codex 根轮受 `max_duration` 和已设置的 IPC 墙钟截止约束。[执行流程](architecture.md#执行流程) · [本机 IPC 线协议](architecture.md#本机-ipc-线协议)
+省略 `chat`、使用 `chat: null` 或省略单项时使用默认值。三个运行上限字段的显式 `null` 和错型值都会报错。Native 每次用户提交新建预算，父会话、子任务和自动压缩共享。手动 `/compact` 独立运行。Codex 与 Claude 根轮受 `max_duration` 和已设置的 IPC 墙钟截止约束，子任务受祖先余量及更早的截止约束。[执行流程](architecture.md#执行流程) · [Core 任务树准入](architecture.md#core-任务树准入) · [本机 IPC 线协议](architecture.md#本机-ipc-线协议)
 
 启动快照会校验 `chat.task.max_concurrency`、`chat.task.max_depth` 和 `chat.task.max_tree_nodes`，包括 `chat.task.enabled` 为 `false` 时。显式 `null`、非整数或越界值会导致配置加载失败，Core 返回 `config_error`。深度和节点数在树的首个新格式根轮冻结。执行槽数量取自本代 Core 的配置快照，重启后按新快照调度已有树的新轮次。[Core 任务树准入](architecture.md#core-任务树准入) · [执行槽调度](architecture.md#core-执行槽调度)
 

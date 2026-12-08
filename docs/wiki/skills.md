@@ -14,7 +14,7 @@
 
 索引和单份 Markdown 各限 128 KiB，须为有效 UTF-8。索引格式错误、命中目标缺失或不可读、规则路径含符号链接或重定向、块标记无效或指令扫描拒收时，以 `rules_error` 阻断当前根轮或 Native 子任务调用。诊断包含规则层级、相对路径、原因和可用行号。
 
-Native 将非空规则包放入 system 消息。Codex 禁用仓库规则自动发现，通过 `thread/inject_items` 投递当轮规则或清空声明。Core 确认非空包的 `rules.applied` 回执后才派发推理，客户端可查询规则摘要和投递状态。[Codex app-server 驱动](architecture.md#codex-app-server-驱动) · [规则回执](database.md#v2-树事件日志)
+Native 将非空规则包放入 system 消息。Codex 禁用仓库规则自动发现，通过 `thread/inject_items` 投递当轮规则或清空声明。Claude 禁用外部设置来源自动发现，通过 `initialize.appendSystemPrompt` 投递当轮规则或空串。Core 确认非空包的 `rules.applied` 回执后才派发推理，客户端可查询规则摘要和投递状态。[Codex app-server 驱动](architecture.md#codex-app-server-驱动) · [Claude Code 官方 CLI 驱动](architecture.md#claude-code-官方-cli-驱动) · [规则回执](database.md#v2-树事件日志)
 
 ## 文件技能
 
