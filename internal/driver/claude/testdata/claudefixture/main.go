@@ -31,17 +31,19 @@ type scenario struct {
 }
 
 type event struct {
-	Kind, Executable, Cwd, SessionID, Source string
-	PID                                      int
-	Args, EnvKeys                            []string
-	AuthRoot, Home, UserProfile, Lang        string
-	Leaked, WorkspaceOnPath                  bool
-	AppendSystemPrompt                       *string         `json:",omitempty"`
-	SystemPromptSnapshot                     *bool           `json:",omitempty"`
-	UUID, Role, Content, RequestSubtype      string          `json:",omitempty"`
-	RuleReceipt                              string          `json:",omitempty"`
-	ParentToolUseID                          json.RawMessage `json:",omitempty"`
-	ClientComposed                           bool            `json:",omitempty"`
+	Kind, Executable, Cwd, SessionID, Source   string
+	PID                                        int
+	Args, EnvKeys                              []string
+	AuthRoot, Home, UserProfile, Lang          string
+	Leaked, WorkspaceOnPath                    bool
+	AppendSystemPrompt                         *string         `json:",omitempty"`
+	SystemPromptSnapshot                       *bool           `json:",omitempty"`
+	UUID, Role, Content, RequestSubtype        string          `json:",omitempty"`
+	RuleReceipt                                string          `json:",omitempty"`
+	ParentToolUseID                            json.RawMessage `json:",omitempty"`
+	ClientComposed                             bool            `json:",omitempty"`
+	ResponseID, ResponseSubtype, ResponseError string          `json:",omitempty"`
+	Reply                                      json.RawMessage `json:",omitempty"`
 }
 
 type inputFrame struct {
@@ -67,6 +69,7 @@ type inputFrame struct {
 		Subtype   string                     `json:"subtype"`
 		RequestID string                     `json:"request_id"`
 		Response  map[string]json.RawMessage `json:"response"`
+		Error     string                     `json:"error"`
 	} `json:"response"`
 }
 
@@ -267,7 +270,7 @@ func run(args []string) error {
 	case "blocked-stdin":
 		hookID = strings.Repeat("x", 768<<10)
 	case "descendant", "turn-hold", "turn-blocked-stdin":
-		if err := startDescendant(exe); err != nil {
+		if err := startDescendant(exe, true); err != nil {
 			return err
 		}
 	}
@@ -309,6 +312,20 @@ func run(args []string) error {
 			return err
 		}
 	}
+	policy, err := readInput(in)
+	if err != nil {
+		return err
+	}
+	if policy.Type != "control_request" || policy.Request.Subtype != "list_permission_rules" || policy.RequestID == "" {
+		return errors.New("fixture expected a permission rules query")
+	}
+	workdir, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+	if err := sendPermissionRules(test.Mode, workdir, policy.RequestID); err != nil {
+		return err
+	}
 	if test.Mode == "malformed-after-binding" {
 		for {
 			_, err := os.Stat("fixture-emit-malformed")
@@ -333,9 +350,12 @@ func run(args []string) error {
 	return collectInput(in)
 }
 
-func startDescendant(exe string) error {
+func startDescendant(exe string, inheritStdout bool) error {
 	child := exec.Command(exe, "--fixture-descendant")
-	child.Stdout, child.Stderr = os.Stdout, os.Stderr
+	child.Stderr = os.Stderr
+	if inheritStdout {
+		child.Stdout = os.Stdout
+	}
 	if err := child.Start(); err != nil {
 		return err
 	}
@@ -398,6 +418,12 @@ func readInput(in *bufio.Reader) (inputFrame, error) {
 			return frame, err
 		}
 		item.RuleReceipt = string(data)
+	}
+	if frame.Type == "control_response" {
+		item.ResponseID, item.ResponseSubtype, item.ResponseError = frame.Response.RequestID, frame.Response.Subtype, frame.Response.Error
+		if frame.Response.Response != nil {
+			item.Reply, _ = json.Marshal(frame.Response.Response)
+		}
 	}
 	if err := record(item); err != nil {
 		return frame, err

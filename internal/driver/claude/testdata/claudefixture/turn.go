@@ -67,6 +67,14 @@ func runTurn(in *bufio.Reader, mode, ref string, replay bool) error {
 		string(user.ParentToolUseID) != "null" || user.Message.Role != "user" {
 		return errors.New("fixture expected a root user message with a UUIDv4")
 	}
+	if mode == "turn-script-before-replay" {
+		return runInteractions(in, ref)
+	}
+	if mode != "turn-script" && mode != "turn-no-init" {
+		if err := sendTurnInit(ref, mode); err != nil {
+			return err
+		}
+	}
 
 	switch mode {
 	case "turn-handoff-no-replay":
@@ -93,6 +101,9 @@ func runTurn(in *bufio.Reader, mode, ref string, replay bool) error {
 		if err := sendReplay(mode, user); err != nil {
 			return err
 		}
+	}
+	if mode == "turn-script" {
+		return runInteractions(in, ref)
 	}
 	switch mode {
 	case "turn-hold":

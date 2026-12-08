@@ -18,10 +18,15 @@ import (
 const (
 	ID            = providerconfig.ClaudeDriver
 	PinnedVersion = "2.1.332"
+	LimitedSteps  = driver.SelectionError("step_limit_unsupported")
 	startupWait   = 10 * time.Second
 )
 
 var sessionIDPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+
+func ValidSessionID(id string) bool { return sessionIDPattern.MatchString(id) }
+
+var ErrInterrupted = fmt.Errorf("Claude Code interrupted the turn: %w", context.Canceled)
 
 type Driver struct {
 	instance  providerconfig.OfficialInstance
@@ -66,7 +71,7 @@ func (d Driver) Open(ctx context.Context, spec driver.TurnSpec) (driver.Handle, 
 }
 
 func (d Driver) Resume(ctx context.Context, backendRef string, spec driver.TurnSpec) (driver.Handle, error) {
-	if !sessionIDPattern.MatchString(backendRef) || backendRef != spec.Selection.BackendRef {
+	if !ValidSessionID(backendRef) || backendRef != spec.Selection.BackendRef {
 		return nil, driver.BindingMismatch
 	}
 	return d.bind(ctx, backendRef, spec)
@@ -113,7 +118,10 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (dri
 	args := append(launch.ArgsPrefix,
 		"-p", "--input-format", "stream-json", "--output-format", "stream-json",
 		"--verbose", "--include-partial-messages", "--replay-user-messages",
-		"--setting-sources=", "--strict-mcp-config", "--model", model, sessionFlag+ref,
+		"--setting-sources=", "--strict-mcp-config",
+		"--permission-mode", permissionMode, "--permission-prompt-tool", "stdio",
+		"--tools", launchTools(), "--disallowedTools", disallowedTools,
+		"--model", model, sessionFlag+ref,
 	)
 	h, err := bindSession(ctx, startup, launchCommand(launch, args...), ref, launch.Dir, source, spec.Rules)
 	if err != nil {

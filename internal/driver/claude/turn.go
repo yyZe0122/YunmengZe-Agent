@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -15,7 +16,10 @@ import (
 
 const interruptWriteWait = 250 * time.Millisecond
 
-var errControlRequest = errors.New("Claude Code sent a control request during the turn")
+type turnFailure struct {
+	replyID   string
+	interrupt bool
+}
 
 type userFrame struct {
 	Type            string      `json:"type"`
@@ -51,13 +55,20 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 	if cause := workError(h.work); cause != nil {
 		cancel(cause)
 	}
-	var cleanupOnce sync.Once
+	var cleanupOnce, sealOnce sync.Once
 	var closeErr error
+	var failure atomic.Pointer[turnFailure]
 	closeTurn := func() {
 		cleanupOnce.Do(func() {
 			cleanup, cancel := failureCleanup(work)
 			defer cancel()
-			if h.userStarted.Load() && workError(work) != nil {
+			sealed := failure.Load()
+			if sealed != nil && sealed.replyID != "" && !h.partialResponse.Load() {
+				reply, stop := context.WithTimeout(cleanup, interruptWriteWait)
+				_ = h.send(reply, controlError(sealed.replyID), false)
+				stop()
+			}
+			if h.userStarted.Load() && workError(work) != nil && (sealed == nil || sealed.interrupt) {
 				h.interrupt(cleanup)
 			}
 			closeErr = h.Close(cleanup)
@@ -79,6 +90,9 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 		}
 	}()
 
+	if opts.Approve == nil || opts.Ask == nil {
+		return "", driver.ApprovalUnavailable
+	}
 	if opts.Handoff != nil {
 		if h.resuming || opts.HandoffApplied == nil || opts.Handoff.Bytes() == 0 {
 			return "", driver.InvalidHandoff
@@ -117,8 +131,27 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 	if err := h.deliverUser(work, user, opts); err != nil {
 		return "", err
 	}
-	turn := turnProjection{publish: opts.Emit, streamed: make(map[int][]byte), tools: make(map[string]string)}
-	err = h.receiveTurn(work, &turn)
+	turn := turnProjection{
+		publish: opts.Emit, streamed: make(map[int][]byte),
+		tools: make(map[string]*toolCall), partialTools: make(map[int]*toolCall),
+	}
+	err = h.receiveTurn(work, &turn, opts, func(reason error, action turnFailure) error {
+		sealOnce.Do(func() {
+			if workError(work) != nil {
+				return
+			}
+			var signal driver.Cancellation
+			if !errors.As(reason, &signal) {
+				signal = driver.Cancellation{At: time.Now(), Cause: reason}
+			}
+			failure.Store(&action)
+			if opts.Tasks.Cancel != nil {
+				opts.Tasks.Cancel(signal)
+			}
+			cancel(signal)
+		})
+		return workError(work)
+	})
 	return turn.text.String(), err
 }
 
@@ -145,9 +178,6 @@ func (f streamFrame) replays(user *userFrame) bool {
 	if f.Type != "user" || !f.IsReplay || f.UUID != user.UUID {
 		return false
 	}
-	if !user.ClientComposed {
-		return true
-	}
 	var message wireMessage
 	if json.Unmarshal(f.Message, &message) != nil || message.Role != user.Message.Role {
 		return false
@@ -163,31 +193,10 @@ func (f streamFrame) replays(user *userFrame) bool {
 
 func unconfirmed(err error) error { return fmt.Errorf("%w: %w", driver.HandoffUnconfirmed, err) }
 
-func (h *Handle) receiveTurn(ctx context.Context, turn *turnProjection) error {
-	for {
-		frame, err := h.nextTurn(ctx)
-		if err != nil {
-			return err
-		}
-		switch frame.Type {
-		case "stream_event":
-			err = turn.partial(frame.Event)
-		case "assistant":
-			err = turn.assistant(frame.Message)
-		case "user":
-			if !frame.IsReplay {
-				err = turn.toolResults(frame.Message)
-			}
-		case "result":
-			return turn.finish(frame)
-		}
-		if err != nil {
-			return err
-		}
-	}
-}
-
 func (h *Handle) interrupt(cleanup context.Context) {
+	if len(h.writeSlot) != 0 || h.partialResponse.Load() {
+		return
+	}
 	write, cancel := context.WithTimeout(cleanup, interruptWriteWait)
 	defer cancel()
 	_ = h.send(write, map[string]any{

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"slices"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 )
@@ -17,24 +18,42 @@ const (
 )
 
 type streamFrame struct {
-	Type            string          `json:"type"`
-	RequestID       string          `json:"request_id"`
-	Request         json.RawMessage `json:"request"`
-	Response        json.RawMessage `json:"response"`
-	SessionID       string          `json:"session_id"`
-	ParentToolUseID *string         `json:"parent_tool_use_id"`
-	UUID            string          `json:"uuid"`
-	IsReplay        bool            `json:"isReplay"`
-	Message         json.RawMessage `json:"message"`
-	Event           json.RawMessage `json:"event"`
-	Subtype         string          `json:"subtype"`
-	IsError         *bool           `json:"is_error"`
-	TerminalReason  string          `json:"terminal_reason"`
-	Usage           json.RawMessage `json:"usage"`
+	Type            string            `json:"type"`
+	RequestID       string            `json:"request_id"`
+	Request         json.RawMessage   `json:"request"`
+	Response        json.RawMessage   `json:"response"`
+	SessionID       *string           `json:"session_id"`
+	ParentToolUseID *string           `json:"parent_tool_use_id"`
+	AgentID         *string           `json:"agent_id"`
+	UUID            string            `json:"uuid"`
+	UserUUID        string            `json:"user_message_uuid"`
+	UserUUIDs       []string          `json:"user_message_uuids"`
+	IsReplay        bool              `json:"isReplay"`
+	Message         json.RawMessage   `json:"message"`
+	Event           json.RawMessage   `json:"event"`
+	Subtype         string            `json:"subtype"`
+	IsError         *bool             `json:"is_error"`
+	TerminalReason  string            `json:"terminal_reason"`
+	Usage           json.RawMessage   `json:"usage"`
+	PermissionMode  string            `json:"permissionMode"`
+	Tools           []string          `json:"tools"`
+	MCPServers      []json.RawMessage `json:"mcp_servers"`
+	Cwd             string            `json:"cwd"`
 }
 
 func (f streamFrame) rootOf(ref string) bool {
-	return f.SessionID == ref && f.ParentToolUseID == nil
+	return f.SessionID != nil && *f.SessionID == ref && f.ParentToolUseID == nil && f.AgentID == nil
+}
+
+func (f streamFrame) rootControl(ref string) bool {
+	return !f.IsReplay && f.ParentToolUseID == nil && f.AgentID == nil && (f.SessionID == nil || *f.SessionID == ref)
+}
+
+func (f streamFrame) belongsToUser(uuid string) bool {
+	if len(f.UserUUIDs) != 0 {
+		return slices.Contains(f.UserUUIDs, uuid)
+	}
+	return f.UserUUID == "" || f.UserUUID == uuid
 }
 
 type initializeResponse struct {
@@ -62,7 +81,7 @@ func bindSession(work, startup context.Context, cmd *exec.Cmd, ref, cwd, source 
 		return nil, err
 	}
 	h := newHandle(work, p, ref)
-	h.rules, h.resuming = rules, source == "resume"
+	h.workspace, h.rules, h.resuming = cwd, rules, source == "resume"
 	frames, bound := make(chan streamFrame), make(chan struct{})
 	go h.readStdout(frames, bound)
 	if err := h.initialize(startup, frames, cwd, source); err != nil {
@@ -109,7 +128,7 @@ func (h *Handle) initialize(ctx context.Context, frames <-chan streamFrame, cwd,
 			initialized = true
 		case "control_request":
 			var hook hookCallback
-			if identified || frame.RequestID == "" || json.Unmarshal(frame.Request, &hook) != nil ||
+			if identified || !frame.rootControl(h.ref) || frame.RequestID == "" || json.Unmarshal(frame.Request, &hook) != nil ||
 				hook.Subtype != "hook_callback" || hook.CallbackID != sessionStartHook || hook.Input.Event != "SessionStart" {
 				return errors.New("unexpected Claude Code control request during binding")
 			}
@@ -126,6 +145,7 @@ func (h *Handle) initialize(ctx context.Context, frames <-chan streamFrame, cwd,
 				return err
 			}
 			identified = true
+			h.bindingRequestID = frame.RequestID
 		case "system", "keep_alive":
 			// Lifecycle notices are not evidence of a binding.
 		case "result":
@@ -134,7 +154,7 @@ func (h *Handle) initialize(ctx context.Context, frames <-chan streamFrame, cwd,
 			return errors.New("unexpected Claude Code frame during binding")
 		}
 	}
-	return h.checkLive(ctx)
+	return h.checkPermissionRules(ctx, frames)
 }
 
 func sameWorkspace(reported, expected string) bool {

@@ -71,17 +71,19 @@ type fixture struct {
 }
 
 type fixtureEvent struct {
-	Kind, Executable, Cwd, SessionID, Source string
-	PID                                      int
-	Args, EnvKeys                            []string
-	AuthRoot, Home, UserProfile, Lang        string
-	Leaked, WorkspaceOnPath                  bool
-	AppendSystemPrompt                       *string
-	SystemPromptSnapshot                     *bool
-	UUID, Role, Content, RequestSubtype      string
-	RuleReceipt                              string
-	ParentToolUseID                          json.RawMessage
-	ClientComposed                           bool
+	Kind, Executable, Cwd, SessionID, Source   string
+	PID                                        int
+	Args, EnvKeys                              []string
+	AuthRoot, Home, UserProfile, Lang          string
+	Leaked, WorkspaceOnPath                    bool
+	AppendSystemPrompt                         *string
+	SystemPromptSnapshot                       *bool
+	UUID, Role, Content, RequestSubtype        string
+	RuleReceipt                                string
+	ParentToolUseID                            json.RawMessage
+	ClientComposed                             bool
+	ResponseID, ResponseSubtype, ResponseError string
+	Reply                                      json.RawMessage
 }
 
 func newFixture(t *testing.T, mode string) fixture {
@@ -310,9 +312,7 @@ func TestLaunchIsolationAndArguments(t *testing.T) {
 		}
 		wantArgs := []string{"--version"}
 		if item.Kind == "session" {
-			wantArgs = []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-				"--include-partial-messages", "--replay-user-messages", "--setting-sources=", "--strict-mcp-config",
-				"--model", testModel, "--session-id=" + h.Ref()}
+			wantArgs = wantSessionArgs("--session-id=" + h.Ref())
 		}
 		if !slices.Equal(item.Args, wantArgs) {
 			t.Errorf("%s args = %v, want %v", item.Kind, item.Args, wantArgs)
@@ -418,14 +418,24 @@ func (f fixture) checkResumeArgument(t *testing.T, ref string) {
 		if item.Kind != "session" {
 			continue
 		}
-		if last := item.Args[len(item.Args)-1]; last != "--resume="+ref || slices.ContainsFunc(item.Args, func(arg string) bool {
-			return strings.HasPrefix(arg, "--session-id") || strings.HasPrefix(arg, "--continue")
-		}) {
-			t.Errorf("unexpected Resume args: %v", item.Args)
+		if want := wantSessionArgs("--resume=" + ref); !slices.Equal(item.Args, want) {
+			t.Errorf("Resume args = %v, want %v", item.Args, want)
 		}
 		return
 	}
 	t.Fatal("missing resume launch receipt")
+}
+
+func wantSessionArgs(sessionArg string) []string {
+	tools := "Bash,Write,Edit,NotebookEdit,Read,Glob,Grep,AskUserQuestion"
+	if runtime.GOOS == "windows" {
+		tools += ",PowerShell"
+	}
+	return []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+		"--include-partial-messages", "--replay-user-messages", "--setting-sources=", "--strict-mcp-config",
+		"--permission-mode", "default", "--permission-prompt-tool", "stdio",
+		"--tools", tools, "--disallowedTools", "Agent,Task,Workflow,SendMessage,mcp__*",
+		"--model", testModel, sessionArg}
 }
 
 func requireFailure(t *testing.T, h driver.Handle, err, cause error, detail string) {

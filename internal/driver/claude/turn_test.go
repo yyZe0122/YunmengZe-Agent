@@ -41,7 +41,7 @@ func TestTurnRuleDeliveryAndReceipts(t *testing.T) {
 			t.Fatal("different session after changing rules")
 		}
 		calls := 0
-		text, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{RulesApplied: func(sha string) error {
+		text, err := runWithBridge(h, t.Context(), turnInput, driver.TurnOptions{RulesApplied: func(sha string) error {
 			calls++
 			if sha != bundle.SHA256() || len(f.eventsOf(t, "input:user")) != i {
 				t.Error("rule receipt hash or ordering disagrees with the turn")
@@ -107,7 +107,7 @@ func TestTurnRuleReceiptFailureSendsNoUser(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t, "turn-simple")
 			h := f.bindTurn(t, t.Context(), "", ruleBundle("rules"))
-			_, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{RulesApplied: tc.receipt})
+			_, err := runWithBridge(h, t.Context(), turnInput, driver.TurnOptions{RulesApplied: tc.receipt})
 			checkTurnError(t, err, tc.want)
 			f.checkTurnReclaimed(t, h, 0, 0)
 			if len(f.eventsOf(t, "input:user")) != 0 {
@@ -123,7 +123,7 @@ func TestTurnHandoffRuleReceiptCancellationIsUnconfirmed(t *testing.T) {
 	handoff := newHandoff(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	_, err := h.RunTurn(ctx, turnInput, driver.TurnOptions{
+	_, err := runWithBridge(h, ctx, turnInput, driver.TurnOptions{
 		RulesApplied: func(string) error {
 			cancel()
 			return ctx.Err()
@@ -145,7 +145,7 @@ func TestTurnOpenProjectsReplyBeforeLateReplay(t *testing.T) {
 	f := newFixture(t, "turn-late-replay")
 	h := f.open(t)
 	var deltas []string
-	text, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{Emit: func(event driver.Event) {
+	text, err := runWithBridge(h, t.Context(), turnInput, driver.TurnOptions{Emit: func(event driver.Event) {
 		if event.Type == "delta" {
 			deltas = append(deltas, event.Text)
 		}
@@ -162,7 +162,7 @@ func TestTurnOpenProjectsReplyBeforeLateReplay(t *testing.T) {
 	hf := newFixture(t, "turn-late-replay")
 	hh := hf.open(t)
 	handoff := newHandoff(t)
-	_, err = hh.RunTurn(t.Context(), turnInput, driver.TurnOptions{
+	_, err = runWithBridge(hh, t.Context(), turnInput, driver.TurnOptions{
 		Handoff: &handoff, HandoffApplied: func(string) error {
 			t.Error("handoff receipt ran after assistant output preceded replay")
 			return nil
@@ -176,7 +176,7 @@ func TestTurnProjectionFiltersAndDeduplicates(t *testing.T) {
 	f := newFixture(t, "turn-projection")
 	h := f.open(t)
 	var events []driver.Event
-	text, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{Emit: func(event driver.Event) {
+	text, err := runWithBridge(h, t.Context(), turnInput, driver.TurnOptions{Emit: func(event driver.Event) {
 		events = append(events, event)
 	}})
 	if text != "流式补全，流式补全。" || err != nil {
@@ -207,7 +207,7 @@ func TestTurnProjectionDeduplicatesTextByBlockIndex(t *testing.T) {
 	h := f.open(t)
 	var events []driver.Event
 	var visible strings.Builder
-	text, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{Emit: func(event driver.Event) {
+	text, err := runWithBridge(h, t.Context(), turnInput, driver.TurnOptions{Emit: func(event driver.Event) {
 		events = append(events, event)
 		if event.Type == "delta" {
 			visible.WriteString(event.Text)
@@ -240,7 +240,7 @@ func TestTurnResumeDiscardsIdleResultsAndEmitsCurrentUsage(t *testing.T) {
 	writeTestFile(t, filepath.Join(f.workspace, "fixture-before_turn"), nil, 0o600)
 	f.waitEvent(t, "early_result_before_turn")
 	var usage []providerapi.Usage
-	text, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{
+	text, err := runWithBridge(h, t.Context(), turnInput, driver.TurnOptions{
 		RulesApplied: func(string) error {
 			writeTestFile(t, filepath.Join(f.workspace, "fixture-before_user"), nil, 0o600)
 			f.waitEvent(t, "early_result_before_user")
@@ -270,7 +270,7 @@ func TestTurnResumeDiscardsResultDuringUserWrite(t *testing.T) {
 	h := f.bindTurn(t, t.Context(), opened.Ref(), driver.RuleBundle{})
 	input := strings.Repeat("x", 768<<10)
 	var usage []providerapi.Usage
-	text, err := h.RunTurn(t.Context(), input, driver.TurnOptions{Emit: func(event driver.Event) {
+	text, err := runWithBridge(h, t.Context(), input, driver.TurnOptions{Emit: func(event driver.Event) {
 		if event.Type == "usage" {
 			usage = append(usage, *event.Usage)
 		}
@@ -310,7 +310,7 @@ func TestTurnRejectsUnsuccessfulResults(t *testing.T) {
 		t.Run(tc.mode, func(t *testing.T) {
 			f := newFixture(t, tc.mode)
 			h := f.open(t)
-			text, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{})
+			text, err := runWithBridge(h, t.Context(), turnInput, driver.TurnOptions{})
 			checkTurnError(t, err, tc.want)
 			if text != "收到" {
 				t.Errorf("partial text = %q, want only visible assistant text", text)
@@ -323,7 +323,7 @@ func TestTurnRejectsUnsuccessfulResults(t *testing.T) {
 func TestTurnClosesAfterResultAndEOF(t *testing.T) {
 	f := newFixture(t, "turn-result-exit")
 	h := f.open(t)
-	text, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{})
+	text, err := runWithBridge(h, t.Context(), turnInput, driver.TurnOptions{})
 	if text != "收到" || err != nil {
 		t.Fatalf("RunTurn = %q, %v", text, err)
 	}
@@ -408,7 +408,7 @@ func TestTurnRejectsInvalidHandoffBeforeWriting(t *testing.T) {
 			if mode == "missing receipt" {
 				opts.HandoffApplied = nil
 			}
-			_, err := h.RunTurn(t.Context(), turnInput, opts)
+			_, err := runWithBridge(h, t.Context(), turnInput, opts)
 			checkTurnError(t, err, driver.InvalidHandoff)
 			f.checkTurnReclaimed(t, h, 0, 0)
 			if len(f.eventsOf(t, "input:user")) != 0 {
@@ -423,7 +423,7 @@ func TestTurnHandoffRequiresMatchingReplay(t *testing.T) {
 		t.Run(suffix, func(t *testing.T) {
 			f := newFixture(t, "turn-handoff-"+suffix)
 			h, handoff := f.open(t), newHandoff(t)
-			text, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{
+			text, err := runWithBridge(h, t.Context(), turnInput, driver.TurnOptions{
 				Handoff: &handoff, HandoffApplied: func(string) error { t.Error("receipt ran before a matching replay"); return nil },
 				Emit: func(driver.Event) { t.Error("projected an unconfirmed handoff turn") },
 			})
@@ -444,7 +444,7 @@ func TestTurnHandoffReceiptFailureReclaims(t *testing.T) {
 	h, handoff := f.open(t), newHandoff(t)
 	commitErr := errors.New(wireSentinel)
 	calls := 0
-	_, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{
+	_, err := runWithBridge(h, t.Context(), turnInput, driver.TurnOptions{
 		Handoff: &handoff, HandoffApplied: func(string) error { calls++; return commitErr },
 	})
 	checkTurnError(t, err, commitErr)
@@ -502,7 +502,7 @@ func TestTurnSingleRunAndCancellationInterrupt(t *testing.T) {
 	result := runTurnAsync(h, t.Context(), turnInput, driver.TurnOptions{})
 	f.waitEvent(t, "input:user")
 	f.waitEvent(t, "descendant")
-	if _, err := h.RunTurn(t.Context(), "second user message", driver.TurnOptions{}); err == nil || !strings.Contains(err.Error(), "already ran a turn") {
+	if _, err := runWithBridge(h, t.Context(), "second user message", driver.TurnOptions{}); err == nil || !strings.Contains(err.Error(), "already ran a turn") {
 		t.Fatalf("second RunTurn: %v", err)
 	}
 	trigger := time.Now()
@@ -582,7 +582,7 @@ func TestTurnDeadlineInterrupts(t *testing.T) {
 	deadline := time.Now().Add(time.Second)
 	ctx, cancel := context.WithDeadline(t.Context(), deadline)
 	defer cancel()
-	_, err := h.RunTurn(ctx, turnInput, driver.TurnOptions{})
+	_, err := runWithBridge(h, ctx, turnInput, driver.TurnOptions{})
 	checkTurnError(t, err, context.DeadlineExceeded)
 	if time.Since(deadline) > teardownWait || len(f.eventsOf(t, "input:user")) != 1 {
 		t.Fatal("deadline did not bound cleanup of an active turn")
@@ -595,7 +595,7 @@ func TestTurnRejectsControlRequestWithoutApproval(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			f := newFixture(t, mode)
 			h := f.open(t)
-			_, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{
+			_, err := runWithBridge(h, t.Context(), turnInput, driver.TurnOptions{
 				Approve: func(context.Context, driver.ApprovalRequest) (driver.ApprovalDecision, error) {
 					t.Error("approval callback reached")
 					return driver.Allow, nil
@@ -618,7 +618,7 @@ func TestTurnRejectsControlRequestDuringRulesReceipt(t *testing.T) {
 	f := newFixture(t, "turn-control-before-user")
 	h := f.bindTurn(t, t.Context(), "", ruleBundle("handoff rules"))
 	handoff := newHandoff(t)
-	_, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{
+	_, err := runWithBridge(h, t.Context(), turnInput, driver.TurnOptions{
 		RulesApplied: func(string) error {
 			writeTestFile(t, filepath.Join(f.workspace, "fixture-control-request"), nil, 0o600)
 			select {
@@ -706,7 +706,7 @@ func (f fixture) checkTurnReclaimed(t *testing.T, h *Handle, interrupts, descend
 		case "input:control_request":
 			if event.RequestSubtype == "interrupt" {
 				interrupts--
-			} else if event.RequestSubtype != "initialize" {
+			} else if event.RequestSubtype != "initialize" && event.RequestSubtype != "list_permission_rules" {
 				t.Errorf("unexpected stdin control request: %+v", event)
 			}
 		case "descendant", "probe", "session":
@@ -756,10 +756,24 @@ type turnOutcome struct {
 	err  error
 }
 
+func runWithBridge(h *Handle, ctx context.Context, input string, opts driver.TurnOptions) (string, error) {
+	if opts.Approve == nil {
+		opts.Approve = func(context.Context, driver.ApprovalRequest) (driver.ApprovalDecision, error) {
+			return "", errors.New("unexpected fixture approval")
+		}
+	}
+	if opts.Ask == nil {
+		opts.Ask = func(context.Context, driver.Question) (string, error) {
+			return "", errors.New("unexpected fixture question")
+		}
+	}
+	return h.RunTurn(ctx, input, opts)
+}
+
 func runTurnAsync(h *Handle, ctx context.Context, input string, opts driver.TurnOptions) <-chan turnOutcome {
 	result := make(chan turnOutcome, 1)
 	go func() {
-		text, err := h.RunTurn(ctx, input, opts)
+		text, err := runWithBridge(h, ctx, input, opts)
 		result <- turnOutcome{text, err}
 	}()
 	return result
