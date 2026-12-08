@@ -45,6 +45,16 @@ func openCredentialPermissions(t *testing.T, path string) {
 	}
 }
 
+func setForeignCredentialOwner(t *testing.T, path string) {
+	t.Helper()
+	if os.Geteuid() != 0 {
+		t.Skip("changing the owner of a fixture credential requires root")
+	}
+	if err := os.Chown(path, 1, -1); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func entrySecurity(t *testing.T, path string) string {
 	t.Helper()
 	info, err := os.Lstat(path)

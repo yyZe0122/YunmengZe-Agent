@@ -38,6 +38,7 @@ func Prepare(instance providerconfig.OfficialInstance, configDir, workspace stri
 	}
 	var args, credentialFiles []string
 	var authVariable string
+	kimiCode := instance.ACPProfile() == providerconfig.KimiCodeACPProfile
 	switch instance.Driver() {
 	case providerconfig.CodexDriver:
 		authVariable = "CODEX_HOME"
@@ -47,7 +48,11 @@ func Prepare(instance providerconfig.OfficialInstance, configDir, workspace stri
 		authVariable = "CLAUDE_CONFIG_DIR"
 		credentialFiles = []string{".credentials.json", ".claude.json", "settings.json"}
 	case providerconfig.ACPDriver:
-		return Launch{}, launchError(instance, "driver", errors.New("ACP has no verified authentication directory mapping"))
+		if !kimiCode {
+			return Launch{}, launchError(instance, "acp_profile", errors.New("ACP has no verified authentication directory mapping"))
+		}
+		authVariable = "KIMI_CODE_HOME"
+		args = []string{"acp"}
 	default:
 		return Launch{}, launchError(instance, "driver", errors.New("official instance declaration is required"))
 	}
@@ -63,8 +68,6 @@ func Prepare(instance providerconfig.OfficialInstance, configDir, workspace stri
 	platform := filepath.Join(config, "platform")
 	version := filepath.Join(platform, "v2")
 	auth := filepath.Join(version, "auth")
-	driverDir := filepath.Join(auth, instance.Driver())
-	root := filepath.Join(driverDir, instance.ID())
 	if contains(dir, auth) || contains(auth, dir) {
 		return Launch{}, launchError(instance, "authentication directory", errors.New("overlaps the workspace"))
 	}
@@ -72,6 +75,18 @@ func Prepare(instance providerconfig.OfficialInstance, configDir, workspace stri
 	if err != nil {
 		return Launch{}, launchError(instance, "system directories", err)
 	}
+	blocked := append(system, dir, auth)
+	var path, executable string
+	if kimiCode {
+		path, executable, err = locateExecutable(instance.Executable(), blocked, checkKimiCodeExecutable)
+		if err != nil {
+			return Launch{}, launchError(instance, "executable", err)
+		}
+	}
+	driverDir := filepath.Join(auth, instance.Driver())
+	root := filepath.Join(driverDir, instance.ID())
+	// The identity check can follow an existing root redirect. Verify the
+	// pinned Kimi executable before inspecting that root.
 	if insideAny(system, root) {
 		return Launch{}, launchError(instance, "authentication directory", errors.New("inside a system desktop or temporary directory"))
 	}
@@ -79,10 +94,18 @@ func Prepare(instance providerconfig.OfficialInstance, configDir, workspace stri
 	if err != nil {
 		return Launch{}, launchError(instance, "authentication directory permissions", err)
 	}
+	if kimiCode {
+		if err := policy.checkKimiExternalConfig(dir); err != nil {
+			return Launch{}, launchError(instance, "acp_profile", err)
+		}
+	}
 	// The shared platform ancestors can predate official instances. The auth
 	// subtree starts below them and is private from that component onward.
 	dirs := []launchDirectory{{platform, false}, {version, false}, {auth, true}, {driverDir, true}, {root, true}}
 	env := []string{"HOME=" + root, "USERPROFILE=" + root, authVariable + "=" + root}
+	if kimiCode {
+		env = append(env, "KIMI_CODE_NO_AUTO_UPDATE=1")
+	}
 	for _, location := range []struct{ key, name string }{
 		{"XDG_CONFIG_HOME", "xdg-config"}, {"XDG_DATA_HOME", "xdg-data"}, {"XDG_CACHE_HOME", "xdg-cache"},
 		{"XDG_STATE_HOME", "xdg-state"}, {"XDG_RUNTIME_DIR", "xdg-runtime"},
@@ -126,10 +149,17 @@ func Prepare(instance providerconfig.OfficialInstance, configDir, workspace stri
 			return Launch{}, launchError(instance, "authentication entry "+name, err)
 		}
 	}
-	blocked := append(system, dir, auth)
-	path, executable, err := locateExecutable(instance.Executable(), blocked)
-	if err != nil {
-		return Launch{}, launchError(instance, "executable", err)
+	if kimiCode {
+		productDirs, err := policy.checkKimiAuthEntries(root)
+		if err != nil {
+			return Launch{}, launchError(instance, "authentication entry", err)
+		}
+		missing = append(missing, productDirs...)
+	} else {
+		path, executable, err = locateExecutable(instance.Executable(), blocked, nil)
+		if err != nil {
+			return Launch{}, launchError(instance, "executable", err)
+		}
 	}
 	for _, entry := range missing {
 		if err := policy.ensureDirectory(entry); err != nil {

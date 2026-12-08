@@ -480,6 +480,33 @@ func TestAuthenticationAndRPCFailuresAreRedacted(t *testing.T) {
 	}
 }
 
+func TestNamedProfileAuthenticationDiagnostic(t *testing.T) {
+	f := newFixture(t, scenario{Bind: "auth"})
+	writeJSON(t, filepath.Join(f.configDir, providerconfig.Filename), map[string]any{
+		"model": "work/" + testModel,
+		"provider": map[string]map[string]string{
+			"work": {"driver": ID, "executable": fixtureBinary, "acp_profile": "kimi-code"},
+		},
+	})
+	snapshot, err := providerconfig.LoadSnapshot(f.configDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.instance, err = snapshot.OfficialInstance(ID, "work"); err != nil {
+		t.Fatal(err)
+	}
+	h, err := f.backend().Open(t.Context(), f.spec(""))
+	requireFailure(t, h, err, ErrAuthRequired, "kimi-code-acp-login")
+	var diagnostic agentenv.ACPAuthDiagnostic
+	if !errors.As(err, &diagnostic) || diagnostic.Code != "auth_required" || diagnostic.InstanceID != "work" ||
+		diagnostic.Profile != "kimi-code" || diagnostic.Version != "2.9.1" || diagnostic.Guide != "kimi-code-acp-login" ||
+		strings.Contains(err.Error(), f.workspace) || strings.Contains(err.Error(), fixtureBinary) {
+		t.Fatalf("expected redacted named-profile authentication diagnostic, got %v", err)
+	}
+	f.requests(t, "initialize", "session/new")
+	f.checkExited(t)
+}
+
 func TestOpenChecksOpaqueSessionResult(t *testing.T) {
 	for _, tc := range []struct {
 		name, result, want string

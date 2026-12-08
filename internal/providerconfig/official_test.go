@@ -1,6 +1,7 @@
 package providerconfig
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -71,6 +72,97 @@ func TestOfficialConfigurationExample(t *testing.T) {
 	}
 	if _, err = snapshot.OfficialInstance(CodexDriver, "codex-work"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestACPProfileDeclaration(t *testing.T) {
+	const sentinel = "profile-secret-sentinel"
+	program, err := json.Marshal(filepath.Join(t.TempDir(), "kimi-code.exe"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const configPrefix = `{"model":"work/chat","provider":{"work":{`
+	const configSuffix = `}}}`
+	acp := `"driver":"acp","executable":` + string(program)
+	for _, test := range []struct{ name, fields, profile, wantError string }{
+		{"named", acp + `,"acp_profile":"kimi-code"`, KimiCodeACPProfile, ""},
+		{"omitted", acp, "", ""},
+		{"null", acp + `,"acp_profile":null`, "", "acp_profile"},
+		{"empty", acp + `,"acp_profile":""`, "", "acp_profile"},
+		{"blank", acp + `,"acp_profile":" \t "`, "", "acp_profile"},
+		{"padded", acp + `,"acp_profile":" kimi-code "`, "", "acp_profile"},
+		{"case", acp + `,"acp_profile":"Kimi-Code"`, "", "acp_profile"},
+		{"number", acp + `,"acp_profile":17`, "", "acp_profile"},
+		{"boolean", acp + `,"acp_profile":false`, "", "acp_profile"},
+		{"array", acp + `,"acp_profile":["` + sentinel + `"]`, "", "acp_profile"},
+		{"object", acp + `,"acp_profile":{"value":"` + sentinel + `"}`, "", "acp_profile"},
+		{"unknown", acp + `,"acp_profile":"` + sentinel + `"`, "", "acp_profile"},
+		{"duplicate", acp + `,"acp_profile":"kimi-code","\u0061cp_profile":"` + sentinel + `"`, "", `duplicate field "acp_profile"`},
+		{"codex", `"driver":"codex","executable":"codex","acp_profile":"kimi-code"`, "", "acp_profile"},
+		{"claude", `"driver":"claude","executable":"claude","acp_profile":null`, "", "acp_profile"},
+		{"http", `"options":{"baseURL":"https://example.invalid"},"acp_profile":"` + sentinel + `"`, "", "acp_profile"},
+		{"args", acp + `,"args":["` + sentinel + `"]`, "", "args"},
+		{"auth_dir", acp + `,"auth_dir":"` + sentinel + `"`, "", "auth_dir"},
+		{"env", acp + `,"env":{"KIMI_CODE_HOME":"` + sentinel + `"}`, "", "KIMI_CODE_HOME"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeOfficialConfig(t, dir, configPrefix+test.fields+configSuffix)
+			snapshot, err := LoadSnapshot(dir)
+			if test.wantError != "" {
+				if !errors.Is(err, ConfigError) || !strings.Contains(err.Error(), `provider["work"]`) ||
+					!strings.Contains(err.Error(), test.wantError) || strings.Contains(err.Error(), sentinel) ||
+					strings.Contains(err.Error(), "Kimi-Code") || strings.Contains(err.Error(), `"kimi-code"`) {
+					t.Fatalf("expected redacted config_error for %s, got %v", test.wantError, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			instance, err := snapshot.OfficialInstance(ACPDriver, "work")
+			if err != nil || instance.ACPProfile() != test.profile {
+				t.Fatalf("ACP profile = %q, error = %v", instance.ACPProfile(), err)
+			}
+		})
+	}
+}
+
+func TestACPProfileSchema(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "configs", "agent.schema.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	type instanceSchema struct {
+		AdditionalProperties *bool
+		Properties           map[string]struct{ Enum []string }
+		Required             []string
+		DependentSchemas     map[string]struct {
+			Properties map[string]struct{ Const string }
+		}
+	}
+	var schema struct {
+		Definitions struct {
+			Official instanceSchema `json:"officialInstance"`
+			HTTP     instanceSchema `json:"httpProvider"`
+		} `json:"$defs"`
+	}
+	if err := json.Unmarshal(raw, &schema); err != nil {
+		t.Fatal(err)
+	}
+	official := schema.Definitions.Official
+	allowed := official.Properties["acp_profile"].Enum
+	if len(allowed) != 1 || allowed[0] != KimiCodeACPProfile || official.DependentSchemas["acp_profile"].Properties["driver"].Const != ACPDriver {
+		t.Fatal("official schema must restrict the profile to kimi-code and ACP")
+	}
+	for _, required := range official.Required {
+		if required == "acp_profile" {
+			t.Fatal("profile must stay optional in declarations")
+		}
+	}
+	http := schema.Definitions.HTTP
+	if _, allowed := http.Properties["acp_profile"]; allowed || http.AdditionalProperties == nil || *http.AdditionalProperties {
+		t.Fatal("HTTP schema must reject acp_profile")
 	}
 }
 

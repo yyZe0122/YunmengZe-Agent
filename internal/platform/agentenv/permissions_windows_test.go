@@ -82,6 +82,22 @@ func openCredentialPermissions(t *testing.T, path string) {
 	setFixtureDACL(t, path, "D:P(A;;FA;;;"+user.String()+")(A;;FR;;;WD)")
 }
 
+func setForeignCredentialOwner(t *testing.T, path string) {
+	t.Helper()
+	owner, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = windows.SetNamedSecurityInfo(pathsecurity.Win32Path(path), windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION, owner, nil, nil, nil)
+	if errors.Is(err, windows.ERROR_INVALID_OWNER) || errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		t.Skip("the current Windows token cannot set the fixture owner to Administrators")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func setFixtureDACL(t *testing.T, path, sddl string) {
 	t.Helper()
 	sd, err := windows.SecurityDescriptorFromString(sddl)

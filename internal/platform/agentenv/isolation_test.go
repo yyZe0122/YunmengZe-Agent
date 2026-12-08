@@ -292,7 +292,7 @@ func TestPrepareEphemeralAndUnmappedACPHaveNoSideEffects(t *testing.T) {
 func requireRejectedLaunch(t *testing.T, configured providerconfig.OfficialInstance, config, workspace string, ephemeral bool, detail string) {
 	t.Helper()
 	launch, err := Prepare(configured, config, workspace, ephemeral)
-	if launch.Path != "" || launch.Dir != "" || launch.Env != nil || launch.ArgsPrefix != nil ||
+	if launch.Path != "" || launch.Dir != "" || launch.AuthDir != "" || launch.Env != nil || launch.ArgsPrefix != nil ||
 		!errors.Is(err, providerconfig.ConfigError) || !strings.Contains(err.Error(), detail) {
 		t.Fatalf("expected an empty launch and config_error for %s, got %v", detail, err)
 	}

@@ -57,6 +57,30 @@ func (p directoryPolicy) checkCredential(path string) error {
 	return checkPrivateACL(path)
 }
 
+func (p directoryPolicy) checkProductDirectory(path string) error {
+	return p.checkDirectory(path, true)
+}
+
+func (p directoryPolicy) checkOAuthLock(path string) error {
+	var stat unix.Stat_t
+	if err := unix.Lstat(path, &stat); err != nil {
+		return err
+	}
+	// Kimi creates an empty lock target and a .lock directory using the
+	// default mode. The private parent denies other users access to both.
+	if stat.Uid != p.uid || stat.Mode&0o022 != 0 {
+		return errors.New("expected a refresh lock owned and writable only by the effective UID")
+	}
+	if strings.HasSuffix(path, ".lock") {
+		if stat.Mode&unix.S_IFMT != unix.S_IFDIR {
+			return errors.New("expected a direct refresh lock directory")
+		}
+	} else if stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Nlink != 1 {
+		return errors.New("expected a regular refresh lock target without links")
+	}
+	return checkPrivateACL(path)
+}
+
 func appendSystemEnv(env []string) ([]string, error) { return env, nil }
 
 func checkProgramFile(_, path string, info os.FileInfo) ([]string, error) {

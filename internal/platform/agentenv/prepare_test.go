@@ -23,6 +23,7 @@ type probeReport struct {
 	Dir    string
 	Marker string
 	Prefix []string
+	Argv0  string
 }
 
 func TestMain(m *testing.M) {
@@ -39,6 +40,19 @@ func TestMain(m *testing.M) {
 			os.Exit(7)
 		}
 	}
+	if len(os.Args) == 2 && os.Args[1] == "acp" {
+		root := os.Getenv("KIMI_CODE_HOME")
+		base := filepath.Dir(filepath.Dir(exe))
+		if filepath.Dir(root) != filepath.Join(base, "cfg", "platform", "v2", "auth", "acp") {
+			fmt.Fprintln(os.Stderr, "probe received an unexpected Kimi Code authentication directory")
+			os.Exit(9)
+		}
+		if err := reportProbe(root, providerconfig.ACPDriver, os.Args[1:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(9)
+		}
+		os.Exit(0)
+	}
 	if at := slices.Index(os.Args, probeArgument); at >= 0 {
 		if err := reportProbe(os.Args[at+1], os.Args[at+2], os.Args[1:at]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -51,8 +65,11 @@ func TestMain(m *testing.M) {
 
 func reportProbe(root, kind string, args []string) error {
 	key, name := "CODEX_HOME", "auth.json"
-	if kind == providerconfig.ClaudeDriver {
+	switch kind {
+	case providerconfig.ClaudeDriver:
 		key, name = "CLAUDE_CONFIG_DIR", ".credentials.json"
+	case providerconfig.ACPDriver:
+		key, name = "KIMI_CODE_HOME", filepath.Join("credentials", "kimi-code.json")
 	}
 	// Only read the fixture after checking the discovery root. A regression
 	// must never cause the probe to open a real user's authentication file.
@@ -68,7 +85,7 @@ func reportProbe(root, kind string, args []string) error {
 	if err != nil {
 		return err
 	}
-	return json.NewEncoder(os.Stdout).Encode(probeReport{os.Environ(), dir, string(marker), args})
+	return json.NewEncoder(os.Stdout).Encode(probeReport{os.Environ(), dir, string(marker), args, os.Args[0]})
 }
 
 func TestPrepareKeepsConcurrentCodexInstancesIsolated(t *testing.T) {

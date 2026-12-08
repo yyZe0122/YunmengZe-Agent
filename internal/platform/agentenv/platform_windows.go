@@ -40,6 +40,14 @@ func (p directoryPolicy) createPrivateDirectory(path string) error {
 }
 
 func (p directoryPolicy) checkDirectory(path string, private bool) error {
+	return p.checkDirectoryDACL(path, private, false)
+}
+
+func (p directoryPolicy) checkProductDirectory(path string) error {
+	return p.checkDirectoryDACL(path, true, true)
+}
+
+func (p directoryPolicy) checkDirectoryDACL(path string, private, allowInherited bool) error {
 	access := uint32(windows.FILE_READ_ATTRIBUTES)
 	if private {
 		access |= windows.READ_CONTROL
@@ -63,18 +71,29 @@ func (p directoryPolicy) checkDirectory(path string, private bool) error {
 	if err != nil {
 		return err
 	}
-	if control&windows.SE_DACL_PROTECTED == 0 || dacl.AceCount != 1 {
-		return errors.New("directory requires a protected DACL granting access only to the current user SID")
+	if dacl.AceCount != 1 || (!allowInherited && control&windows.SE_DACL_PROTECTED == 0) {
+		return errors.New("directory requires a private DACL granting access only to the current user SID")
 	}
 	var ace *windows.ACCESS_ALLOWED_ACE
 	if err := windows.GetAce(dacl, 0, &ace); err != nil {
 		return err
 	}
-	if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE || ace.Header.AceFlags != windows.OBJECT_INHERIT_ACE|windows.CONTAINER_INHERIT_ACE ||
+	flags := ace.Header.AceFlags
+	if allowInherited {
+		flags &^= windows.INHERITED_ACE
+	}
+	if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE || flags != windows.OBJECT_INHERIT_ACE|windows.CONTAINER_INHERIT_ACE ||
 		ace.Mask != directoryAccess || !p.user.Equals((*windows.SID)(unsafe.Pointer(&ace.SidStart))) {
 		return errors.New("directory requires an inheritable full-access ACE for the current user SID")
 	}
 	return nil
+}
+
+func (p directoryPolicy) checkOAuthLock(path string) error {
+	if strings.HasSuffix(path, ".lock") {
+		return p.checkProductDirectory(path)
+	}
+	return p.checkCredential(path)
 }
 
 func (p directoryPolicy) checkCredential(path string) error {

@@ -17,7 +17,7 @@ type executableFile struct {
 	shebang []string
 }
 
-func locateExecutable(program string, blocked []string) (string, string, error) {
+func locateExecutable(program string, blocked []string, verifyNative func(string) error) (string, string, error) {
 	absolute := filepath.IsAbs(program)
 	var explicit executableFile
 	if absolute {
@@ -25,6 +25,14 @@ func locateExecutable(program string, blocked []string) (string, string, error) 
 		explicit, err = checkExecutable(program, blocked)
 		if err != nil {
 			return "", "", err
+		}
+		if verifyNative != nil {
+			if len(explicit.shebang) != 0 {
+				return "", "", errors.New("requires a native executable image")
+			}
+			if err := verifyNative(explicit.path); err != nil {
+				return "", "", err
+			}
 		}
 	} else if runtime.GOOS == "windows" {
 		program += ".exe"

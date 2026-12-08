@@ -118,6 +118,10 @@
       "additionalProperties": false,
       "properties": {
         "driver": {"enum": ["codex", "claude", "acp"]},
+        "acp_profile": {
+          "enum": ["kimi-code"],
+          "description": "A verified product profile for an ACP instance. Required to launch ACP."
+        },
         "executable": {
           "type": "string",
           "description": "An absolute local path, or the fixed bare name for Codex or Claude."
@@ -136,6 +140,9 @@
         }
       },
       "required": ["driver", "executable"],
+      "dependentSchemas": {
+        "acp_profile": {"properties": {"driver": {"const": "acp"}}}
+      },
       "anyOf": [
         {"properties": {"executable": {"$ref": "#/$defs/absoluteExecutable"}}},
         {"properties": {"driver": {"const": "codex"}, "executable": {"const": "codex"}}},

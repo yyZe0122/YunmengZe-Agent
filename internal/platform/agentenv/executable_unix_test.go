@@ -107,3 +107,13 @@ func writeExecutableFixture(t *testing.T, path, contents string) {
 		t.Fatal(err)
 	}
 }
+
+func TestPrepareKimiCodeRequiresNativeUnixExecutable(t *testing.T) {
+	f, interpreter := newKimiFixture(t)
+	program := filepath.Join(f.install, "script")
+	writeExecutableFixture(t, program, "#!"+interpreter+"\n")
+	setKimiFixtureDigest(t, program)
+	a, _ := kimiInstances(t, f, program)
+	requireRejectedLaunch(t, a, f.config, f.workspace, false, "requires a native executable image")
+	requireAbsent(t, filepath.Join(f.config, "platform"))
+}

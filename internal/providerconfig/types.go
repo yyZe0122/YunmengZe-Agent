@@ -94,6 +94,7 @@ type Provider struct {
 	Models     map[string]Model  `json:"models,omitempty"`
 	Driver     string            `json:"driver,omitempty"`
 	Executable string            `json:"executable,omitempty"`
+	ACPProfile string            `json:"acp_profile,omitempty"`
 	Env        map[string]string `json:"env,omitempty"`
 }
 

@@ -136,6 +136,11 @@ func (d Driver) bind(work context.Context, ref string, spec driver.TurnSpec) (_ 
 	defer func() {
 		if err != nil {
 			failure := fmt.Errorf("ACP instance %q %s: %w", d.instance.ID(), method, err)
+			if errors.Is(err, ErrAuthRequired) {
+				if diagnostic, ok := agentenv.ACPLoginDiagnostic(d.instance); ok {
+					failure = fmt.Errorf("%w: %w", ErrAuthRequired, diagnostic)
+				}
+			}
 			err = errors.Join(failure, t.reclaimAfter(startup, err))
 		}
 	}()

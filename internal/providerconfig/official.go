@@ -16,19 +16,22 @@ const (
 	CodexDriver  = "codex"
 	ClaudeDriver = "claude"
 	ACPDriver    = "acp"
+
+	KimiCodeACPProfile = "kimi-code"
 )
 
 var ConfigError = errors.New("config_error")
 
 // OfficialInstance is a validated declaration from the host configuration.
 type OfficialInstance struct {
-	id, driver, executable string
-	env                    map[string]string
+	id, driver, executable, acpProfile string
+	env                                map[string]string
 }
 
 func (i OfficialInstance) ID() string         { return i.id }
 func (i OfficialInstance) Driver() string     { return i.driver }
 func (i OfficialInstance) Executable() string { return i.executable }
+func (i OfficialInstance) ACPProfile() string { return i.acpProfile }
 func (i OfficialInstance) Locale(key string) (string, bool) {
 	value, ok := i.env[key]
 	return value, ok
@@ -40,7 +43,7 @@ func (s *Snapshot) OfficialInstance(driverID, id string) (OfficialInstance, erro
 	if !ok || configured.Driver == "" || configured.Driver != driverID {
 		return OfficialInstance{}, providerFieldError(id, "driver", "official instance is not configured for the requested driver")
 	}
-	return OfficialInstance{id: id, driver: driverID, executable: configured.Executable, env: maps.Clone(configured.Env)}, nil
+	return OfficialInstance{id: id, driver: driverID, executable: configured.Executable, acpProfile: configured.ACPProfile, env: maps.Clone(configured.Env)}, nil
 }
 
 type configuredProviders map[string]Provider
@@ -63,8 +66,9 @@ func (p *configuredProviders) UnmarshalJSON(raw []byte) error {
 		_, hasDriver := fields["driver"]
 		_, hasExecutable := fields["executable"]
 		_, hasEnv := fields["env"]
+		_, hasACPProfile := fields["acp_profile"]
 		var provider Provider
-		if hasDriver || hasExecutable || hasEnv {
+		if hasDriver || hasExecutable || hasEnv || hasACPProfile {
 			provider, err = decodeOfficial(id, entryPath, fields)
 		} else {
 			hasOptions := false
@@ -100,25 +104,36 @@ func (p *configuredProviders) UnmarshalJSON(raw []byte) error {
 
 func decodeOfficial(id, path string, fields map[string]json.RawMessage) (Provider, error) {
 	invalid := func(field, reason string) error { return providerFieldError(id, field, reason) }
+	driverID, _ := configString(fields["driver"])
+	var profile string
+	if raw, present := fields["acp_profile"]; present {
+		if driverID != ACPDriver {
+			return Provider{}, invalid("acp_profile", "requires driver acp")
+		}
+		var ok bool
+		profile, ok = configString(raw)
+		if !ok || profile != KimiCodeACPProfile {
+			return Provider{}, invalid("acp_profile", "requires a supported ACP profile")
+		}
+	}
 	if !driver.ValidRole(id) || reservedInstanceID(id) {
 		return Provider{}, fmt.Errorf("%w: %s: invalid official instance ID", ConfigError, path)
 	}
 	for key := range fields {
 		switch key {
-		case "driver", "executable", "env":
+		case "driver", "executable", "env", "acp_profile":
 		default:
 			return Provider{}, invalid(key, "unsupported field for an official instance")
 		}
 	}
-	driverID, ok := configString(fields["driver"])
-	if !ok || (driverID != CodexDriver && driverID != ClaudeDriver && driverID != ACPDriver) {
+	if driverID != CodexDriver && driverID != ClaudeDriver && driverID != ACPDriver {
 		return Provider{}, invalid("driver", "required string must be codex, claude or acp")
 	}
 	program, ok := configString(fields["executable"])
 	if !ok || !validOfficialExecutable(driverID, program) {
 		return Provider{}, invalid("executable", "requires an absolute path without '..' or the driver's supported bare name")
 	}
-	provider := Provider{Driver: driverID, Executable: program}
+	provider := Provider{Driver: driverID, Executable: program, ACPProfile: profile}
 	if raw, ok := fields["env"]; ok {
 		locale, err := configObject(raw, path+".env")
 		if err != nil {
