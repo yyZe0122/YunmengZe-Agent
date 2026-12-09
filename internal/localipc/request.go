@@ -22,6 +22,8 @@ const (
 	methodUnsubscribe = "unsubscribe"
 )
 
+const errInvalidWorkspace = CommandError("invalid_workspace")
+
 var tokenPattern = regexp.MustCompile("^[a-z][a-z0-9_.-]*$")
 
 // When encoding a Request, implemented methods require their corresponding
@@ -38,7 +40,7 @@ type Request struct {
 
 // For encoding, Result.Value accepts Empty, StatusResult, StartTurnResult,
 // SubscribeResult, TurnRulesResult, InteractionResult, PrepareHandoffResult,
-// TurnHandoffResult or non-nil pointers.
+// TurnHandoffResult, LatestRootResult or non-nil pointers.
 type Result struct {
 	RequestID string `json:"request_id"`
 	Value     any    `json:"value"`
@@ -69,6 +71,15 @@ type Empty struct{}
 type RunParams struct {
 	TreeID string `json:"tree_id"`
 	RunID  string `json:"run_id"`
+}
+
+type LatestRootParams struct {
+	Workspace string `json:"workspace"`
+}
+
+type LatestRootResult struct {
+	RootID  string `json:"root_id"`
+	Partial bool   `json:"partial,omitempty"`
 }
 
 type StartTurnParams struct {
@@ -142,6 +153,10 @@ type Host interface {
 	AnswerQuestion(QuestionParams) error
 }
 
+type latestRootHost interface {
+	LatestRootID(context.Context, LatestRootParams) (LatestRootResult, error)
+}
+
 // CommandError lets the host expose a stable wire code instead of generic
 // command_failed. It must consist of lowercase letters, digits, _, . or - and
 // start with a letter.
@@ -170,6 +185,10 @@ func decodeRequest(o object, deferGatedParams bool) (Frame, error) {
 	if !validRequestID(req.RequestID) {
 		return nil, errors.New("localipc: invalid request_id")
 	}
+	if deferGatedParams && req.Method == LatestRoot {
+		req.Params = raw
+		return req, nil
+	}
 	params, err := parseObject(raw)
 	if err != nil {
 		return nil, err
@@ -190,6 +209,8 @@ func decodeParams(method string, o object, raw json.RawMessage) (any, error) {
 	switch method {
 	case methodPing:
 		return Empty{}, o.decode(nil, nil)
+	case LatestRoot:
+		return decodeLatestRootParams(o)
 	case methodStatus, methodCancelRun, GetTurnHandoff:
 		var p RunParams
 		err := o.decode(map[string]any{"tree_id": &p.TreeID, "run_id": &p.RunID}, nil)
@@ -253,6 +274,17 @@ func decodeParams(method string, o object, raw json.RawMessage) (any, error) {
 	default:
 		return raw, nil
 	}
+}
+
+func decodeLatestRootParams(o object) (LatestRootParams, error) {
+	var p LatestRootParams
+	if err := o.decode(map[string]any{"workspace": (*unicodeText)(&p.Workspace)}, nil); err != nil {
+		return p, err
+	}
+	if p.Workspace == "" {
+		return p, errInvalidWorkspace
+	}
+	return p, nil
 }
 
 func decodeTurnRulesParams(o object) (TurnRulesParams, error) {
@@ -329,6 +361,13 @@ func decodeResult(o object) (Frame, error) {
 		var status StatusResult
 		err = value.decode(map[string]any{"state": &status.State}, nil)
 		result.Value = status
+	case value["root_id"] != nil:
+		var latest LatestRootResult
+		err = value.decode(map[string]any{"root_id": &latest.RootID}, map[string]any{"partial": &latest.Partial})
+		if err == nil && (latest.RootID == "" && latest.Partial || latest.RootID != "" && !hexIDPattern.MatchString(latest.RootID)) {
+			err = errors.New("localipc: invalid latest_root result")
+		}
+		result.Value = latest
 	case value["tree_id"] != nil:
 		var started StartTurnResult
 		err = value.decode(map[string]any{"tree_id": &started.TreeID, "run_id": &started.RunID}, nil)

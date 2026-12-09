@@ -167,6 +167,67 @@ func (l *TreeLog) OpenReplay(ctx context.Context, treeID string, afterSeq int64)
 	return l.replayFile(ctx, treeID, afterSeq)
 }
 
+// LatestTreeID selects the matching tree with the latest committed event.
+// matchFirst reports an error when a first event's payload cannot be trusted.
+// Partial reports that at least one corrupt tree could not be ruled out.
+func (l *TreeLog) LatestTreeID(ctx context.Context, matchFirst func(TreeEvent) (bool, error)) (id string, partial bool, err error) {
+	if err := ioContextErr(ctx); err != nil {
+		return "", false, err
+	}
+	var best latestTree
+	if l.dir == "" {
+		err = l.latestMemory(ctx, matchFirst, &best)
+	} else {
+		err = l.latestFile(ctx, matchFirst, &best)
+	}
+	if err := ioContextErr(ctx); err != nil {
+		return "", false, err
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if best.id == "" && best.corrupt != nil {
+		return "", false, best.corrupt
+	}
+	return best.id, best.corrupt != nil, nil
+}
+
+type latestTree struct {
+	id      string
+	at      time.Time
+	corrupt error
+}
+
+func (best *latestTree) consider(id, stamp string, err error) error {
+	if err != nil {
+		if !errors.Is(err, ErrTreeCorrupt) {
+			return err
+		}
+		if best.corrupt == nil {
+			best.corrupt = err
+		}
+		return nil
+	}
+	if stamp != "" {
+		at, _ := time.Parse(time.RFC3339Nano, stamp) // Already validated by decodeTreeEvent.
+		if best.id == "" || at.After(best.at) || at.Equal(best.at) && id < best.id {
+			best.id, best.at = id, at
+		}
+	}
+	return nil
+}
+
+func matchTreeFirst(id string, line []byte, matchFirst func(TreeEvent) (bool, error)) (event TreeEvent, matched bool, err error) {
+	event, err = decodeTreeEvent(line, 1)
+	if err == nil {
+		matched, err = matchFirst(event)
+	}
+	if err != nil {
+		err = treeCorrupt(id, 0, err)
+	}
+	return event, matched, err
+}
+
 // TreeReplay is a cursor over a fixed committed boundary. Close releases the
 // file handle of a persistent snapshot.
 type TreeReplay struct {

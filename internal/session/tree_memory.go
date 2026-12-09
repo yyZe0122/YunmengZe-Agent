@@ -91,3 +91,32 @@ func (l *TreeLog) replayMemory(ctx context.Context, id string, after int64) (*Tr
 	}
 	return &TreeReplay{id: id, head: tree.head, lines: tree.lines, after: after}, nil
 }
+
+func (l *TreeLog) latestMemory(ctx context.Context, matchFirst func(TreeEvent) (bool, error), best *latestTree) error {
+	var scanErr error
+	l.memory.Range(func(key, value any) bool {
+		id, tree := key.(string), value.(*memoryTree)
+		if err := lockMemoryTree(ctx, tree, l.lockTimeout); err != nil {
+			scanErr = err
+			return false
+		}
+		head := tree.head
+		first, last := tree.lines[0], tree.lines[head.Seq-1]
+		<-tree.sem
+
+		event, matched, err := matchTreeFirst(id, first, matchFirst)
+		var at string
+		if err == nil && matched {
+			if head.Seq > 1 {
+				event, err = decodeTreeEvent(last, head.Seq)
+				if err != nil {
+					err = treeCorrupt(id, head.End-int64(len(last)), err)
+				}
+			}
+			at = event.At
+		}
+		scanErr = best.consider(id, at, err)
+		return scanErr == nil
+	})
+	return scanErr
+}

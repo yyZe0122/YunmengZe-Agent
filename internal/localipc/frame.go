@@ -188,6 +188,8 @@ func checkRequestParams(method string, params any) error {
 	switch method {
 	case methodPing:
 		return checkTypedRequestParams(params, func(Empty) error { return nil })
+	case LatestRoot:
+		return checkTypedRequestParams(params, func(p LatestRootParams) error { return checkFrameStrings(p.Workspace) })
 	case methodStatus, methodCancelRun, GetTurnHandoff:
 		return checkTypedRequestParams(params, func(p RunParams) error {
 			return checkFrameStrings(p.TreeID, p.RunID)
@@ -289,6 +291,12 @@ func checkResultValue(value any) error {
 	case StartTurnResult:
 		return checkFrameStrings(v.TreeID, v.RunID)
 	case *StartTurnResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case LatestRootResult:
+		return checkFrameStrings(v.RootID)
+	case *LatestRootResult:
 		if v != nil {
 			return checkResultValue(*v)
 		}

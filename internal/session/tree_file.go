@@ -2,6 +2,7 @@ package session
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -227,6 +228,84 @@ func (l *TreeLog) replayFile(ctx context.Context, id string, after int64) (*Tree
 		return nil, err
 	}
 	return &TreeReplay{id: id, file: file, head: head, offset: offset, after: after}, nil
+}
+
+func (l *TreeLog) latestFile(ctx context.Context, matchFirst func(TreeEvent) (bool, error), best *latestTree) error {
+	root, err := os.Open(l.dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
+	const batchSize = 64
+	for {
+		if err := ioContextErr(ctx); err != nil {
+			return err
+		}
+		entries, err := root.ReadDir(batchSize)
+		if err != nil && err != io.EOF {
+			return err
+		}
+		for _, entry := range entries {
+			id := entry.Name()
+			if !entry.IsDir() || !treeIDPattern.MatchString(id) {
+				continue
+			}
+			at, err := l.latestFileTime(ctx, id, matchFirst)
+			if err := best.consider(id, at, err); err != nil {
+				return err
+			}
+		}
+		if err == io.EOF {
+			return nil
+		}
+	}
+}
+
+func (l *TreeLog) latestFileTime(ctx context.Context, id string, matchFirst func(TreeEvent) (bool, error)) (string, error) {
+	file, head, err := l.openTreeSnapshot(ctx, filepath.Join(l.dir, id), id)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	line, err := readTreeLine(newTreeLineReader(file, 0, head.End))
+	if err != nil {
+		return "", treeCorrupt(id, 0, err)
+	}
+	first, matched, err := matchTreeFirst(id, line, matchFirst)
+	if err != nil || !matched {
+		return "", err
+	}
+	firstEnd := int64(len(line))
+	if head.Seq == 1 {
+		if firstEnd != head.End {
+			return "", treeCorrupt(id, firstEnd, errors.New("single event does not end at committed offset"))
+		}
+		return first.At, nil
+	}
+	if firstEnd >= head.End {
+		return "", treeCorrupt(id, firstEnd, errors.New("missing committed last event"))
+	}
+
+	// Read at most one full line and its preceding LF, without crossing the
+	// committed end or mistaking the final LF for the previous delimiter.
+	start := max(firstEnd-1, head.End-(treeMaxLineBytes+1))
+	window := make([]byte, head.End-start)
+	if _, err := file.ReadAt(window, start); err != nil {
+		return "", treeCorrupt(id, start, err)
+	}
+	previous := bytes.LastIndexByte(window[:len(window)-1], '\n')
+	if previous < 0 {
+		return "", treeCorrupt(id, start, errors.New("no LF before the committed last event within the line limit"))
+	}
+	last, err := decodeTreeEvent(window[previous+1:], head.Seq)
+	if err != nil {
+		return "", treeCorrupt(id, start+int64(previous)+1, err)
+	}
+	return last.At, nil
 }
 
 func (l *TreeLog) openTreeSnapshot(ctx context.Context, dir, id string) (*os.File, treeHead, error) {

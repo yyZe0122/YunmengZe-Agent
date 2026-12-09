@@ -763,7 +763,12 @@ func writeTreeTestPath(t *testing.T, path string, data []byte) {
 
 func seedTreeWireFiles(t *testing.T, log *TreeLog, lines ...[]byte) (string, int64) {
 	t.Helper()
-	dir := filepath.Join(log.dir, testTreeID)
+	return seedTreeWireFilesForID(t, log, testTreeID, lines...)
+}
+
+func seedTreeWireFilesForID(t *testing.T, log *TreeLog, id string, lines ...[]byte) (string, int64) {
+	t.Helper()
+	dir := filepath.Join(log.dir, id)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}

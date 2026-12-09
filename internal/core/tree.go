@@ -65,6 +65,7 @@ type treeLog interface {
 	AppendEvent(context.Context, string, int64, string, json.RawMessage) (session.TreeEvent, error)
 	ConfirmEvent(context.Context, string, session.TreeEvent) (session.TreeEvent, error)
 	OpenReplay(context.Context, string, int64) (*session.TreeReplay, error)
+	LatestTreeID(context.Context, func(session.TreeEvent) (bool, error)) (string, bool, error)
 }
 
 type turnTree struct {
@@ -132,6 +133,11 @@ type startRecord struct {
 	WorktreeVersion    int               `json:"worktree_version,omitempty"`
 	InteractionVersion int               `json:"interaction_version,omitempty"`
 	ACPProfile         *acpProfileRecord `json:"acp_profile,omitempty"`
+}
+
+func (r startRecord) validIdentity() bool {
+	return idPattern.MatchString(r.RunID) && idPattern.MatchString(r.InstanceID) &&
+		r.Workspace != "" && utf8.ValidString(r.Workspace) && r.WorkspaceID != "" && utf8.ValidString(r.WorkspaceID)
 }
 
 type outputRecord struct {
@@ -601,9 +607,7 @@ func (s *treeState) project(seq int64, record any, drivers map[string]registered
 	view.Seq = seq
 	switch row := record.(type) {
 	case startRecord:
-		if s.active != "" || s.runs[row.RunID] != "" || !idPattern.MatchString(row.RunID) ||
-			!idPattern.MatchString(row.InstanceID) || !utf8.ValidString(row.Workspace) || row.Workspace == "" ||
-			row.WorkspaceID == "" || !utf8.ValidString(row.WorkspaceID) ||
+		if s.active != "" || s.runs[row.RunID] != "" || !row.validIdentity() ||
 			(s.workspace != "" && (row.Workspace != s.workspace || row.WorkspaceID != s.workspaceID)) {
 			return bad, errors.New("invalid run start")
 		}

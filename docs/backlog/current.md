@@ -18,9 +18,13 @@ M4.2 接入 Claude Code 官方本机 CLI，支持隔离启动、会话续接、�
 
 M4.3 接入本机 ACP v1 根轮，支持 Kimi Code CLI `2.9.1` 的隔离启动、模型与权限模式核验、空规则会话续接、单次审批和冷重放。[ACP 官方本机实例驱动](../wiki/architecture.md#acp-官方本机实例驱动) · [Kimi Code 实例配置](../wiki/configuration.md#kimi-code-acp-实例)
 
+M1.9 通过本机 IPC 1.6 提供按工作区查询最近活跃 v2 根线程的只读接口 `latest_root`。[最近根查询](../wiki/architecture.md#最近根查询)
+
 | 范围 | 待实现 |
 | --- | --- |
 | Core 客户端接入 | 将 CLI、TUI 与桌面端接入本机线协议，支持按需启动 Core、订阅并接管活动轮次，通过已实现的 [IPC 1.4 人工交互能力](../wiki/architecture.md#本机-ipc-线协议) 查看和应答待项。 |
+| CLI 最近根续接（M1.4） | 通过 `latest_root` 为 `--continue` 选择当前工作区的 v2 根线程。 |
+| TUI 最近根查询（M3.5） | 将 `latest_root` 接入 TUI 的 Core 会话入口。 |
 | ACP 交接（M4.3H） | 接入 ACP 根轮双向交接，包括转出、转入、同实例换模与跨实例切换。 |
 | ACP 宿主子任务 MCP（M4.3T） | 接入 ACP 宿主子任务 MCP，核验任务派发及 ACP 子节点准入。 |
 | Windows 桌面端 | 用 Tauri 2 提供桌面薄壳，通过本机 IPC 查看活动轮次并应答人工待项。桌面端与 TUI 可接管同一轮次。 |

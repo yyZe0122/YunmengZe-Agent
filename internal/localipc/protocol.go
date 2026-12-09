@@ -1,6 +1,8 @@
 package localipc
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -11,11 +13,12 @@ import (
 
 const (
 	ProtocolMajor     = 1
-	ProtocolMinor     = 5
+	ProtocolMinor     = 6
 	TurnSelection     = "turn_selection"
 	TurnRules         = "turn_rules"
 	TurnDeadline      = "turn_deadline"
 	HumanInteractions = "human_interactions"
+	LatestRoot        = "latest_root"
 	frameTimeout      = 5 * time.Second
 	maxControlReplies = 32
 )
@@ -53,6 +56,10 @@ func (h HelloAck) supportsHumanInteractions() bool {
 
 func (h HelloAck) supportsTurnHandoff() bool {
 	return h.Minor >= 5 && slices.Contains(h.Capabilities, TurnHandoff)
+}
+
+func (h HelloAck) supportsLatestRoot() bool {
+	return h.Minor >= 6 && slices.Contains(h.Capabilities, LatestRoot)
 }
 
 func (Hello) frameKind() string    { return "hello" }
@@ -145,6 +152,7 @@ type Server struct {
 	rules        turnRulesHost
 	interactions interactionHost
 	handoffs     handoffHost
+	latestRoot   latestRootHost
 	now          func() time.Time
 
 	writeMu sync.Mutex
@@ -175,6 +183,10 @@ func NewServer(instanceID string, capabilities []string, host Host) (*Server, er
 	if slices.Contains(capabilities, TurnHandoff) && !hasHandoffs {
 		return nil, errors.New("localipc: turn_handoff requires a handoff query host")
 	}
+	latestRoot, hasLatestRoot := host.(latestRootHost)
+	if slices.Contains(capabilities, LatestRoot) && !hasLatestRoot {
+		return nil, errors.New("localipc: latest_root requires a root query host")
+	}
 	// The host's advertised set must fit even when the peer offers all of it.
 	if _, err := EncodeFrame(HelloAck{
 		Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: capabilities, InstanceID: instanceID,
@@ -182,7 +194,8 @@ func NewServer(instanceID string, capabilities []string, host Host) (*Server, er
 		return nil, err
 	}
 	return &Server{
-		instanceID: instanceID, capabilities: capabilities, host: host, rules: rules, interactions: interactions, handoffs: handoffs, now: time.Now,
+		instanceID: instanceID, capabilities: capabilities, host: host, rules: rules, interactions: interactions,
+		handoffs: handoffs, latestRoot: latestRoot, now: time.Now,
 		writes: make(map[string]*receipt),
 	}, nil
 }
@@ -239,6 +252,7 @@ func (s *Server) Serve(conn net.Conn) error {
 	c := &serverConn{
 		server: s, wire: wire, selection: ack.supportsTurnSelection(), rules: ack.supportsTurnRules(),
 		deadline: ack.supportsTurnDeadline(), interactions: ack.supportsHumanInteractions(), handoff: ack.supportsTurnHandoff(),
+		latestRoot:    ack.supportsLatestRoot(),
 		subscriptions: make(map[string]*tree), requests: make(map[string]localReceipt),
 		wake: make(chan struct{}, 1), done: make(chan struct{}),
 	}
@@ -267,7 +281,7 @@ func (s *Server) handshake(wire frameConn) (HelloAck, error) {
 		ack.Capabilities = slices.DeleteFunc(ack.Capabilities, func(name string) bool {
 			return name == TurnSelection && ack.Minor < 1 || name == TurnRules && ack.Minor < 2 ||
 				name == TurnDeadline && ack.Minor < 3 || name == HumanInteractions && ack.Minor < 4 ||
-				name == TurnHandoff && ack.Minor < 5
+				name == TurnHandoff && ack.Minor < 5 || name == LatestRoot && ack.Minor < 6
 		})
 		return ack, wire.write(fixedFrame(ack), deadline)
 	}
@@ -301,6 +315,7 @@ type serverConn struct {
 	deadline     bool
 	interactions bool
 	handoff      bool
+	latestRoot   bool
 
 	// Only the reader changes the connection's subscription and request maps.
 	subscriptions map[string]*tree
@@ -393,6 +408,26 @@ func (c *serverConn) dispatch(req Request) error {
 		c.reply(fixedFrame(Result{RequestID: req.RequestID, Value: Empty{}}))
 	case methodStatus:
 		c.readCommand(req.RequestID, func() (any, error) { return c.server.host.Status(req.Params.(RunParams)) })
+	case LatestRoot:
+		if !c.latestRoot {
+			c.reply(errorReply(req.RequestID, "unsupported_command"))
+			return nil
+		}
+		o, err := parseObject(req.Params.(json.RawMessage))
+		if err != nil {
+			return err
+		}
+		params, err := decodeLatestRootParams(o)
+		if err == errInvalidWorkspace {
+			c.reply(errorReply(req.RequestID, string(errInvalidWorkspace)))
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		c.readCommand(req.RequestID, func() (any, error) {
+			return c.server.latestRoot.LatestRootID(context.Background(), params)
+		})
 	case TurnRules:
 		if !c.rules {
 			c.reply(errorReply(req.RequestID, "unsupported_command"))
@@ -709,6 +744,9 @@ func (c *Client) Negotiated() HelloAck {
 }
 
 func (c *Client) Send(id, method string, params any) error {
+	if method == LatestRoot && !c.ack.supportsLatestRoot() {
+		return Error{RequestID: id, Code: "unsupported_command"}
+	}
 	if method == TurnRules && !c.ack.supportsTurnRules() {
 		return Error{RequestID: id, Code: "unsupported_command"}
 	}
@@ -740,6 +778,11 @@ func (c *Client) Send(id, method string, params any) error {
 		return err
 	}
 	return nil
+}
+
+// LatestRoot sends a read-only query. Read returns its result or command error.
+func (c *Client) LatestRoot(id string, params LatestRootParams) error {
+	return c.Send(id, LatestRoot, params)
 }
 
 func (c *Client) Subscribe(id, treeID string, afterSeq int64) (*Cursor, error) {

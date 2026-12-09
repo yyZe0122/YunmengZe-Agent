@@ -172,7 +172,9 @@ TUI 要求输入和输出都连接到终端。脚本调用使用 `starscode run`
 
 内部 `session.History` 只读访问 v1 会话，首次续写旧根会话时在校验过的日志末端建立唯一的 v2 分支。`session.TreeLog` 支持在磁盘或内存中按预期序号追加 v2 事件，并提供快照分页。CLI 和 TUI 仍使用 v1 Store。[会话存储](docs/wiki/database.md#v1-历史与续写分支)
 
-本机 IPC 1.5 支持有界 JSON 帧、版本协商、幂等命令以及可恢复的树订阅。协商 `turn_deadline` 后可用可选的 `start_turn.timeout_ms`（1–86400000 毫秒）设置服务端墙钟截止。`turn_rules` 支持分页查询已提交的规则摘要和投递状态。[本机 IPC 线协议](docs/wiki/architecture.md#本机-ipc-线协议)
+本机 IPC 1.6 支持有界 JSON 帧、版本协商、幂等命令以及可恢复的树订阅。协商 `turn_deadline` 后可用可选的 `start_turn.timeout_ms`（1–86400000 毫秒）设置服务端墙钟截止。`turn_rules` 支持分页查询已提交的规则摘要和投递状态。[本机 IPC 线协议](docs/wiki/architecture.md#本机-ipc-线协议)
+
+协商 `latest_root` 后，可按工作区绝对路径查询最近活跃的 v2 根线程。Core 按每棵匹配树末条已提交事件的时间选根，查询只读日志边界，无需打开后端会话。[最近根查询](docs/wiki/architecture.md#最近根查询)
 
 协商 `turn_handoff` 和 `turn_selection` 的 Core 客户端可在同一棵任务树的空闲根轮边界切换 Native、Codex 或 Claude 后端。用 `prepare_handoff` 预览草稿或准备编辑后的正文，在下一次 `start_turn.handoff` 中确认，并用 `get_turn_handoff` 查询投递状态。目标打开新的后端会话，`handoff.applied` 提交后根绑定才切换。Core 在树日志中只记录交接元数据及 SHA-256 散列。[根轮交接与后端切换](docs/wiki/architecture.md#根轮交接与后端切换)
 

@@ -55,6 +55,14 @@ Linux 和 macOS 使用 `flock`，Windows 使用 `LockFileEx`。同一会话的�
 
 `OpenReplay` 从指定序号之后读取，允许游标从 0 至快照的提交序号。每次 `Next` 可请求 1 至 64 条，单页读取最多 16 MiB。后续追加只在更新的快照中可见。取消后保留原游标。内存后端同样校验事件并按预期序号提交，持有自己的载荷副本，打开和分页均为进程内操作。源码见[树事件日志](../../internal/session/tree_log.go)和[磁盘存储](../../internal/session/tree_file.go)。
 
+### 最近树查询
+
+Core 只将首条事件为 `run.started` 的 v2 树纳入最近根查询。它按续接使用的实际目录身份匹配工作区，符号链接和目录别名可指向同一工作区。原址重建和搬迁后另一路径均与原记录失配。最新根按末条已提交事件的 UTC 时间选出，同一瞬间取字典序较小的树 ID。子任务和交接的提交也能推进所属树的活动时间。[工作区匹配](../../internal/core/latest_root.go) · [IPC 查询](architecture.md#最近根查询)
+
+磁盘后端分批枚举正式树目录，按树在现有共享锁下取得提交标记和只读日志句柄，然后释放锁。查询先校验首行，再从提交偏移前最多读取 256 KiB 加一个分隔字节定位匹配树的末行。单行树复用首行并核对提交偏移，偏移之后的尾部不参与。内存后端按树在同一提交边界取得首末行引用，释放锁后解码。两种后端扫描时都只保留当前最佳树，同一轮查询内各树的快照独立取得。[查询选优](../../internal/session/tree_log.go) · [磁盘读取](../../internal/session/tree_file.go) · [内存读取](../../internal/session/tree_memory.go)
+
+缺失或空的树根目录正常返回无匹配。正式树缺文件、提交标记失效或用到的首末行损坏时，查询继续寻找健康匹配并按 IPC 约定报告损坏。查询全程只读。`OpenReplay` 和追加仍校验完整提交前缀。[提交与回放](../../internal/session/tree_file.go)
+
 Core 在根节点的 `run.started` 和子任务的 `driver.event`（`event.type` 为 `task_start`）载荷中写入非敏感 `selection`。它记录 `driver`、`provider`、`model`（完整引用）、`role`、`requested_mode`、`effective_mode`、`effective_permission`（数值掩码）和 `backend_ref`（续接标识）。[选择记录](../../internal/driver/selection.go)
 
 Codex 与 Claude 的宿主 `tree_id` 和子节点 `task_id` 由 Core 分配，`backend_ref` 分别保存独立的官方线程或会话 UUID。新建官方子节点的 `task.admitted` 中 `backend_ref` 为空字符串，随后用 `task_start` 确认实际 UUID 并将子调用投影为 `running`。续接沿用已提交的实例、模型、UUID 和工具权限，官方实例保存模型上下文。冷重放从树日志恢复绑定、用量、规则状态和终态，官方后端身份按 `(driver, provider, backend_ref)` 确定。[官方绑定](../../internal/core/tree_handoff.go) · [子节点起始校验](../../internal/core/tree_scheduler.go) · [冷重放](../../internal/core/tree.go)
