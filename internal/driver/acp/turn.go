@@ -85,12 +85,13 @@ func (h *Handle) serve() {
 }
 
 func (h *Handle) idleMessage(m rpcMessage, checkModel bool) error {
-	if m.method != "" && m.id != nil {
-		return h.transport.reject(m.id)
+	if m.method != "" && (m.id != nil || m.method == permissionMethod) {
+		return h.transport.reject(m)
 	}
 	update, err := checkUpdateSession(m, h.ref)
 	if err == nil && checkModel {
-		err = h.checkModelUpdate(update)
+		h.notePrePromptTool(update, true)
+		err = h.checkSelectionUpdate(update)
 	}
 	return err
 }
@@ -100,12 +101,12 @@ func (h *Handle) localCancellation(ctx context.Context) error {
 	var first driver.Cancellation
 	for _, work := range []context.Context{ctx, t.work, t.closing} {
 		if err := contextError(work); err != nil {
-			at := cleanupStart(work, err)
-			if errors.Is(context.Cause(work), driver.TaskBudgetExceeded) {
-				err = driver.TaskBudgetExceeded
+			signal := driver.Cancellation{At: cleanupStart(work, err), Cause: err}
+			if cause := context.Cause(work); cause != nil && !errors.As(cause, &signal) {
+				signal.Cause = cause
 			}
-			if first.At.IsZero() || at.Before(first.At) {
-				first = driver.Cancellation{At: at, Cause: err}
+			if first.Cause == nil || signal.At.Before(first.At) {
+				first = signal
 			}
 		}
 	}
@@ -127,25 +128,46 @@ func (h *Handle) runTurn(req turnRequest) (string, error) {
 
 	if err := h.preparePrompt(ctx, req); err != nil {
 		cancel()
-		if cause := h.localCancellation(req.ctx); cause != nil && errors.Is(err, context.Canceled) {
+		if cause := h.localCancellation(req.ctx); cause != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 			err = cause
 		}
 		return "", errors.Join(err, t.reclaimAfter(req.ctx, err))
 	}
 
-	out := startOutput(req.opts.Emit)
-	turn := turnProjection{tools: make(map[string]toolProjection), out: out}
+	turn := promptTurn{
+		turnProjection: turnProjection{
+			tools: make(map[string]toolProjection), out: startOutput(req.opts.Emit),
+			workspace: h.workspace, kimi: h.kimi, priorTools: h.priorTools, idleTurns: h.idleTurns,
+		},
+		rpcIDs: t.rpcIDs, toolIDs: make(map[string]*permissionRequest),
+	}
 	id := t.requestID()
 	written, end := h.writePrompt(ctx, id, req.input, &turn)
-	if cause := h.localCancellation(req.ctx); cause != nil {
-		end.err, end.localCancel = cause, true
+	worker, stopWorker := context.WithCancelCause(ctx)
+	defer stopWorker(nil)
+	if stop := h.promptCancellation(req.ctx, end.buffered); stop.terminal() {
+		end.err, end.localCancel = stop.err, stop.localCancel
 	} else if end.err == nil {
-		end = h.receivePrompt(ctx, req.ctx, id, &turn, end)
+		jobs, answers := h.approvalWorker(worker, req.opts.Approve)
+		end = h.receivePrompt(ctx, req.ctx, id, &turn, end.buffered, jobs, answers)
 	}
+	if end.err != nil {
+		at := cleanupStart(req.ctx, end.err)
+		t.budget.start(at)
+		if !end.localCancel && (len(turn.pending) != 0 || errors.Is(end.err, ErrInterrupted)) && req.opts.Tasks.Cancel != nil {
+			// Core records the original cause before its synchronous approval
+			// callback can observe the worker cancellation.
+			req.opts.Tasks.Cancel(driver.Cancellation{At: at, Cause: end.err})
+		}
+	}
+	stopWorker(end.err)
 	return h.finishPrompt(ctx, req.ctx, id, written, &turn, end)
 }
 
 func (h *Handle) preparePrompt(ctx context.Context, req turnRequest) error {
+	if req.opts.Approve == nil {
+		return driver.ApprovalUnavailable
+	}
 	if err := h.localCancellation(req.ctx); err != nil {
 		return err
 	}
@@ -169,6 +191,9 @@ func (h *Handle) preparePrompt(ctx context.Context, req turnRequest) error {
 	}
 	if err := h.drainIdle(ctx); err != nil {
 		return err
+	}
+	if h.kimi && !h.modeConfirmed {
+		return errPermissionMode
 	}
 	if h.rules.Text != "" {
 		if err := h.commitRules(ctx, req); err != nil {
@@ -242,6 +267,7 @@ type promptParams struct {
 
 type promptEnd struct {
 	stopped, localCancel bool
+	unsafeWrite          bool
 	err                  error
 	rejectID             json.RawMessage
 	buffered             []rpcMessage
@@ -249,20 +275,44 @@ type promptEnd struct {
 
 func (end promptEnd) terminal() bool { return end.stopped || end.err != nil }
 
-func (h *Handle) writePrompt(ctx context.Context, id int64, input string, turn *turnProjection) (bool, promptEnd) {
+func (h *Handle) promptCancellation(work context.Context, buffered []rpcMessage) promptEnd {
+	cause := h.localCancellation(work)
+	if cause == nil {
+		return promptEnd{}
+	}
+	t := h.transport
+	select {
+	case <-t.failed:
+		if t.readFailure.At.Before(cleanupStart(work, cause)) {
+			return promptEnd{err: t.readFailure}
+		}
+	default:
+	}
+	return promptEnd{err: cause, localCancel: true, buffered: buffered}
+}
+
+func (end promptEnd) withPending(turn *promptTurn) promptEnd {
+	if end.stopped && end.err == nil && len(turn.pending) != 0 {
+		end.err = errUnresolved
+	}
+	return end
+}
+
+func (h *Handle) writePrompt(ctx context.Context, id int64, input string, turn *promptTurn) (bool, promptEnd) {
 	ctx, abort := context.WithCancel(ctx)
 	defer abort()
 	var end promptEnd
 	var confirmed bool
 	var pendingFault error
 	var faultTimeout *time.Timer
+	bufferedBytes := 0
 	request := rpcRequest{Version: rpcVersion, ID: id, Method: "session/prompt", Params: promptParams{
 		SessionID: h.ref, Prompt: [1]textBlock{{Type: "text", Text: input}},
 	}}
 	written, err := h.transport.write(ctx, request, func(m rpcMessage) {
 		if m.window != id {
 			if m.method != "" {
-				end = h.promptFrame(m, id, turn)
+				end = h.promptFrame(m, id, turn, nil)
 				if end.err != nil {
 					abort()
 				}
@@ -271,7 +321,8 @@ func (h *Handle) writePrompt(ctx context.Context, id int64, input string, turn *
 		}
 		// The delimiter is in flight. Retain candidate frames in wire order
 		// without letting them reach Emit before delivery is confirmed.
-		if len(end.buffered) == eventQueueSize {
+		bufferedBytes += len(m.id) + len(m.method) + len(m.params) + len(m.result)
+		if len(end.buffered) == maxPendingApprovals || bufferedBytes > maxStagedOutput {
 			end.err = errEventBacklog
 			abort()
 			return
@@ -285,7 +336,7 @@ func (h *Handle) writePrompt(ctx context.Context, id int64, input string, turn *
 			return
 		}
 		if pendingFault == nil {
-			if m.method != "" && m.id != nil {
+			if m.method != "" && m.id != nil && m.method != permissionMethod {
 				pendingFault = errClientRequest
 			} else {
 				_, pendingFault = checkUpdateSession(m, h.ref)
@@ -312,63 +363,148 @@ func (h *Handle) writePrompt(ctx context.Context, id int64, input string, turn *
 	return written || confirmed, end
 }
 
-func cancelledPrompt(cause error, m rpcMessage, buffered []rpcMessage, received bool) promptEnd {
-	if len(buffered) == 0 && received {
-		buffered = []rpcMessage{m}
-	}
-	return promptEnd{err: cause, localCancel: true, buffered: buffered}
-}
-
-func (h *Handle) receivePrompt(ctx, work context.Context, id int64, turn *turnProjection, prior promptEnd) promptEnd {
+func (h *Handle) receivePrompt(ctx, work context.Context, id int64, turn *promptTurn, buffered []rpcMessage,
+	jobs chan<- driver.ApprovalRequest, answers <-chan approvalAnswer) promptEnd {
 	t := h.transport
-	buffered := prior.buffered
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	var answer *approvalAnswer
 	for {
-		var m rpcMessage
-		var err error
-		if len(buffered) > 0 {
-			m = buffered[0]
-		} else {
-			m, err = t.next(ctx)
-		}
-		if !prior.localCancel {
-			if cause := h.localCancellation(work); cause != nil {
-				return cancelledPrompt(cause, m, buffered, err == nil)
-			}
-		}
-		if err != nil {
-			return promptEnd{err: err}
-		}
-		end := h.promptFrame(m, id, turn)
-		if end.terminal() {
-			if !prior.localCancel && m.method == "" {
-				if cause := h.localCancellation(work); cause != nil {
-					return cancelledPrompt(cause, m, buffered, true)
-				}
-			}
-			if len(buffered) > 0 {
-				end.buffered = buffered[1:]
-			}
+		if end := h.promptCancellation(work, buffered); end.terminal() {
 			return end
 		}
-		if len(buffered) > 0 {
+		by, expired := turn.evidenceDeadline()
+		if expired.terminal() {
+			expired.buffered = buffered
+			return expired
+		}
+		if len(buffered) == 0 {
+			// Give frames already available, especially tool terminal updates,
+			// precedence over opening a ledger item or delivering a decision.
+			if m, ok := t.poll(ctx); ok {
+				buffered = append(buffered, m)
+			}
+		}
+		if len(buffered) != 0 {
+			if end := h.promptCancellation(work, buffered); end.terminal() {
+				return end
+			}
+			m := buffered[0]
+			buffered[0] = rpcMessage{}
 			buffered = buffered[1:]
+			if end := h.promptFrame(m, id, turn, nil); end.terminal() {
+				end.buffered = buffered
+				return end.withPending(turn)
+			}
+			continue
+		}
+
+		var dispatch chan<- driver.ApprovalRequest
+		var request driver.ApprovalRequest
+		var evidenceTimeout <-chan time.Time
+		var outputIdle, rootExited <-chan struct{}
+		if !by.IsZero() {
+			left := time.Until(by)
+			if timer == nil {
+				timer = time.NewTimer(left)
+			} else {
+				timer.Reset(left)
+			}
+			evidenceTimeout = timer.C
+		}
+		if len(turn.pending) != 0 {
+			if err := t.checkLive(ctx); err != nil {
+				if end := h.promptCancellation(work, nil); end.terminal() {
+					return end
+				}
+				return promptEnd{err: err}
+			}
+			rootExited = t.process.Done()
+			job := turn.pending[0]
+			var ready bool
+			var err error
+			if request, ready, err = turn.approval(job); err != nil {
+				return permissionFault(job.id, err)
+			}
+			switch {
+			case answer != nil:
+				end := h.deliverApproval(ctx, work, id, turn, *answer)
+				if end.terminal() {
+					return end
+				}
+				answer = nil
+				continue
+			case turn.staging || !ready:
+			case turn.out.pending.Load() != 0:
+				outputIdle = turn.out.idle
+			default:
+				dispatch = jobs
+			}
+		}
+		select {
+		case m := <-t.incoming:
+			buffered = append(buffered, m)
+		case <-ctx.Done():
+		case <-t.failed:
+			if end := h.promptCancellation(work, nil); end.terminal() {
+				return end
+			}
+			return promptEnd{err: t.readFailure}
+		case <-rootExited:
+			return promptEnd{err: errProcessExit}
+		case dispatch <- request:
+			turn.pending[0].presented = request
+			turn.staging = true
+		case decided := <-answers:
+			answer = &decided
+		case <-evidenceTimeout:
+		case <-outputIdle:
 		}
 	}
 }
 
-func (h *Handle) promptFrame(m rpcMessage, id int64, turn *turnProjection) promptEnd {
+func (h *Handle) promptFrame(m rpcMessage, id int64, turn *promptTurn, settling *permissionRequest) promptEnd {
 	switch {
-	case m.method != "" && m.id != nil:
+	case m.method != "" && (m.id != nil || m.method == permissionMethod):
+		if !turn.rpcIDs.claim(m) {
+			return permissionFault(nil, errPermission)
+		}
+		if m.method == permissionMethod {
+			return turn.enqueue(m, h.ref, m.window == id)
+		}
 		return promptEnd{err: errClientRequest, rejectID: m.id}
 	case m.method == "session/update":
 		update, err := checkUpdateSession(m, h.ref)
 		if err == nil {
-			err = h.checkModelUpdate(update)
+			err = h.checkSelectionUpdate(update)
 		}
-		if err == nil && m.window == id {
-			err = turn.update(update)
+		if err != nil {
+			return promptEnd{err: err}
 		}
-		return promptEnd{err: err}
+		if m.window != id {
+			h.notePrePromptTool(update, true)
+			return promptEnd{}
+		}
+		if err := turn.update(update); err != nil {
+			return promptEnd{err: err}
+		}
+		if job := turn.toolIDs[toolUpdateID(update)]; job != nil && job != settling {
+			if !job.by.IsZero() && !time.Now().Before(job.by) {
+				return permissionFault(job.id, errPermission)
+			}
+			if req, ready, err := turn.approval(job); err != nil {
+				return permissionFault(job.id, err)
+			} else if job.presented.Summary != "" && (!ready || req != job.presented) {
+				return permissionFault(job.id, errPermission)
+			} else if ready {
+				job.by = time.Time{}
+			}
+		}
+		return promptEnd{}
 	case m.method == "" && m.numberID == id:
 		return promptResponse(m)
 	default:
@@ -386,7 +522,7 @@ func promptResponse(m rpcMessage) promptEnd {
 	case "end_turn":
 		return promptEnd{stopped: true}
 	case "cancelled":
-		return promptEnd{stopped: true, err: context.Canceled}
+		return promptEnd{stopped: true, err: ErrInterrupted}
 	case "max_tokens", "max_turn_requests", "refusal":
 		return promptEnd{stopped: true, err: errors.New("ACP prompt stopped: " + reason)}
 	default:
@@ -394,7 +530,7 @@ func promptResponse(m rpcMessage) promptEnd {
 	}
 }
 
-func (h *Handle) finishPrompt(ctx, work context.Context, id int64, written bool, turn *turnProjection, end promptEnd) (string, error) {
+func (h *Handle) finishPrompt(ctx, work context.Context, id int64, written bool, turn *promptTurn, end promptEnd) (string, error) {
 	t := h.transport
 	firstErr := end.err
 	if !end.stopped && !end.localCancel {
@@ -408,9 +544,13 @@ func (h *Handle) finishPrompt(ctx, work context.Context, id int64, written bool,
 		protocolCtx, cancel = t.budget.protocolContext()
 		defer cancel()
 	}
-	if written && end.localCancel {
-		end.stopped = h.cancelAndDrain(protocolCtx, work, id, turn, end)
-	} else if written && !end.stopped {
+	if written && !end.unsafeWrite && end.localCancel {
+		var drainErr error
+		end.stopped, drainErr = h.cancelAndDrain(protocolCtx, id, turn, end)
+		if drainErr != nil {
+			firstErr = errors.Join(firstErr, drainErr)
+		}
+	} else if written && !end.unsafeWrite && !end.stopped {
 		peerStopped := false
 		discard := func(m rpcMessage) {
 			if m.method == "" && m.numberID == id && promptResponse(m).stopped {
@@ -474,38 +614,64 @@ func (h *Handle) finishPrompt(ctx, work context.Context, id int64, written bool,
 	return text, nil
 }
 
-func (h *Handle) cancelAndDrain(ctx, work context.Context, id int64, turn *turnProjection, end promptEnd) bool {
-	var tail promptEnd
+func (h *Handle) cancelAndDrain(ctx context.Context, id int64, turn *promptTurn, end promptEnd) (bool, error) {
+	t := h.transport
+	stopped := end.stopped
+	var fault error
+	if len(turn.pending) != 0 || turn.staging {
+		turn.out.seal()
+	}
 	receive := func(m rpcMessage) {
-		if !tail.terminal() {
-			tail = h.promptFrame(m, id, turn)
-			if tail.err != nil && !tail.stopped {
+		switch {
+		case m.method == permissionMethod && m.window == id:
+			if fault == nil {
+				fault = turn.receiveCancelled(m, h.ref)
+			}
+			turn.out.seal()
+		case m.method == "" && m.numberID == id:
+			stopped = stopped || promptResponse(m).stopped
+		case !stopped && fault == nil && len(turn.pending) == 0 && !turn.staging:
+			if end := h.promptFrame(m, id, turn, nil); end.err != nil {
+				fault = end.err
 				turn.out.seal()
 			}
-		} else if !tail.stopped && m.method == "" && m.numberID == id && promptResponse(m).stopped {
-			tail.stopped = true
 		}
 	}
 	for _, m := range end.buffered {
 		receive(m)
 	}
-	end.buffered = nil
-	if !tail.terminal() {
-		if m, ok := h.transport.poll(ctx); ok {
-			receive(m)
+	if m, ok := t.poll(ctx); ok {
+		receive(m)
+	}
+	if !stopped && !h.sendCancel(ctx, receive) {
+		return stopped, fault
+	}
+	for {
+		for len(turn.pending) != 0 {
+			job := turn.pending[0]
+			if !sendCancelledPermission(ctx, t, job.id, receive) {
+				return stopped, fault
+			}
+			turn.pending[0] = nil
+			turn.pending = turn.pending[1:]
 		}
-	}
-	written := !tail.stopped && h.sendCancel(ctx, receive)
-	if written && !tail.terminal() {
-		tail = h.receivePrompt(ctx, work, id, turn, end)
-	}
-	if !tail.stopped {
-		turn.out.seal()
-		if written && tail.rejectID != nil {
-			_, _ = h.transport.replyError(ctx, tail.rejectID, func(rpcMessage) {})
+		if stopped || fault != nil {
+			return stopped, fault
 		}
+		m, err := t.next(ctx)
+		if err != nil {
+			turn.out.seal()
+			return stopped, fault
+		}
+		receive(m)
 	}
-	return tail.stopped
+}
+
+func sendCancelledPermission(ctx context.Context, t *transport, id json.RawMessage, receive func(rpcMessage)) bool {
+	ctx, cancel := context.WithTimeout(ctx, replyWait)
+	defer cancel()
+	written, _ := t.write(ctx, permissionResult(id, ""), receive)
+	return written
 }
 
 func (h *Handle) sendCancel(ctx context.Context, receive func(rpcMessage)) bool {

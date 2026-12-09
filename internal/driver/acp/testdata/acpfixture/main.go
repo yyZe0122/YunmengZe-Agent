@@ -26,6 +26,8 @@ type scenario struct {
 	CallbackID       json.RawMessage
 	EarlyRef         string
 	HistoryModel     json.RawMessage
+	HistoryUpdates   []json.RawMessage
+	BindingUpdates   []json.RawMessage
 	IdleUpdates      []json.RawMessage
 	Setter           string
 	SetNotice        json.RawMessage
@@ -34,6 +36,7 @@ type scenario struct {
 	Updates, Tail    []json.RawMessage
 	AfterTurn        []json.RawMessage
 	PromptResult     json.RawMessage
+	PermissionSteps  []permissionStep
 }
 
 type message struct {
@@ -243,6 +246,9 @@ func run() error {
 			return err
 		}
 	}
+	if err := sendUpdates(params.SessionID, f.HistoryUpdates); err != nil {
+		return err
+	}
 	if f.EarlyRef != "" {
 		if err := update(f.EarlyRef, object{"sessionUpdate": "available_commands_update", "availableCommands": []object{}}); err != nil {
 			return err
@@ -264,6 +270,9 @@ func run() error {
 		if err := f.applyRules(bind); err != nil {
 			return err
 		}
+	}
+	if err := sendUpdates(params.SessionID, f.BindingUpdates); err != nil {
+		return err
 	}
 	if err := result(bind.ID, res); err != nil {
 		return err

@@ -43,6 +43,7 @@ type transport struct {
 	// The binder and Handle.serve run on the same receiver goroutine.
 	incoming     chan rpcMessage
 	usedIDs      map[int64]struct{}
+	rpcIDs       inboundRPCIDs
 	promptWindow atomic.Int64
 	failed       chan struct{} // publishes readFailure
 	readFailure  driver.Cancellation
@@ -89,6 +90,7 @@ func newTransport(work context.Context, p *proctree.InteractiveProcess) *transpo
 	t := &transport{
 		process: p, work: work, closing: closing, closeNow: closeNow,
 		incoming: make(chan rpcMessage), usedIDs: make(map[int64]struct{}),
+		rpcIDs: make(inboundRPCIDs),
 		failed: make(chan struct{}), stopping: make(chan struct{}), cleaned: make(chan struct{}),
 		budget: cleanupBudget{Context: context.Background()},
 	}
@@ -192,8 +194,8 @@ func (t *transport) call(ctx context.Context, method string, params any, checkUp
 			return nil, err
 		}
 		switch {
-		case m.method != "" && m.id != nil:
-			return nil, t.reject(m.id)
+		case m.method != "" && (m.id != nil || m.method == permissionMethod):
+			return nil, t.reject(m)
 		case m.method != "":
 			if err := checkUpdate(m); err != nil {
 				return nil, err
@@ -214,12 +216,15 @@ func (t *transport) call(ctx context.Context, method string, params any, checkUp
 	}
 }
 
-func (t *transport) reject(id json.RawMessage) error {
+func (t *transport) reject(m rpcMessage) error {
 	failure := driver.Cancellation{At: time.Now(), Cause: errClientRequest}
 	t.budget.start(failure.At)
+	if !t.rpcIDs.claim(m) {
+		return failure
+	}
 	ctx, cancel := t.budget.protocolContext()
 	defer cancel()
-	_, err := t.replyError(ctx, id, func(rpcMessage) {})
+	_, err := t.replyError(ctx, m.id, func(rpcMessage) {})
 	if err != nil {
 		failure.Cause = errors.Join(errClientRequest, err)
 	}
@@ -238,44 +243,57 @@ func (t *transport) send(ctx context.Context, frame any) (bool, error) {
 	return t.write(ctx, frame, nil)
 }
 
-// An unconfirmed write cannot be followed by any other frame. Control writes
-// keep receiving while in flight: a peer can fill stdout before reading stdin.
 func (t *transport) write(ctx context.Context, frame any, receive func(rpcMessage)) (bool, error) {
-	if err := t.checkLive(ctx); err != nil {
-		return false, err
-	}
-	done := make(chan error, 1)
-	go func() {
-		var data bytes.Buffer
-		enc := json.NewEncoder(&data)
-		enc.SetEscapeHTML(false)
-		if err := enc.Encode(frame); err != nil {
-			done <- errStdin
-			return
+	return t.writeWhile(ctx, receive, func() error {
+		wire, err := encodeFrame(frame)
+		if err != nil {
+			return err
 		}
-		if err := contextError(ctx); err != nil {
-			done <- err
-			return
+		if err := t.checkLive(ctx); err != nil {
+			return err
 		}
-		wire := data.Bytes()
 		if request, ok := frame.(rpcRequest); ok && request.Method == "session/prompt" {
 			// A peer can speak while reading the body. A complete ACP frame only
 			// becomes available to it once it can read the final newline.
 			body, delimiter := wire[:len(wire)-1], wire[len(wire)-1:]
 			if err := t.writeStdin(body); err != nil {
-				done <- err
-				return
+				return err
 			}
 			if err := t.checkLive(ctx); err != nil {
-				done <- err
-				return
+				return err
 			}
 			// Tag possible prompt frames before the last byte reaches the pipe.
 			// The receiver holds them until delivery is confirmed.
 			t.promptWindow.Store(request.ID)
 			wire = delimiter
 		}
-		done <- t.writeStdin(wire)
+		return t.writeStdin(wire)
+	})
+}
+
+func encodeFrame(frame any) ([]byte, error) {
+	var data bytes.Buffer
+	enc := json.NewEncoder(&data)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(frame); err != nil {
+		return nil, errStdin
+	}
+	return data.Bytes(), nil
+}
+
+// An unconfirmed write cannot be followed by any other frame. Control writes
+// keep receiving while in flight: a peer can fill stdout before reading stdin.
+func (t *transport) writeWhile(ctx context.Context, receive func(rpcMessage), write func() error) (bool, error) {
+	if err := t.checkLive(ctx); err != nil {
+		return false, err
+	}
+	done := make(chan error, 1)
+	go func() {
+		if err := t.checkLive(ctx); err != nil {
+			done <- err
+			return
+		}
+		done <- write()
 	}()
 	var incoming <-chan rpcMessage
 	if receive != nil {

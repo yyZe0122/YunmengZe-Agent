@@ -46,13 +46,14 @@ type rpcRejection struct {
 }
 
 type rpcMessage struct {
-	method   string
-	id       json.RawMessage
-	numberID int64
-	params   json.RawMessage
-	result   json.RawMessage
-	code     *int64
-	window   int64
+	method    string
+	id        json.RawMessage
+	numberID  int64
+	params    json.RawMessage
+	result    json.RawMessage
+	code      *int64
+	window    int64
+	badParams bool
 }
 
 func decodeMessage(line []byte) (rpcMessage, bool) {
@@ -65,12 +66,17 @@ func decodeMessage(line []byte) (rpcMessage, bool) {
 	if !ok || version != rpcVersion {
 		return m, false
 	}
+	m.method, _ = readString(fields["method"])
 	// decodeObject checked the envelope. Check object keys throughout its values.
-	for _, value := range fields {
+	for key, value := range fields {
 		if hasToken(value, '{') || hasToken(value, '[') {
 			dec := json.NewDecoder(bytes.NewReader(value))
 			dec.UseNumber()
 			if !uniqueJSONKeys(dec) {
+				if key == "params" && m.method == permissionMethod {
+					m.badParams = true
+					continue
+				}
 				return m, false
 			}
 		}
@@ -86,8 +92,7 @@ func decodeMessage(line []byte) (rpcMessage, bool) {
 	m.params, m.result = fields["params"], fields["result"]
 	failure := fields["error"]
 	if method := fields["method"]; method != nil {
-		m.method, ok = readString(method)
-		return m, ok && m.method != "" && m.result == nil && failure == nil
+		return m, m.method != "" && m.result == nil && failure == nil
 	}
 	if m.id == nil || m.params != nil || (m.result == nil) == (failure == nil) {
 		return m, false
@@ -183,7 +188,7 @@ func readString(raw json.RawMessage) (string, bool) {
 
 func readSessionID(raw json.RawMessage) (string, bool) {
 	id, ok := readString(raw)
-	return id, ok && validSessionID(id)
+	return id, ok && ValidSessionID(id)
 }
 
 func pairedSurrogates(raw []byte) bool {

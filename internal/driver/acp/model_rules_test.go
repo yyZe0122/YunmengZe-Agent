@@ -47,6 +47,24 @@ func flatOptions(current string) json.RawMessage {
 	return asJSON([]any{selector(current, []any{option(otherModel, "Other"), option(testModel, "Target")})})
 }
 
+func kimiModeOptions(model, id, category, current string) json.RawMessage {
+	mode := map[string]any{
+		"id": id, "name": "Mode", "type": "select", "currentValue": current,
+		"options": []any{option("default", "Default"), option("auto", "Auto"), option("yolo", "YOLO")},
+	}
+	if category != "" {
+		mode["category"] = category
+	}
+	return asJSON([]any{selector(model, []any{option(otherModel, "Other"), option(testModel, "Target")}), mode})
+}
+
+func kimiModeState(current string) map[string]any {
+	return map[string]any{
+		"currentModeId":  current,
+		"availableModes": []map[string]string{{"id": "default", "name": "Default"}, {"id": "auto", "name": "Auto"}},
+	}
+}
+
 func bindingResult(ref string, options json.RawMessage) json.RawMessage {
 	result := map[string]any{}
 	if ref != "" {
@@ -60,6 +78,113 @@ func bindingResult(ref string, options json.RawMessage) json.RawMessage {
 
 func turnScenario(mode string) scenario {
 	return scenario{Turn: mode, SessionResult: bindingResult(opaqueRef, flatOptions(testModel))}
+}
+
+func TestKimiRejectsNonDefaultPermissionModeAtBinding(t *testing.T) {
+	for _, tc := range []struct {
+		name, method string
+		modes        map[string]any
+		options      json.RawMessage
+	}{
+		{"new mode state", "session/new", kimiModeState("auto"), flatOptions(testModel)},
+		{"resume mode category", "session/resume", nil, kimiModeOptions(testModel, "permissions", "mode", "yolo")},
+		{"load mode ID", "session/load", nil, kimiModeOptions(testModel, "mode", "", "auto")},
+		{"conflicting mode representations", "session/new", kimiModeState("default"), kimiModeOptions(testModel, "mode", "mode", "yolo")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := turnScenario("script")
+			ref := opaqueRef
+			result := map[string]any{"configOptions": tc.options}
+			if tc.method == "session/new" {
+				ref = ""
+				result["sessionId"] = opaqueRef
+			}
+			if tc.method == "session/load" {
+				s.InitializeResult = json.RawMessage(loadOnly)
+			}
+			if tc.modes != nil {
+				result["modes"] = tc.modes
+			}
+			s.SessionResult = asJSON(result)
+			f := namedKimi(t, newFixture(t, s))
+			d := f.backend().WithVerifiedRuleFreeRef(ref)
+			var h driver.Handle
+			var err error
+			if ref == "" {
+				h, err = d.Open(t.Context(), f.spec(ref))
+			} else {
+				h, err = d.Resume(t.Context(), ref, f.spec(ref))
+			}
+			requireFailure(t, h, err, errPermissionMode, tc.method)
+			f.requests(t, "initialize", tc.method)
+		})
+	}
+}
+
+func TestKimiRequiresDefaultModeBeforePrompt(t *testing.T) {
+	t.Run("missing mode evidence", func(t *testing.T) {
+		f := namedKimi(t, newFixture(t, turnScenario("script")))
+		h := f.open(t, t.Context())
+		text, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{Approve: unexpectedFixtureApproval})
+		assertTurnError(t, text, err, errPermissionMode)
+		requireTreeClose(t, h)
+		f.requests(t, "initialize", "session/new")
+	})
+	t.Run("binding mode notification preserved", func(t *testing.T) {
+		s := turnScenario("script")
+		s.BindingUpdates = []json.RawMessage{asJSON(map[string]any{
+			"sessionUpdate": "current_mode_update",
+			"currentModeId": kimiDefaultMode,
+		})}
+		f := namedKimi(t, newFixture(t, s))
+		h := f.open(t, t.Context())
+		if _, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{Approve: unexpectedFixtureApproval}); err != nil {
+			t.Fatal(err)
+		}
+		requireTreeClose(t, h)
+		f.requests(t, "initialize", "session/new", "session/prompt")
+	})
+}
+
+func TestKimiChecksPermissionModeThroughModelSetter(t *testing.T) {
+	options := func(model, mode string) json.RawMessage {
+		if mode == "" {
+			return flatOptions(model)
+		}
+		return kimiModeOptions(model, "mode", "mode", mode)
+	}
+	for _, tc := range []struct {
+		name, binding, final, notice string
+		valid                        bool
+	}{
+		{name: "default retained", binding: "default", final: "default", notice: "default", valid: true},
+		{name: "setter response confirms mode", final: "default", valid: true},
+		{name: "setter notification confirms mode", notice: "default", valid: true},
+		{name: "model-only update preserves mode", binding: "default", valid: true},
+		{name: "setter response drift", binding: "default", final: "yolo", notice: "default"},
+		{name: "setter notification drift", binding: "default", final: "default", notice: "auto"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := turnScenario("script")
+			s.SessionResult = bindingResult(opaqueRef, options(otherModel, tc.binding))
+			s.SetResult = bindingResult("", options(testModel, tc.final))
+			s.SetNotice = options(testModel, tc.notice)
+			f := namedKimi(t, newFixture(t, s))
+			h := f.open(t, t.Context())
+			text, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{Approve: unexpectedFixtureApproval})
+			methods := []string{"initialize", "session/new", "session/set_config_option"}
+			if tc.valid {
+				if err != nil {
+					t.Fatal(err)
+				}
+				methods = append(methods, "session/prompt")
+			} else {
+				assertTurnError(t, text, err, errPermissionMode)
+			}
+			requireTreeClose(t, h)
+			f.requests(t, methods...)
+		})
+	}
 }
 
 func TestModelSelectorAndSetterEvidence(t *testing.T) {
@@ -91,7 +216,7 @@ func TestModelSelectorAndSetterEvidence(t *testing.T) {
 			s.Updates = []json.RawMessage{messageChunk("agent_message_chunk", "OK")}
 			f := newFixture(t, s)
 			h := f.open(t, t.Context())
-			text, err := h.RunTurn(t.Context(), "question", driver.TurnOptions{})
+			text, err := h.RunTurn(t.Context(), "question", driver.TurnOptions{Approve: unexpectedFixtureApproval})
 			methods := []string{"initialize", "session/new"}
 			if tc.set {
 				methods = append(methods, "session/set_config_option")
@@ -251,7 +376,7 @@ func TestEarlyNewSessionUpdateOwnership(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = h.RunTurn(t.Context(), "input", driver.TurnOptions{Emit: func(driver.Event) { t.Error("projected the early notification") }})
+			_, err = h.RunTurn(t.Context(), "input", driver.TurnOptions{Approve: unexpectedFixtureApproval, Emit: func(driver.Event) { t.Error("projected the early notification") }})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -309,7 +434,7 @@ func testRuleSequence(t *testing.T, load bool) {
 		spec := f.spec(ref)
 		spec.Rules = rulesBundle(rule)
 		h := bindTestTurn(t, d, spec)
-		opts := driver.TurnOptions{}
+		opts := driver.TurnOptions{Approve: unexpectedFixtureApproval}
 		receipts := 0
 		opts.RulesApplied = func(hash string) error {
 			receipts++
@@ -382,6 +507,9 @@ func TestRuleDeliveryFailClosed(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := turnScenario("script")
 			s.InitializeResult, s.Rules = json.RawMessage(tc.init), tc.mode
+			if tc.kimi {
+				s.SessionResult = bindingResult(opaqueRef, kimiModeOptions(testModel, "mode", "mode", kimiDefaultMode))
+			}
 			f := newFixture(t, s)
 			if tc.kimi {
 				f = namedKimi(t, f)
@@ -393,7 +521,7 @@ func TestRuleDeliveryFailClosed(t *testing.T) {
 				spec := f.spec("")
 				spec.Rules = rulesBundle("A")
 				h := bindTestTurn(t, d, spec)
-				if _, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{RulesApplied: func(string) error { return nil }}); err != nil {
+				if _, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{Approve: unexpectedFixtureApproval, RulesApplied: func(string) error { return nil }}); err != nil {
 					t.Fatal(err)
 				}
 				requireTreeClose(t, h)
@@ -455,10 +583,13 @@ func namedKimi(t *testing.T, f fixture) fixture {
 func TestKimiEmptyRulesOnVerifiedNewAndResume(t *testing.T) {
 	s := turnScenario("script")
 	s.Rules = "replace"
+	s.SessionResult = asJSON(wireObject{
+		"sessionId": opaqueRef, "modes": kimiModeState(kimiDefaultMode), "configOptions": flatOptions(testModel),
+	})
 	f := namedKimi(t, newFixture(t, s))
 	d := f.backend()
 	h := bindTestTurn(t, d, f.spec(""))
-	opts := driver.TurnOptions{RulesApplied: func(string) error {
+	opts := driver.TurnOptions{Approve: unexpectedFixtureApproval, RulesApplied: func(string) error {
 		t.Error("empty bundle issued a rules receipt")
 		return nil
 	}}
@@ -472,7 +603,7 @@ func TestKimiEmptyRulesOnVerifiedNewAndResume(t *testing.T) {
 	if err := os.Remove(filepath.Join(f.workspace, "events.jsonl")); err != nil {
 		t.Fatal(err)
 	}
-	s.SessionResult = bindingResult("", flatOptions(testModel))
+	s.SessionResult = bindingResult("", kimiModeOptions(testModel, "mode", "mode", kimiDefaultMode))
 	writeJSON(t, filepath.Join(f.workspace, "scenario.json"), s)
 	h = bindTestTurn(t, d, f.spec(h.Ref()))
 	if _, err := h.RunTurn(t.Context(), turnInput, opts); err != nil {
@@ -498,7 +629,7 @@ func TestRuleReceiptGatesPromptAfterModelConfirmation(t *testing.T) {
 			h := bindTestTurn(t, d, spec)
 			work, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			opts := driver.TurnOptions{}
+			opts := driver.TurnOptions{Approve: unexpectedFixtureApproval}
 			var calls atomic.Int32
 			if mode != "missing" {
 				opts.RulesApplied = func(hash string) error {

@@ -38,7 +38,9 @@ type scenario struct {
 	Callback         string
 	CallbackID       json.RawMessage `json:",omitempty"`
 	EarlyRef         string
-	HistoryModel     json.RawMessage `json:",omitempty"`
+	HistoryModel     json.RawMessage   `json:",omitempty"`
+	HistoryUpdates   []json.RawMessage `json:",omitempty"`
+	BindingUpdates   []json.RawMessage `json:",omitempty"`
 	IdleUpdates      []json.RawMessage
 	Setter           string
 	SetNotice        json.RawMessage `json:",omitempty"`
@@ -46,7 +48,14 @@ type scenario struct {
 	Turn, Rules      string
 	Updates, Tail    []json.RawMessage
 	AfterTurn        []json.RawMessage
-	PromptResult     json.RawMessage `json:",omitempty"`
+	PromptResult     json.RawMessage  `json:",omitempty"`
+	PermissionSteps  []permissionStep `json:",omitempty"`
+}
+
+type permissionStep struct {
+	Frames               []json.RawMessage `json:",omitempty"`
+	Signal, Gate, Action string
+	Read                 int
 }
 
 type wireMessage struct {

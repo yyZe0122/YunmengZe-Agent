@@ -96,6 +96,8 @@ func (f *peer) runTurn(ref string) error {
 		return err
 	}
 	switch f.Turn {
+	case "permissions":
+		return f.permissions(prompt.ID)
 	case "wrong-session":
 		if err := update(secret, object{"sessionUpdate": "agent_message_chunk", "content": object{"type": "text", "text": secret}}); err != nil {
 			return err

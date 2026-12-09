@@ -1,19 +1,22 @@
 package acp
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 )
 
 const (
-	eventTextBytes = 32 << 10
-	eventQueueSize = 128
+	eventTextBytes  = 32 << 10
+	eventQueueSize  = 128
+	maxStagedOutput = 2 << 20
 )
 
 var (
@@ -21,15 +24,25 @@ var (
 	errUsageUpdate  = errors.New("invalid ACP context window usage")
 	errEventBacklog = errors.New("ACP event callback backlog exceeded its limit")
 	errEventTimeout = errors.New("ACP event callback did not finish")
+	errStagedOutput = errors.New("ACP output exceeded the approval buffer limit")
 )
 
 type toolProjection struct {
 	label, status string
+	evidence      toolEvidence
+	owned         bool
 }
 
 type turnProjection struct {
-	tools map[string]toolProjection
-	out   *turnOutput
+	tools                 map[string]toolProjection
+	out                   *turnOutput
+	workspace             string
+	kimi                  bool
+	priorTools, idleTurns map[string]struct{}
+	turnID                string
+	staging               bool
+	staged                []driver.Event
+	stagedBytes           int
 }
 
 func (p *turnProjection) update(fields map[string]json.RawMessage) error {
@@ -82,15 +95,68 @@ func (p *turnProjection) text(event, text string) error {
 		for !utf8.RuneStart(text[end]) {
 			end--
 		}
-		if err := p.out.push(driver.Event{Type: event, Text: strings.Clone(text[:end])}); err != nil {
+		if err := p.publish(driver.Event{Type: event, Text: strings.Clone(text[:end])}); err != nil {
 			return err
 		}
 		text = text[end:]
 	}
 	if text != "" {
-		return p.out.push(driver.Event{Type: event, Text: strings.Clone(text)})
+		return p.publish(driver.Event{Type: event, Text: strings.Clone(text)})
 	}
 	return nil
+}
+
+func (p *turnProjection) publish(event driver.Event) error {
+	if !p.staging {
+		return p.out.push(event)
+	}
+	size := len(event.Text) + len(event.Tool) + len(event.Type) + 64
+	if size > maxStagedOutput-p.stagedBytes {
+		return errStagedOutput
+	}
+	p.stagedBytes += size
+	p.staged = append(p.staged, event)
+	return nil
+}
+
+func (p *turnProjection) publishStaged() error {
+	err := p.out.pushBatch(p.staged)
+	p.staged, p.stagedBytes, p.staging = nil, 0, false
+	return err
+}
+
+func toolUpdateID(fields map[string]json.RawMessage) string {
+	kind, _ := readString(fields["sessionUpdate"])
+	if kind == "tool_call" || kind == "tool_call_update" {
+		id, _ := readString(fields["toolCallId"])
+		return id
+	}
+	return ""
+}
+
+func (h *Handle) notePrePromptTool(update map[string]json.RawMessage, live bool) {
+	id := toolUpdateID(update)
+	if id == "" {
+		return
+	}
+	h.priorTools[id] = struct{}{}
+	// Load replays tools with synthetic turn IDs. Only live updates can
+	// establish that the whole turn falls outside this prompt.
+	if turn := kimiTurnID(id); live && h.kimi && turn != "" {
+		h.idleTurns[turn] = struct{}{}
+	}
+}
+
+func (p *turnProjection) knownOutsidePrompt(id string) bool {
+	if _, prior := p.priorTools[id]; prior {
+		return true
+	}
+	if !p.kimi {
+		return false
+	}
+	turn := kimiTurnID(id)
+	_, idle := p.idleTurns[turn]
+	return turn == "" || idle || (p.turnID != "" && p.turnID != turn)
 }
 
 func (p *turnProjection) tool(fields map[string]json.RawMessage, create bool) error {
@@ -114,10 +180,22 @@ func (p *turnProjection) tool(fields map[string]json.RawMessage, create bool) er
 			return errToolUpdate
 		}
 		kind, _ := readString(fields["kind"])
-		tool = toolProjection{label: toolLabel(kind), status: "pending"}
-		if err := p.out.push(driver.Event{Type: "tool_start", Tool: tool.label}); err != nil {
+		tool = toolProjection{label: toolLabel(kind), status: "pending", owned: !p.knownOutsidePrompt(id)}
+		if p.kimi && tool.owned && p.turnID == "" {
+			p.turnID = kimiTurnID(id)
+		}
+		if err := p.publish(driver.Event{Type: "tool_start", Tool: tool.label}); err != nil {
 			return err
 		}
+	}
+	if !terminalToolStatus(tool.status) && !terminalToolStatus(status) &&
+		(create || fields["rawInput"] != nil || fields["locations"] != nil || fields["kind"] != nil || fields["content"] != nil || fields["title"] != nil) {
+		evidence := readToolEvidence(fields, p.workspace, false)
+		// A lazily created call can acquire its actual kind on start.
+		if tool.evidence.kind == "other" && tool.evidence.input == ([sha256.Size]byte{}) && evidence.kind != "" {
+			tool.evidence.kind = ""
+		}
+		tool.evidence.merge(evidence)
 	}
 	switch {
 	case status == "":
@@ -126,10 +204,12 @@ func (p *turnProjection) tool(fields map[string]json.RawMessage, create bool) er
 			return errToolUpdate
 		}
 	case terminalToolStatus(status):
-		if err := p.out.push(driver.Event{Type: "tool_end", Tool: tool.label}); err != nil {
+		if err := p.publish(driver.Event{Type: "tool_end", Tool: tool.label}); err != nil {
 			return err
 		}
 		tool.status = status
+	case tool.status == "in_progress" && status == "pending":
+		return errToolUpdate
 	default:
 		tool.status = status
 	}
@@ -153,8 +233,10 @@ func terminalToolStatus(status string) bool {
 // One worker owns callback invocation. The receiver can seal the queue and
 // reclaim the process even if an invocation already in progress is blocked.
 type turnOutput struct {
-	queue chan driver.Event
-	done  chan struct{}
+	queue   chan []driver.Event
+	done    chan struct{}
+	idle    chan struct{}
+	pending atomic.Int32
 
 	mu     sync.Mutex
 	sealed bool
@@ -162,33 +244,52 @@ type turnOutput struct {
 }
 
 func startOutput(emit func(driver.Event)) *turnOutput {
-	out := &turnOutput{done: make(chan struct{})}
+	out := &turnOutput{done: make(chan struct{}), idle: make(chan struct{}, 1)}
 	if emit == nil {
 		close(out.done)
 		return out
 	}
-	out.queue = make(chan driver.Event, eventQueueSize)
+	out.queue = make(chan []driver.Event, eventQueueSize)
 	go func() {
 		defer close(out.done)
-		for event := range out.queue {
-			if !out.take(event) {
-				return
+		for batch := range out.queue {
+			for _, event := range batch {
+				if !out.take(event) {
+					return
+				}
+				emit(event)
 			}
-			emit(event)
+			if out.pending.Add(-1) == 0 {
+				select {
+				case out.idle <- struct{}{}:
+				default:
+				}
+			}
 		}
 	}()
 	return out
 }
 
 func (o *turnOutput) push(event driver.Event) error {
-	if o.queue == nil {
-		o.take(event)
+	return o.pushBatch([]driver.Event{event})
+}
+
+func (o *turnOutput) pushBatch(events []driver.Event) error {
+	if len(events) == 0 {
 		return nil
 	}
+	if o.queue == nil {
+		for _, event := range events {
+			o.take(event)
+		}
+		return nil
+	}
+	o.pending.Add(1)
 	select {
-	case o.queue <- event:
+	case o.queue <- events:
 		return nil
 	default:
+		o.pending.Add(-1)
 		return errEventBacklog
 	}
 }

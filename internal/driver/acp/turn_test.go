@@ -25,12 +25,19 @@ func messageChunk(kind, text string) json.RawMessage {
 }
 
 func runAsync(h *Handle, ctx context.Context, input string, opts driver.TurnOptions) <-chan turnResult {
+	if opts.Approve == nil {
+		opts.Approve = unexpectedFixtureApproval
+	}
 	done := make(chan turnResult, 1)
 	go func() {
 		text, err := h.RunTurn(ctx, input, opts)
 		done <- turnResult{text, err}
 	}()
 	return done
+}
+
+func unexpectedFixtureApproval(context.Context, driver.ApprovalRequest) (driver.ApprovalDecision, error) {
+	return "", errors.New("unexpected fixture approval")
 }
 
 func assertTurnError(t *testing.T, text string, err, want error) {
@@ -106,6 +113,7 @@ func TestTurnProjectionOrderAndRedaction(t *testing.T) {
 	var rules, handoff atomic.Int32
 	got, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{
 		Emit:           events.emit,
+		Approve:        unexpectedFixtureApproval,
 		RulesApplied:   func(string) error { rules.Add(1); return nil },
 		HandoffApplied: func(string) error { handoff.Add(1); return nil },
 	})
@@ -147,7 +155,7 @@ func TestTurnDrainsStdoutDuringPartialPromptWithoutProjection(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), teardownWait)
 	defer cancel()
 	var events eventLog
-	text, err := h.RunTurn(ctx, strings.Repeat("prompt ", maxProtocolLine/8), driver.TurnOptions{Emit: events.emit})
+	text, err := h.RunTurn(ctx, strings.Repeat("prompt ", maxProtocolLine/8), driver.TurnOptions{Emit: events.emit, Approve: unexpectedFixtureApproval})
 	if text != "live" || err != nil {
 		t.Fatalf("RunTurn = %q, %v", text, err)
 	}
@@ -211,7 +219,7 @@ func TestTurnRejectsInvalidToolTransitions(t *testing.T) {
 			s.Updates = tc.updates
 			f := newFixture(t, s)
 			h := f.open(t, t.Context())
-			text, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{})
+			text, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{Approve: unexpectedFixtureApproval})
 			assertTurnError(t, text, err, errToolUpdate)
 			requireTreeClose(t, h)
 			f.protocolFaultRequests(t)
@@ -238,7 +246,7 @@ func TestTurnIgnoresHistoryIdleAndPostTerminalUpdates(t *testing.T) {
 	h = bindTestTurn(t, d, f.spec(h.Ref()))
 	f.waitEvent(t, "idle-written", "")
 	var events eventLog
-	text, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{Emit: events.emit})
+	text, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{Emit: events.emit, Approve: unexpectedFixtureApproval})
 	if text != "live" || err != nil {
 		t.Fatalf("RunTurn = %q, %v", text, err)
 	}
@@ -293,7 +301,7 @@ func TestTurnWrongSessionAndUnmatchedResponse(t *testing.T) {
 	t.Run("wrong session", func(t *testing.T) {
 		f := newFixture(t, turnScenario("wrong-session"))
 		h := f.open(t, t.Context())
-		text, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{})
+		text, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{Approve: unexpectedFixtureApproval})
 		assertTurnError(t, text, err, errSessionUpdateID)
 		requireTreeClose(t, h)
 		f.protocolFaultRequests(t)
@@ -409,7 +417,7 @@ func TestTurnStopReasonsAndPrematureEOF(t *testing.T) {
 			s.Updates = []json.RawMessage{messageChunk("agent_message_chunk", "prefix")}
 			f := newFixture(t, s)
 			h := f.open(t, t.Context())
-			text, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{})
+			text, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{Approve: unexpectedFixtureApproval})
 			if text != "prefix" || err != nil && strings.Contains(err.Error(), wireSecret) {
 				t.Fatalf("RunTurn returned %q, %v", text, err)
 			}
@@ -459,7 +467,7 @@ func TestWindowUsageIsValidatedWithoutBillingEvents(t *testing.T) {
 		spec := f.spec(h.Ref())
 		spec.PriorUsage.TotalTokens = 42
 		h = bindTestTurn(t, d, spec)
-		text, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{Emit: func(e driver.Event) {
+		text, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{Approve: unexpectedFixtureApproval, Emit: func(e driver.Event) {
 			t.Errorf("unexpected event from usage: %+v", e)
 		}})
 		if err != nil || text != "" {
@@ -485,7 +493,7 @@ func TestWindowUsageIsValidatedWithoutBillingEvents(t *testing.T) {
 			s.Updates = []json.RawMessage{json.RawMessage(`{"sessionUpdate":"usage_update",` + fields + `}`)}
 			f := newFixture(t, s)
 			h := f.open(t, t.Context())
-			text, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{Emit: func(e driver.Event) {
+			text, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{Approve: unexpectedFixtureApproval, Emit: func(e driver.Event) {
 				t.Errorf("projected invalid usage: %+v", e)
 			}})
 			assertTurnError(t, text, err, errUsageUpdate)

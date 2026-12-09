@@ -63,6 +63,8 @@ func (d Driver) planRules(launch agentenv.Launch, ref string, runtime bool, bund
 		switch {
 		case known && ruleFree == true:
 			return nil, nil
+		case !known && ref == d.verifiedRuleFreeRef:
+			return nil, nil
 		case !known:
 			return nil, fmt.Errorf("%w: ACP session rule provenance is unknown", driver.RulesError)
 		case !runtime || !path.clearOnResume:

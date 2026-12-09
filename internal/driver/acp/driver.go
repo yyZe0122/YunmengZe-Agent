@@ -25,18 +25,23 @@ const (
 	ID                = providerconfig.ACPDriver
 	ErrAuthRequired   = driver.SelectionError("auth_required")
 	ErrUnknownSession = driver.SelectionError("unknown_session")
+	LimitedSteps      = driver.SelectionError("step_limit_unsupported")
 
 	startupWait       = 10 * time.Second
 	maxSessionIDBytes = 4 << 10
 )
 
+// ErrInterrupted identifies an independently cancelled ACP prompt.
+var ErrInterrupted = fmt.Errorf("ACP Agent interrupted the turn: %w", context.Canceled)
+
 type Driver struct {
-	instance      providerconfig.OfficialInstance
-	configDir     string
-	ephemeral     bool
-	prepareLaunch func(providerconfig.OfficialInstance, string, string, bool) (agentenv.Launch, error)
-	ruleOrigins   *sync.Map
-	fixtureRules  ruleDelivery
+	instance            providerconfig.OfficialInstance
+	configDir           string
+	ephemeral           bool
+	prepareLaunch       func(providerconfig.OfficialInstance, string, string, bool) (agentenv.Launch, error)
+	ruleOrigins         *sync.Map
+	verifiedRuleFreeRef string
+	fixtureRules        ruleDelivery
 }
 
 var _ driver.Driver = Driver{}
@@ -48,11 +53,35 @@ func NewDriver(instance providerconfig.OfficialInstance, configDir string, ephem
 	}
 }
 
+// WithVerifiedRuleFreeRef supplies the host's proof that this continuation in
+// the same instance and workspace has never received nonempty system rules.
+func (d Driver) WithVerifiedRuleFreeRef(ref string) Driver {
+	d.verifiedRuleFreeRef = ref
+	return d
+}
+
 func (Driver) Describe() driver.Capabilities {
 	return driver.Capabilities{
 		Modes: []driver.Mode{driver.Agent}, Effects: driver.MutatingEffects,
 		NeedsApprovalBridge: true, NativeResume: true,
 	}
+}
+
+// CheckSelection validates the ACP mode and effective permission profile.
+func CheckSelection(s driver.Selection) error {
+	if s.Driver != ID {
+		return driver.BindingMismatch
+	}
+	if s.RequestedMode == driver.Plan || s.Mode == driver.Plan || s.Role == driver.RoleExplore {
+		return driver.StrictPlanUnsupported
+	}
+	if s.RequestedMode != driver.Agent || s.Mode != driver.Agent {
+		return driver.InvalidSelection
+	}
+	if s.Permission != driver.MutatingEffects {
+		return driver.PermissionUnsupported
+	}
+	return nil
 }
 
 func (d Driver) Open(ctx context.Context, spec driver.TurnSpec) (driver.Handle, error) {
@@ -63,7 +92,7 @@ func (d Driver) Open(ctx context.Context, spec driver.TurnSpec) (driver.Handle, 
 }
 
 func (d Driver) Resume(ctx context.Context, ref string, spec driver.TurnSpec) (driver.Handle, error) {
-	if !validSessionID(ref) || ref != spec.Selection.BackendRef {
+	if !ValidSessionID(ref) || ref != spec.Selection.BackendRef {
 		return nil, driver.BindingMismatch
 	}
 	return d.bind(ctx, ref, spec)
@@ -80,13 +109,10 @@ func (d Driver) checkBinding(spec driver.TurnSpec) error {
 		strings.ContainsFunc(model, unicode.IsControl) {
 		return driver.BindingMismatch
 	}
-	if s.RequestedMode == driver.Plan || s.Mode == driver.Plan || s.Role == driver.RoleExplore {
-		return driver.StrictPlanUnsupported
+	if err := CheckSelection(s); err != nil {
+		return err
 	}
-	if s.RequestedMode != driver.Agent || s.Mode != driver.Agent {
-		return driver.InvalidSelection
-	}
-	if s.Permission != driver.MutatingEffects || spec.TaskRegistered {
+	if spec.TaskRegistered {
 		return driver.PermissionUnsupported
 	}
 	if !filepath.IsAbs(spec.Workspace) || !utf8.ValidString(spec.Workspace) {
@@ -193,24 +219,30 @@ func (d Driver) bindSession(startup context.Context, t *transport, launch agente
 		method = caps.resumeMethod
 	}
 	params.SystemPrompt, err = d.planRules(launch, ref, caps.systemPrompt, spec.Rules)
-	ruleErr := err
+	h := &Handle{
+		transport: t, turns: make(chan turnRequest), modelID: spec.ModelID,
+		rules: spec.Rules, ruleErr: err,
+		workspace: launch.Dir, kimi: d.instance.ACPProfile() == providerconfig.KimiCodeACPProfile,
+		priorTools: make(map[string]struct{}), idleTurns: make(map[string]struct{}),
+	}
 	var earlyRef string
 	raw, err = t.call(startup, method, params, func(m rpcMessage) error {
-		if ref != "" {
-			_, err := checkUpdateSession(m, ref)
-			return err
-		}
 		if m.method != "session/update" {
 			return nil
 		}
-		id, _, err := readUpdate(m)
+		id, update, err := readUpdate(m)
 		if err != nil {
 			return err
 		}
-		if earlyRef != "" && earlyRef != id {
+		if (ref != "" && ref != id) || (earlyRef != "" && earlyRef != id) {
 			return errSessionUpdateID
 		}
 		earlyRef = id
+		live := method != "session/load"
+		h.notePrePromptTool(update, live)
+		if live {
+			return h.checkSelectionUpdate(update)
+		}
 		return nil
 	})
 	if err != nil {
@@ -223,18 +255,23 @@ func (d Driver) bindSession(startup context.Context, t *transport, launch agente
 	if earlyRef != "" && earlyRef != boundRef {
 		return nil, errSessionUpdateID
 	}
+	fields, _ := decodeObject(raw)
+	if h.kimi {
+		confirmed, err := checkKimiMode(fields)
+		if err != nil {
+			return nil, err
+		}
+		h.modeConfirmed = h.modeConfirmed || confirmed
+	}
 	if err := t.checkLive(startup); err != nil {
 		return nil, err
 	}
 	if ref == "" {
 		d.rememberRules(launch, boundRef, params.SystemPrompt == nil)
 	}
-	model, modelErr := readModel(configOptions(raw), spec.ModelID)
-	return &Handle{
-		transport: t, ref: boundRef, turns: make(chan turnRequest),
-		modelID: spec.ModelID, model: model, modelErr: modelErr,
-		rules: spec.Rules, ruleErr: ruleErr,
-	}, nil
+	h.ref = boundRef
+	h.model, h.modelErr = readModel(fields["configOptions"], spec.ModelID)
+	return h, nil
 }
 
 type sessionParams struct {
@@ -244,7 +281,8 @@ type sessionParams struct {
 	SystemPrompt *systemPrompt `json:"systemPrompt,omitempty"`
 }
 
-func validSessionID(id string) bool {
+// ValidSessionID validates an opaque ACP session ID without normalizing it.
+func ValidSessionID(id string) bool {
 	return id != "" && len(id) <= maxSessionIDBytes && utf8.ValidString(id) && !strings.ContainsFunc(id, unicode.IsControl)
 }
 
@@ -268,12 +306,16 @@ type Handle struct {
 	turns     chan turnRequest
 	ran       atomic.Bool
 
-	// After binding, only the receiver accesses the model snapshot.
-	modelID  string
-	model    modelSelector
-	modelErr error
-	rules    driver.RuleBundle
-	ruleErr  error
+	// After binding, only the receiver accesses the model and mode snapshots.
+	modelID               string
+	model                 modelSelector
+	modelErr              error
+	modeConfirmed         bool
+	rules                 driver.RuleBundle
+	ruleErr               error
+	workspace             string
+	kimi                  bool
+	priorTools, idleTurns map[string]struct{}
 }
 
 var _ driver.Handle = (*Handle)(nil)
