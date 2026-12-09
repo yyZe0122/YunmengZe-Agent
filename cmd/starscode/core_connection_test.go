@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/yyZe0122/starscode/v2/internal/coreclient"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/localipc/endpoint"
 )
@@ -62,12 +63,12 @@ func TestCoreConnectionFirstDialChecksConfigOnlyWhenLaunching(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer closeTestCoreConnection(t, connection)
-		client, err := openTurnIPC(ctx, connection.conn)
+		client, err := openTurnIPC(ctx, connection)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer client.close()
-		if id := client.wire.Negotiated().InstanceID; id != persistent.InstanceID() || launches.Load() != 0 {
+		defer client.Close()
+		if id := client.Negotiated().InstanceID; id != persistent.InstanceID() || launches.Load() != 0 {
 			t.Fatalf("connected Core = %s, want %s, launch count = %d", id, persistent.InstanceID(), launches.Load())
 		}
 	})
@@ -132,7 +133,7 @@ func TestEphemeralCoreConnectionsStayIsolatedWithPersistentCore(t *testing.T) {
 		return errors.New("ephemeral Core attempted to launch a persistent Core")
 	}
 
-	open := func() (*coreConnection, *turnIPC, localipc.RunParams) {
+	open := func() (*coreConnection, *coreclient.Client, localipc.RunParams) {
 		t.Helper()
 		connection, err := connector.open(ctx, home, true)
 		if err != nil {
@@ -142,12 +143,12 @@ func TestEphemeralCoreConnectionsStayIsolatedWithPersistentCore(t *testing.T) {
 		if connection.conn.LocalAddr().Network() != "pipe" {
 			t.Fatalf("ephemeral transport = %v, want net.Pipe", connection.conn.LocalAddr())
 		}
-		client, err := openTurnIPC(ctx, connection.conn)
+		client, err := openTurnIPC(ctx, connection)
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(client.close)
-		target, err := startTurn(client, connection, workspace, agentRunOptions{objective: "isolated"}, io.Discard)
+		t.Cleanup(func() { _ = client.Close() })
+		target, client, err := startTurn(ctx, client, workspace, agentRunOptions{objective: "isolated"}, io.Discard)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -155,7 +156,7 @@ func TestEphemeralCoreConnectionsStayIsolatedWithPersistentCore(t *testing.T) {
 	}
 	first, firstClient, firstTarget := open()
 	second, secondClient, secondTarget := open()
-	firstID, secondID := firstClient.wire.Negotiated().InstanceID, secondClient.wire.Negotiated().InstanceID
+	firstID, secondID := firstClient.Negotiated().InstanceID, secondClient.Negotiated().InstanceID
 	if firstID == secondID || firstID == persistent.InstanceID() || secondID == persistent.InstanceID() || firstTarget.TreeID == secondTarget.TreeID {
 		t.Fatalf("Core generations = %s, %s, %s, tree IDs = %s, %s", firstID, secondID, persistent.InstanceID(), firstTarget.TreeID, secondTarget.TreeID)
 	}
@@ -165,18 +166,18 @@ func TestEphemeralCoreConnectionsStayIsolatedWithPersistentCore(t *testing.T) {
 	if conn, err := second.redial(ctx); conn != nil || err == nil || !strings.Contains(err.Error(), "cannot be reconnected") {
 		t.Fatalf("second ephemeral redial = %v, %v", conn, err)
 	}
-	_, err := queryTurnIPC[localipc.StatusResult](firstClient, "status", secondTarget)
+	_, _, err := firstClient.Status(ctx, secondTarget)
 	assertTurnCode(t, err, "not_found")
-	_, err = queryTurnIPC[localipc.StatusResult](secondClient, "status", firstTarget)
+	_, _, err = secondClient.Status(ctx, firstTarget)
 	assertTurnCode(t, err, "not_found")
-	if state, err := queryTurnIPC[localipc.StatusResult](firstClient, "status", firstTarget); err != nil || state.State != "running" {
+	if state, _, err := firstClient.Status(ctx, firstTarget); err != nil || state.State != "running" {
 		t.Fatalf("first ephemeral turn = %+v, %v", state, err)
 	}
 	closeTestCoreConnection(t, first)
-	if _, err := queryTurnIPC[localipc.StatusResult](firstClient, "status", firstTarget); !errors.Is(err, io.ErrClosedPipe) {
+	if _, _, err := firstClient.Status(ctx, firstTarget); !errors.Is(err, io.ErrClosedPipe) {
 		t.Fatalf("closed ephemeral connection still usable: %v", err)
 	}
-	if state, err := queryTurnIPC[localipc.StatusResult](secondClient, "status", secondTarget); err != nil || state.State != "running" {
+	if state, _, err := secondClient.Status(ctx, secondTarget); err != nil || state.State != "running" {
 		t.Fatalf("second ephemeral turn after closing the first = %+v, %v", state, err)
 	}
 	for _, target := range []localipc.RunParams{firstTarget, secondTarget} {

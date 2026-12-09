@@ -10,6 +10,7 @@ import (
 	"os"
 	"regexp"
 
+	"github.com/yyZe0122/starscode/v2/internal/coreclient"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 )
 
@@ -45,21 +46,23 @@ func runTurnCommand(ctx context.Context, command string, args []string, out, err
 		return err
 	}
 	defer connection.close(&resultErr)
-	client, err := openTurnIPC(ctx, connection.conn)
+	client, err := openTurnIPC(ctx, connection)
 	if err != nil {
 		return err
 	}
-	defer client.close()
+	defer func() { _ = client.Close() }()
 
 	if command == "cancel" {
-		if _, err := writeTurnIPC[localipc.Empty](client, connection, "cancel_run", target); err != nil {
+		next, err := client.CancelRun(ctx, target)
+		if err != nil {
 			return err
 		}
-		_, err := fmt.Fprintf(out, "cancel request accepted for tree_id=%s run_id=%s\n", target.TreeID, target.RunID)
+		client = next
+		_, err = fmt.Fprintf(out, "cancel request accepted for tree_id=%s run_id=%s\n", target.TreeID, target.RunID)
 		return err
 	}
 	if command == "run" {
-		target, err = startTurn(client, connection, workspace, options, diagnostics)
+		target, client, err = startTurn(ctx, client, workspace, options, diagnostics)
 		if err != nil {
 			return err
 		}
@@ -68,7 +71,7 @@ func runTurnCommand(ctx context.Context, command string, args []string, out, err
 	if options.jsonMode {
 		stream.json = json.NewEncoder(out)
 	}
-	return stream.follow(client, command == "attach", options.ephemeral, turnStatusInterval)
+	return stream.follow(ctx, client, command == "attach", options.ephemeral, turnStatusInterval)
 }
 
 func parseTurnTarget(command string, args []string, errOut io.Writer) (localipc.RunParams, bool, error) {
@@ -92,7 +95,7 @@ func parseTurnTarget(command string, args []string, errOut io.Writer) (localipc.
 	return localipc.RunParams{TreeID: flags.Arg(0), RunID: flags.Arg(1)}, jsonMode, nil
 }
 
-func startTurn(client *turnIPC, connection *coreConnection, workspace string, options agentRunOptions, diagnostics io.Writer) (localipc.RunParams, error) {
+func startTurn(ctx context.Context, client *coreclient.Client, workspace string, options agentRunOptions, diagnostics io.Writer) (localipc.RunParams, *coreclient.Client, error) {
 	var target localipc.RunParams
 	params := localipc.StartTurnParams{Workspace: workspace, Input: options.objective}
 	if options.driverID != "" {
@@ -105,13 +108,13 @@ func startTurn(client *turnIPC, connection *coreConnection, workspace string, op
 		params.Mode = new(string(options.mode))
 	}
 	if options.resume {
-		latest, err := queryTurnIPC[localipc.LatestRootResult](client, localipc.LatestRoot, localipc.LatestRootParams{Workspace: workspace})
+		latest, err := client.LatestRoot(ctx, localipc.LatestRootParams{Workspace: workspace})
 		if err != nil {
-			return target, err
+			return target, client, err
 		}
 		if latest.Partial {
 			if _, err := fmt.Fprintln(diagnostics, "warning: damaged trees could not be ruled out; continuing healthy tree", latest.RootID); err != nil {
-				return target, err
+				return target, client, err
 			}
 		}
 		options.sessionID = latest.RootID
@@ -119,12 +122,12 @@ func startTurn(client *turnIPC, connection *coreConnection, workspace string, op
 	if options.sessionID != "" {
 		params.SessionID = &options.sessionID
 	}
-	started, err := writeTurnIPC[localipc.StartTurnResult](client, connection, "start_turn", params)
+	started, next, err := client.StartTurn(ctx, params)
 	if err != nil {
-		return target, err
+		return target, client, err
 	}
 	if !validTurnID(started.RunID) || params.SessionID != nil && started.TreeID != *params.SessionID {
-		return target, fmt.Errorf("start_turn receipt: %w", localipc.Error{Code: "protocol_error"})
+		return target, next, fmt.Errorf("start_turn receipt: %w", localipc.Error{Code: "protocol_error"})
 	}
-	return localipc.RunParams{TreeID: started.TreeID, RunID: started.RunID}, nil
+	return localipc.RunParams{TreeID: started.TreeID, RunID: started.RunID}, next, nil
 }

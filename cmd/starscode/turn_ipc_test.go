@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -61,7 +62,10 @@ func (h fixtureTurnHost) GetInteraction(p localipc.InteractionParams) (localipc.
 
 func newFixtureTurnServer(t *testing.T, instance string, host fixtureTurnHost, caps ...string) *localipc.Server {
 	t.Helper()
-	server, err := localipc.NewServer(instance, append([]string{"tree", localipc.TurnSelection, localipc.TurnRules, localipc.HumanInteractions}, caps...), host)
+	if len(caps) == 0 {
+		caps = []string{"tree", localipc.TurnSelection, localipc.TurnRules, localipc.HumanInteractions, localipc.LatestRoot}
+	}
+	server, err := localipc.NewServer(instance, caps, host)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,6 +164,83 @@ func TestTurnTargetValidationPrecedesCoreConnection(t *testing.T) {
 	}
 }
 
+func TestCLIHandshakeFreezesIPC16(t *testing.T) {
+	wantCaps := []string{"human_interactions", "latest_root", "tree", "turn_rules", "turn_selection"}
+	type handshakeCase struct {
+		name      string
+		coreMinor uint32
+		missing   string
+	}
+	cases := []handshakeCase{
+		{name: "Core 1.6", coreMinor: 6},
+		{name: "Core 1.7", coreMinor: 7},
+		{name: "minor too low", coreMinor: 5},
+	}
+	for _, capability := range wantCaps {
+		cases = append(cases, handshakeCase{name: "missing " + capability, coreMinor: 6, missing: capability})
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := fixtureTurnContext(t)
+			conn, peer := net.Pipe()
+			t.Cleanup(func() {
+				_ = conn.Close()
+				_ = peer.Close()
+			})
+			deadline, _ := ctx.Deadline()
+			if err := peer.SetDeadline(deadline); err != nil {
+				t.Fatal(err)
+			}
+			open := func(context.Context, string, bool) (*coreConnection, error) {
+				return &coreConnection{conn: newCoreTransport(conn)}, nil
+			}
+			var out bytes.Buffer
+			done := make(chan error, 1)
+			go func() {
+				done <- runTurnCommand(ctx, "cancel", []string{fixtureTree, fixtureRun}, &out, io.Discard, open)
+			}()
+			frame, err := localipc.ReadFrame(peer)
+			wantHello := localipc.Hello{Major: 1, Minor: 6, Capabilities: wantCaps}
+			if err != nil || !reflect.DeepEqual(frame, wantHello) {
+				t.Fatalf("CLI hello = %+v, %v, want %+v", frame, err, wantHello)
+			}
+			hello := frame.(localipc.Hello)
+			supported := slices.DeleteFunc(slices.Clone(wantCaps), func(cap string) bool { return cap == tc.missing })
+			if tc.coreMinor == 7 {
+				supported = append(supported, "root_view")
+			}
+			ack := localipc.HelloAck{Major: 1, Minor: min(hello.Minor, tc.coreMinor), InstanceID: fixtureInstance,
+				Capabilities: slices.DeleteFunc(supported, func(cap string) bool { return !slices.Contains(hello.Capabilities, cap) })}
+			if err := localipc.WriteFrame(peer, ack); err != nil {
+				t.Fatal(err)
+			}
+			frame, err = localipc.ReadFrame(peer)
+			if tc.coreMinor < 6 || tc.missing != "" {
+				if !errors.Is(err, io.EOF) || frame != nil {
+					t.Fatalf("after rejected handshake got frame %+v, %v", frame, err)
+				}
+				assertTurnCode(t, waitForTurnExit(t, done), "unsupported_command")
+				if out.Len() != 0 {
+					t.Fatalf("rejected command printed %q", out.String())
+				}
+				return
+			}
+			request, ok := frame.(localipc.Request)
+			if err != nil || !ok || request.Method != "cancel_run" ||
+				request.Params != (localipc.RunParams{TreeID: fixtureTree, RunID: fixtureRun}) {
+				t.Fatalf("first business frame = %+v, %v", frame, err)
+			}
+			if err := localipc.WriteFrame(peer, localipc.Result{RequestID: request.RequestID, Value: localipc.Empty{}}); err != nil {
+				t.Fatal(err)
+			}
+			want := "cancel request accepted for tree_id=" + fixtureTree + " run_id=" + fixtureRun + "\n"
+			if err := waitForTurnExit(t, done); err != nil || out.String() != want {
+				t.Fatalf("cancel = %v, stdout = %q", err, out.String())
+			}
+		})
+	}
+}
+
 func TestCLIContinueUsesLatestRootWithoutSelectionOverrides(t *testing.T) {
 	for _, test := range []struct {
 		name  string
@@ -208,8 +289,8 @@ func TestCLIContinueUsesLatestRootWithoutSelectionOverrides(t *testing.T) {
 				rules: fixtureRules(t, 1),
 			}
 			var caps []string
-			if !test.noCap {
-				caps = append(caps, localipc.LatestRoot)
+			if test.noCap {
+				caps = []string{"tree", localipc.TurnSelection, localipc.TurnRules, localipc.HumanInteractions}
 			}
 			server := newFixtureTurnServer(t, fixtureInstance, host, caps...)
 			if test.err == "" {
@@ -299,7 +380,8 @@ func TestCLIWriteReceiptRecoveryStaysInTheSameGeneration(t *testing.T) {
 				if command == "cancel" {
 					args, method = []string{fixtureTree, fixtureRun}, "cancel_run"
 				}
-				err = runTurnCommand(ctx, command, args, io.Discard, io.Discard, connector.open)
+				var output, diagnostics bytes.Buffer
+				err = runTurnCommand(ctx, command, args, &output, &diagnostics, connector.open)
 				if resolves != 1 || firstDials != 1 || redials != 1 || launches.Load() != 0 || executions.Load() != 1 {
 					t.Fatalf("resolve=%d initial=%d redial=%d launch=%d executions=%d, error=%v", resolves, firstDials, redials, launches.Load(), executions.Load(), err)
 				}
@@ -332,6 +414,9 @@ func TestCLIWriteReceiptRecoveryStaysInTheSameGeneration(t *testing.T) {
 						t.Errorf("explicit selection omitted from request: %+v", p)
 					}
 					if scenario == "same generation" {
+						if output.String() != "root text\n" || runReceipt(t, diagnostics.String()) != (localipc.RunParams{TreeID: fixtureTree, RunID: fixtureRun}) {
+							t.Fatalf("recovered run stdout = %q, stderr = %q", output.String(), diagnostics.String())
+						}
 						if err := runTurnCommand(ctx, "cancel", []string{fixtureTree, fixtureRun}, io.Discard, io.Discard, connector.open); err != nil {
 							t.Fatal(err)
 						}

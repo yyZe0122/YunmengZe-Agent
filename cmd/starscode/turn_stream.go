@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"time"
 
+	"github.com/yyZe0122/starscode/v2/internal/coreclient"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 )
@@ -31,12 +33,18 @@ type turnEnd struct {
 	streamErr error
 }
 
-func (s *turnStream) follow(c *turnIPC, attach, ephemeral bool, statusInterval time.Duration) (err error) {
+type turnStatus struct {
+	state   string
+	receipt coreclient.Receipt
+	err     error
+}
+
+func (s *turnStream) follow(ctx context.Context, c *coreclient.Client, attach, ephemeral bool, statusInterval time.Duration) (err error) {
 	var rejectedTarget bool
 	if !ephemeral {
 		defer func() {
 			if err != nil && !s.finished && !rejectedTarget {
-				c.close()
+				_ = c.Close()
 				s.diagnostics.report(fmt.Sprintf("To follow: starscode attach %s %s\nTo request cancellation: starscode cancel %s %s\n",
 					s.target.TreeID, s.target.RunID, s.target.TreeID, s.target.RunID))
 			}
@@ -44,7 +52,9 @@ func (s *turnStream) follow(c *turnIPC, attach, ephemeral bool, statusInterval t
 	}
 	state := "running"
 	if attach {
-		state, err = s.status(c)
+		status := s.status(ctx, c)
+		state = status.state
+		err = status.err
 		if err != nil {
 			var reply localipc.Error
 			if errors.As(err, &reply) {
@@ -69,7 +79,7 @@ func (s *turnStream) follow(c *turnIPC, attach, ephemeral bool, statusInterval t
 		return s.finish(turnEnd{state: state}, true)
 	}
 
-	rules, err := queryTurnIPC[localipc.TurnRulesResult](c, localipc.TurnRules, localipc.TurnRulesParams{
+	rules, err := c.TurnRules(ctx, localipc.TurnRulesParams{
 		TreeID: s.target.TreeID, RunID: s.target.RunID, AfterSeq: 0,
 	})
 	if err != nil {
@@ -78,106 +88,111 @@ func (s *turnStream) follow(c *turnIPC, attach, ephemeral bool, statusInterval t
 	if len(rules) != 1 || rules[0].TaskID != s.target.TreeID {
 		return fmt.Errorf("turn_rules did not identify the root start for tree %s run %s", s.target.TreeID, s.target.RunID)
 	}
-	cursor, err := c.subscribe(s.target.TreeID, rules[0].StartSeq)
+	sub, err := c.Subscribe(ctx, localipc.SubscribeParams{TreeID: s.target.TreeID, AfterSeq: rules[0].StartSeq})
 	if err != nil {
 		return err
 	}
 	idle := time.NewTimer(statusInterval)
 	defer idle.Stop()
-	var statusErr error
-	for {
-		// A status receipt can follow already committed output on the wire.
-		// Apply those queued frames before falling back to the receipt's state or error.
-		if len(c.queue) == 0 {
-			if statusErr != nil {
-				return statusErr
-			}
-			if state != "running" {
-				return s.finish(turnEnd{state: state}, true)
-			}
-		}
-		idle.Reset(statusInterval)
-		frame, err := c.nextStreamFrame(idle.C)
-		if err != nil {
-			return err
-		}
-		if frame == nil {
-			state, statusErr = s.status(c)
-			continue
-		}
-		var end *turnEnd
-		err = cursor.Apply(frame, func(frame localipc.Frame) error {
+	var fallback *turnStatus
+	var end *turnEnd
+	var snapshotSkipped bool
+	var streamErr error
+	apply := func(frame localipc.Frame) error {
+		switch f := frame.(type) {
+		case localipc.Event:
 			var err error
-			switch f := frame.(type) {
-			case localipc.Event:
-				end, err = s.event(c, f.Event)
-			case localipc.Snapshot:
-				end, err = s.snapshot(c, f.View)
+			end, err = s.event(ctx, c, f.Event, fallback == nil)
+			return err
+		case localipc.Snapshot:
+			// A snapshot has no run ID. A post-snapshot running status
+			// verifies that its projection belongs to the accepted turn.
+			if fallback == nil {
+				status := s.status(ctx, c)
+				if status.err == nil && status.state == "running" {
+					return s.snapshot(ctx, c, f.View)
+				}
+				fallback = &status
 			}
-			return err
-		})
-		if err != nil {
-			return err
+			snapshotSkipped = true
+			if s.json != nil {
+				streamErr = errIncompleteTurnStream
+			}
+		}
+		return nil
+	}
+	for {
+		if fallback != nil {
+			// The status receipt can follow already committed output.
+			applied, err := sub.ApplyBefore(ctx, fallback.receipt, apply)
+			if err != nil {
+				return err
+			}
+			if !applied {
+				if fallback.err != nil {
+					return fallback.err
+				}
+				return s.finish(turnEnd{state: fallback.state, streamErr: streamErr}, true)
+			}
+		} else {
+			idle.Reset(statusInterval)
+			applied, err := sub.Next(ctx, idle.C, apply)
+			if err != nil {
+				return err
+			}
+			if !applied {
+				status := s.status(ctx, c)
+				if status.err != nil || status.state != "running" {
+					fallback = &status
+				}
+			}
 		}
 		if end != nil {
-			_, snapshot := frame.(localipc.Snapshot)
-			return s.finish(*end, attach || snapshot)
+			end.streamErr = streamErr
+			return s.finish(*end, attach || snapshotSkipped)
 		}
 	}
 }
 
-func (s *turnStream) status(c *turnIPC) (string, error) {
-	status, err := queryTurnIPC[localipc.StatusResult](c, "status", s.target)
+func (s *turnStream) status(ctx context.Context, c *coreclient.Client) turnStatus {
+	status, receipt, err := c.Status(ctx, s.target)
 	if err != nil {
-		return "", err
+		return turnStatus{receipt: receipt, err: err}
 	}
 	switch status.State {
 	case "running", "completed", "failed", "cancelled":
-		return status.State, nil
+		return turnStatus{state: status.State, receipt: receipt}
 	default:
-		return "", fmt.Errorf("unexpected Core turn state %q", status.State)
+		return turnStatus{receipt: receipt, err: fmt.Errorf("unexpected Core turn state %q", status.State)}
 	}
 }
 
-func (s *turnStream) snapshot(c *turnIPC, view localipc.TreeView) (*turnEnd, error) {
-	// The view has no run ID. Only a post-snapshot status of running proves
-	// this view is for the accepted turn, since its start precedes the view.
-	state, err := s.status(c)
-	if err != nil {
-		return nil, err
-	}
-	if state != "running" {
-		end := &turnEnd{state: state}
-		if s.json != nil {
-			end.streamErr = errIncompleteTurnStream
-		}
-		return end, nil
-	}
+func (s *turnStream) snapshot(ctx context.Context, c *coreclient.Client, view localipc.TreeView) error {
 	if s.json == nil {
 		if _, err := fmt.Fprintln(s.diagnostics, "Truncated: Core evicted event history; showing the retained turn text"); err != nil {
-			return nil, err
+			return err
 		}
 		for _, text := range view.PartialText {
 			if text.TaskID == s.target.TreeID {
 				if err := s.text(text.Text); err != nil {
-					return nil, err
+					return err
 				}
 				break
 			}
 		}
 	}
 	for _, pending := range view.Pending {
-		if err := s.observe(c, pending); err != nil {
-			return nil, err
+		if err := s.observe(ctx, c, pending); err != nil {
+			return err
 		}
 	}
 	if s.json != nil {
-		return nil, errIncompleteTurnStream
+		return errIncompleteTurnStream
 	}
-	return nil, nil
+	return nil
 }
 
-func (s *turnStream) event(c *turnIPC, event localipc.TreeEvent) (*turnEnd, error) {
+func (s *turnStream) event(ctx context.Context, c *coreclient.Client, event localipc.TreeEvent, observePending bool) (*turnEnd, error) {
 	switch event.Type {
 	case "driver.event", "run.finished", "interaction.requested":
 	default:
@@ -202,7 +217,12 @@ func (s *turnStream) event(c *turnIPC, event localipc.TreeEvent) (*turnEnd, erro
 	case "driver.event":
 		return nil, s.driverEvent(payload.Event)
 	case "interaction.requested":
-		return nil, s.observe(c, localipc.Pending{TaskID: payload.TaskID, Kind: payload.Kind, ID: payload.ID})
+		// A status receipt ends live observation. Applying its prefix needs
+		// only the received frames, even if Core has disconnected.
+		if !observePending {
+			return nil, nil
+		}
+		return nil, s.observe(ctx, c, localipc.Pending{TaskID: payload.TaskID, Kind: payload.Kind, ID: payload.ID})
 	default:
 		return &turnEnd{state: payload.State, detail: payload.Error}, nil
 	}
@@ -236,12 +256,12 @@ func (s *turnStream) text(text string) error {
 	return err
 }
 
-func (s *turnStream) observe(c *turnIPC, pending localipc.Pending) error {
+func (s *turnStream) observe(ctx context.Context, c *coreclient.Client, pending localipc.Pending) error {
 	params := localipc.InteractionParams{TreeID: s.target.TreeID, TaskID: pending.TaskID, Kind: pending.Kind, ID: pending.ID}
 	if _, warned := s.observed[params]; warned {
 		return nil
 	}
-	result, err := queryTurnIPC[localipc.InteractionResult](c, localipc.GetInteraction, params)
+	result, err := c.GetInteraction(ctx, params)
 	if err != nil {
 		var reply localipc.Error
 		if errors.As(err, &reply) && reply.Code == "interaction_not_pending" {

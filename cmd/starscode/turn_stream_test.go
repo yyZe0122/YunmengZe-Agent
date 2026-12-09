@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -153,12 +154,12 @@ func TestCLISilentSubscriptionReportsTreeCommitFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer closeTestCoreConnection(t, connection)
-	client, err := openTurnIPC(ctx, connection.conn)
+	client, err := openTurnIPC(ctx, connection)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer client.close()
-	target, err := startTurn(client, connection, workspace, agentRunOptions{objective: "objective"}, io.Discard)
+	defer func() { _ = client.Close() }()
+	target, client, err := startTurn(ctx, client, workspace, agentRunOptions{objective: "objective"}, io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +167,7 @@ func TestCLISilentSubscriptionReportsTreeCommitFailure(t *testing.T) {
 	var diagnostics bytes.Buffer
 	stream := turnStream{target: target, out: newTurnOutput(ctx, first), diagnostics: newTurnOutput(ctx, &diagnostics)}
 	done := make(chan error, 1)
-	go func() { done <- stream.follow(client, false, false, 20*time.Millisecond) }()
+	go func() { done <- stream.follow(ctx, client, false, false, 20*time.Millisecond) }()
 	waitTurnOutput(t, ctx, first)
 
 	// The first event reached the subscriber. Break the disposable log's
@@ -221,14 +222,14 @@ func TestCLISilentSubscriptionKeepsFollowingAndPreservesFrameOrder(t *testing.T)
 			server = newFixtureTurnServer(t, fixtureInstance, host)
 			seedFixtureTree(t, server, 1)
 			ctx := fixtureTurnContext(t)
-			client, err := openTurnIPC(ctx, connectFixtureTurnServer(t, server, false))
+			client, err := openTurnIPC(ctx, &coreConnection{conn: connectFixtureTurnServer(t, server, false)})
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer client.close()
+			defer client.Close()
 			var out, diagnostics bytes.Buffer
 			stream := turnStream{target: target, out: newTurnOutput(ctx, &out), diagnostics: newTurnOutput(ctx, &diagnostics)}
-			err = stream.follow(client, false, false, 20*time.Millisecond)
+			err = stream.follow(ctx, client, false, false, 20*time.Millisecond)
 			wantOut := "late output\n"
 			if tc.statusError {
 				wantOut = "late output"
@@ -250,6 +251,101 @@ func TestCLISilentSubscriptionKeepsFollowingAndPreservesFrameOrder(t *testing.T)
 				if err != nil || !strings.Contains(diagnostics.String(), "state=completed") {
 					t.Fatalf("status-only terminal = %v, stderr = %q", err, diagnostics.String())
 				}
+			}
+		})
+	}
+}
+
+func TestCLIStatusPrefixPreservesOutputAndFailureAfterPeerClose(t *testing.T) {
+	for _, code := range []string{"", "storage_error"} {
+		name := "terminal status"
+		if code != "" {
+			name = "status error"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := fixtureTurnContext(t)
+			conn, peer := net.Pipe()
+			defer conn.Close()
+			defer peer.Close()
+			deadline, _ := ctx.Deadline()
+			if err := peer.SetDeadline(deadline); err != nil {
+				t.Fatal(err)
+			}
+			read := func() localipc.Frame {
+				t.Helper()
+				frame, err := localipc.ReadFrame(peer)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return frame
+			}
+			send := func(frame localipc.Frame) {
+				t.Helper()
+				if err := localipc.WriteFrame(peer, frame); err != nil {
+					t.Fatal(err)
+				}
+			}
+			request := func(method string) localipc.Request {
+				t.Helper()
+				frame := read()
+				req, ok := frame.(localipc.Request)
+				if !ok || req.Method != method {
+					t.Fatalf("frame = %+v, want %s", frame, method)
+				}
+				return req
+			}
+			var out, diagnostics bytes.Buffer
+			done := make(chan error, 1)
+			go func() {
+				client, err := openTurnIPC(ctx, &coreConnection{conn: conn})
+				if err != nil {
+					done <- err
+					return
+				}
+				defer client.Close()
+				stream := turnStream{
+					target: localipc.RunParams{TreeID: fixtureTree, RunID: fixtureRun},
+					out:    newTurnOutput(ctx, &out), diagnostics: newTurnOutput(ctx, &diagnostics),
+				}
+				done <- stream.follow(ctx, client, false, false, 20*time.Millisecond)
+			}()
+			frame := read()
+			hello, ok := frame.(localipc.Hello)
+			if !ok {
+				t.Fatalf("first frame = %+v, want hello", frame)
+			}
+			send(localipc.HelloAck{Major: hello.Major, Minor: hello.Minor, Capabilities: hello.Capabilities, InstanceID: fixtureInstance})
+			rules := request(localipc.TurnRules)
+			send(localipc.Result{RequestID: rules.RequestID, Value: localipc.TurnRulesResult{
+				{TaskID: fixtureTree, StartSeq: 1, State: localipc.RulesUnrecorded},
+			}})
+			sub := request("subscribe")
+			send(localipc.Result{RequestID: sub.RequestID, Value: localipc.SubscribeResult{Mode: "replay", HeadSeq: 1}})
+			status := request("status")
+			event := func(seq int64, kind string, body any) {
+				t.Helper()
+				payload, err := json.Marshal(body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				send(localipc.Event{SubscriptionID: sub.RequestID, Event: localipc.TreeEvent{
+					TreeID: fixtureTree, Seq: seq, At: "2026-12-09T00:00:00Z", Type: kind, Payload: payload,
+				}})
+			}
+			const failure = "committed failure after the last delta"
+			event(2, "interaction.requested", map[string]string{
+				"run_id": fixtureRun, "task_id": fixtureTree, "kind": localipc.ApprovalKind, "id": "a-1",
+			})
+			event(3, "driver.event", map[string]any{"run_id": fixtureRun, "event": driver.Event{Type: "delta", Text: "last output"}})
+			event(4, "run.finished", map[string]string{"run_id": fixtureRun, "state": "failed", "error": failure})
+			if code == "" {
+				send(localipc.Result{RequestID: status.RequestID, Value: localipc.StatusResult{State: "failed"}})
+			} else {
+				send(localipc.Error{RequestID: status.RequestID, Code: code, Detail: "status unavailable"})
+			}
+			_ = peer.Close()
+			if err := waitForTurnExit(t, done); out.String() != "last output\n" || err == nil || err.Error() != failure {
+				t.Fatalf("stdout = %q, stderr = %q, error = %v", out.String(), diagnostics.String(), err)
 			}
 		})
 	}
@@ -377,6 +473,59 @@ func TestCLISnapshotChecksTheTargetAfterReceipt(t *testing.T) {
 					!strings.Contains(stderr, "Pending question question: Which option?") || strings.Contains(stderr, "private to another turn") || strings.Contains(stderr, "gone") {
 					t.Fatalf("snapshot pending diagnostics = %q", stderr)
 				}
+			}
+		})
+	}
+}
+
+func TestCLISnapshotStatusErrorPreservesCommittedTail(t *testing.T) {
+	for _, jsonMode := range []bool{false, true} {
+		name := "text"
+		if jsonMode {
+			name = "json"
+		}
+		t.Run(name, func(t *testing.T) {
+			var statusCalls atomic.Int32
+			var server *localipc.Server
+			host := fixtureTurnHost{
+				rules: fixtureRules(t, 1),
+				status: func(localipc.RunParams) (localipc.StatusResult, error) {
+					if statusCalls.Add(1) == 1 {
+						return localipc.StatusResult{State: "running"}, nil
+					}
+					publishFixtureDriver(t, server, 4, fixtureRun, driver.Event{Type: "delta", Text: "last output"})
+					publishTurnFixture(t, server, 5, "run.finished",
+						map[string]string{"run_id": fixtureRun, "state": "failed", "error": "committed failure"}, localipc.TreeView{})
+					return localipc.StatusResult{}, localipc.CommandError("storage_error")
+				},
+			}
+			server = newFixtureTurnServer(t, fixtureInstance, host)
+			if err := server.Seed(fixtureTree, 3, localipc.TreeView{TreeID: fixtureTree, Seq: 3,
+				PartialText: []localipc.PartialText{{TaskID: fixtureTree, Text: "snapshot text"}}}); err != nil {
+				t.Fatal(err)
+			}
+			var out, diagnostics bytes.Buffer
+			args := []string{fixtureTree, fixtureRun}
+			if jsonMode {
+				args = append([]string{"--json"}, args...)
+			}
+			err := runTurnCommand(fixtureTurnContext(t), "attach", args, &out, &diagnostics, fixtureTurnOpen(t, server))
+			if statusCalls.Load() != 2 || err == nil || strings.Contains(out.String(), "snapshot text") {
+				t.Fatalf("attach stdout = %q, stderr = %q, status calls = %d, error = %v", out.String(), diagnostics.String(), statusCalls.Load(), err)
+			}
+			if !jsonMode {
+				if out.String() != "last output\n" || err.Error() != "committed failure" || !strings.Contains(diagnostics.String(), "state=failed") {
+					t.Fatalf("committed tail stdout = %q, stderr = %q, error = %v", out.String(), diagnostics.String(), err)
+				}
+				return
+			}
+			wantError := errIncompleteTurnStream.Error() + "\ncommitted failure"
+			want := []map[string]any{
+				{"type": "session", "id": fixtureTree}, {"type": "delta", "text": "last output"},
+				{"type": "done", "session_id": fixtureTree, "error": wantError},
+			}
+			if !errors.Is(err, errIncompleteTurnStream) || err.Error() != wantError || !reflect.DeepEqual(readRunJSONLines(t, out.String()), want) {
+				t.Fatalf("committed JSON tail = %q, error = %v", out.String(), err)
 			}
 		})
 	}
