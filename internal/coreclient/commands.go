@@ -19,6 +19,11 @@ func (c *Client) LatestRoot(ctx context.Context, params localipc.LatestRootParam
 	return value, err
 }
 
+func (c *Client) RootView(ctx context.Context, params localipc.RootViewParams) (localipc.RootViewResult, error) {
+	value, _, err := query[localipc.RootViewResult](ctx, c, localipc.RootView, params)
+	return value, err
+}
+
 func (c *Client) TurnRules(ctx context.Context, params localipc.TurnRulesParams) (localipc.TurnRulesResult, error) {
 	value, _, err := query[localipc.TurnRulesResult](ctx, c, localipc.TurnRules, params)
 	return value, err

@@ -63,6 +63,14 @@ Core 只将首条事件为 `run.started` 的 v2 树纳入最近根查询。它�
 
 缺失或空的树根目录正常返回无匹配。正式树缺文件、提交标记失效或用到的首末行损坏时，查询继续寻找健康匹配并按 IPC 约定报告损坏。查询全程只读。`OpenReplay` 和追加仍校验完整提交前缀。[提交与回放](../../internal/session/tree_file.go)
 
+### 首屏回放与确认
+
+IPC 1.7 的 `root_view` 按工作区身份和树 ID 查询同一已提交边界上的根轮投影。目录别名可命中，搬迁和原址重建均失配。持久冷树或需同步的空闲树沿用 `status` 的回放路径，校验已提交前缀并忽略标记后的未提交尾部。打开冷树回放时发现提交前缀损坏，直接返回 `storage_error`。Core 用 `ConfirmEvent` 核对最后一条已提交事件，Unix 同步已有的发布目录。确认失败同样返回 `storage_error`，订阅头停留在之前已确认的位置。[首屏查询](architecture.md#根线程首屏查询) · [回放实现](../../internal/core/tree.go)
+
+确认后，Core 用 `Seed` 建立冷树的订阅起点，或用 `Publish` 发布空闲树新增的已确认事件。后续订阅可从查询返回的 `head_seq` 开始。查询只读日志与已有目录，不追加事件，也无需打开 Native Engine 或后端会话。临时 Core 在独立的内存树日志上提供同一查询。[确认实现](../../internal/session/tree_log.go) · [Core 查询实现](../../internal/core/root_view.go)
+
+### 轮次绑定与规则记录
+
 Core 在根节点的 `run.started` 和子任务的 `driver.event`（`event.type` 为 `task_start`）载荷中写入非敏感 `selection`。它记录 `driver`、`provider`、`model`（完整引用）、`role`、`requested_mode`、`effective_mode`、`effective_permission`（数值掩码）和 `backend_ref`（续接标识）。[选择记录](../../internal/driver/selection.go)
 
 Codex 与 Claude 的宿主 `tree_id` 和子节点 `task_id` 由 Core 分配，`backend_ref` 分别保存独立的官方线程或会话 UUID。新建官方子节点的 `task.admitted` 中 `backend_ref` 为空字符串，随后用 `task_start` 确认实际 UUID 并将子调用投影为 `running`。续接沿用已提交的实例、模型、UUID 和工具权限，官方实例保存模型上下文。冷重放从树日志恢复绑定、用量、规则状态和终态，官方后端身份按 `(driver, provider, backend_ref)` 确定。[官方绑定](../../internal/core/tree_handoff.go) · [子节点起始校验](../../internal/core/tree_scheduler.go) · [冷重放](../../internal/core/tree.go)

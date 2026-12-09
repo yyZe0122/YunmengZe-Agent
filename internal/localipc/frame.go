@@ -190,6 +190,10 @@ func checkRequestParams(method string, params any) error {
 		return checkTypedRequestParams(params, func(Empty) error { return nil })
 	case LatestRoot:
 		return checkTypedRequestParams(params, func(p LatestRootParams) error { return checkFrameStrings(p.Workspace) })
+	case RootView:
+		return checkTypedRequestParams(params, func(p RootViewParams) error {
+			return checkFrameStrings(p.Workspace, p.TreeID)
+		})
 	case methodStatus, methodCancelRun, GetTurnHandoff:
 		return checkTypedRequestParams(params, func(p RunParams) error {
 			return checkFrameStrings(p.TreeID, p.RunID)
@@ -297,6 +301,12 @@ func checkResultValue(value any) error {
 	case LatestRootResult:
 		return checkFrameStrings(v.RootID)
 	case *LatestRootResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case RootViewResult:
+		return v.RootView.validate()
+	case *RootViewResult:
 		if v != nil {
 			return checkResultValue(*v)
 		}

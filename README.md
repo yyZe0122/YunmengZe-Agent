@@ -177,9 +177,11 @@ The CLI uses IPC 1.6 to discover or start a local Core and follow turns. The TUI
 
 The persistent CLI uses v2 trees under `platform/v2/trees/` and the Core's private Native store under `platform/v2/native-sessions/`. `starscode sessions` and `starscode sessions check` still read the TUI's v1 Store under `sessions/`. To attach to a v2 turn, use the two IDs from its start receipt. [Session storage](docs/wiki/database.md)
 
-Local IPC 1.6 uses bounded JSON frames, version negotiation, idempotent commands and resumable tree subscriptions. A connection that negotiates `turn_deadline` can set a server-side wall-clock deadline with the optional `start_turn.timeout_ms` (1–86,400,000 ms). `turn_rules` allows paged queries of committed rule summaries and delivery states. [Local IPC protocol](docs/wiki/architecture.md#本机-ipc-线协议)
+Core supports local IPC 1.7, including bounded JSON frames, version negotiation, idempotent commands and resumable tree subscriptions. A connection that negotiates `turn_deadline` can set a server-side wall-clock deadline with the optional `start_turn.timeout_ms` (1–86,400,000 ms). `turn_rules` allows paged queries of committed rule summaries and delivery states. [Local IPC protocol](docs/wiki/architecture.md#本机-ipc-线协议)
 
 Connections that negotiate `latest_root` can query the most recently active v2 root for an absolute workspace path. Core ranks matching trees by the timestamp of each tree's last committed event using read-only access to their log boundaries. [Latest root query](docs/wiki/architecture.md#最近根查询)
+
+Connections that negotiate IPC 1.7 and `root_view` can query a v2 root by workspace and tree ID. The response includes the committed run, effective binding, task states, pending interactions and up to 8 KiB of root reply text. Core confirms a cold tree before returning its head, so the client can subscribe directly from `head_seq`. [Root view query](docs/wiki/architecture.md#根线程首屏查询)
 
 At an idle root-turn boundary, Core clients that negotiate `turn_handoff` and `turn_selection` can switch among Native, Codex and Claude within the same task tree. Use `prepare_handoff` to preview a draft or prepare edited text, confirm it in the next `start_turn.handoff`, and check delivery with `get_turn_handoff`. The target opens a fresh backend session. The root switches once `handoff.applied` commits. Core stores only handoff metadata, including SHA-256 digests, in the tree log. [Root turn handoff](docs/wiki/architecture.md#根轮交接与后端切换)
 

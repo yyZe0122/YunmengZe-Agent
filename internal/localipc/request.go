@@ -40,7 +40,7 @@ type Request struct {
 
 // For encoding, Result.Value accepts Empty, StatusResult, StartTurnResult,
 // SubscribeResult, TurnRulesResult, InteractionResult, PrepareHandoffResult,
-// TurnHandoffResult, LatestRootResult or non-nil pointers.
+// TurnHandoffResult, LatestRootResult, RootViewResult or non-nil pointers.
 type Result struct {
 	RequestID string `json:"request_id"`
 	Value     any    `json:"value"`
@@ -173,10 +173,19 @@ type DetailedError interface {
 func decodeRequest(o object, deferGatedParams bool) (Frame, error) {
 	var req Request
 	var raw json.RawMessage
-	if err := o.decode(map[string]any{
-		"instance_id": &req.InstanceID, "request_id": &req.RequestID,
-		"method": &req.Method, "params": &raw,
-	}, nil); err != nil {
+	if err := o.take("method", &req.Method); err != nil {
+		return nil, err
+	}
+	envelope := map[string]any{"instance_id": &req.InstanceID, "request_id": &req.RequestID}
+	deferRootView := deferGatedParams && req.Method == RootView
+	if deferRootView {
+		// The instance and capability gates run before interpreting the query.
+		raw = o["params"]
+		delete(o, "params")
+	} else {
+		envelope["params"] = &raw
+	}
+	if err := o.decode(envelope, nil); err != nil {
 		return nil, err
 	}
 	if err := checkInstanceID(req.InstanceID); err != nil {
@@ -185,7 +194,7 @@ func decodeRequest(o object, deferGatedParams bool) (Frame, error) {
 	if !validRequestID(req.RequestID) {
 		return nil, errors.New("localipc: invalid request_id")
 	}
-	if deferGatedParams && req.Method == LatestRoot {
+	if deferRootView || deferGatedParams && req.Method == LatestRoot {
 		req.Params = raw
 		return req, nil
 	}
@@ -211,6 +220,8 @@ func decodeParams(method string, o object, raw json.RawMessage) (any, error) {
 		return Empty{}, o.decode(nil, nil)
 	case LatestRoot:
 		return decodeLatestRootParams(o)
+	case RootView:
+		return decodeRootViewParams(o)
 	case methodStatus, methodCancelRun, GetTurnHandoff:
 		var p RunParams
 		err := o.decode(map[string]any{"tree_id": &p.TreeID, "run_id": &p.RunID}, nil)
@@ -342,6 +353,10 @@ func decodeResult(o object) (Frame, error) {
 	switch {
 	case len(value) == 0:
 		result.Value = Empty{}
+	case value[RootView] != nil:
+		var root RootViewResult
+		err = value.decode(map[string]any{RootView: &root.RootView}, nil)
+		result.Value = root
 	case value["interaction"] != nil:
 		var detail InteractionResult
 		err = value.decode(map[string]any{"interaction": &detail.Interaction}, nil)

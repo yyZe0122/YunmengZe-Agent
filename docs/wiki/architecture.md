@@ -68,11 +68,11 @@ providers 不依赖 tools，tools 不依赖 providerconfig。session 负责会�
 
 持久 CLI 拨号时如遇到 `ErrNotRunning`，会尝试通过当前二进制的内部入口 `core serve --config-dir` 启动后台 Core。监听胜者由操作系统用户和规范化配置目录确定，每次启动生成独立实例 ID。Core 与启动方终端的生命周期独立。[按需启动入口](../../cmd/starscode/core.go)
 
-启动、握手、`ping`、`status` 和 `latest_root` 无需 Engine。首次有效轮次从现有配置只读加载快照，同一代的 Engine 共用该快照。实际目录相同的工作区路径共用一次 Engine 装配。缺少配置或凭证时，新轮次返回错误。会话 Store 保持在 Engine 内部，持久 Core 的 Native 会话存入 `<config>/platform/v2/native-sessions/`。[工作区装配](../../internal/core/workspace.go)
+启动、握手、`ping`、`status`、`latest_root` 和 `root_view` 无需 Engine。首次有效轮次从现有配置只读加载快照，同一代的 Engine 共用该快照。实际目录相同的工作区路径共用一次 Engine 装配。缺少配置或凭证时，新轮次返回错误。会话 Store 保持在 Engine 内部，持久 Core 的 Native 会话存入 `<config>/platform/v2/native-sessions/`。[工作区装配](../../internal/core/workspace.go)
 
-每棵树同一时间持有一份运行租约。`start_turn` 提交并发布 `run.started` 后返回树 ID 和运行 ID。Driver 事件和 `run.finished` 按树序号追加，IPC 使用已提交事件的时间戳、序号和对应快照。快照按任务投影状态及截短正文。`status` 可装载冷树并建立订阅边界。新一代看到旧轮次尚无终态时返回 `run_unresolved`，后续查询重新读取日志。取消整轮须匹配树 ID 和运行 ID，轮次在 Driver 退出且终态发布后归还租约。[运行租约](../../internal/core/turn.go) · [树发布与重放](../../internal/core/tree.go)
+每棵树同一时间持有一份运行租约。`start_turn` 提交并发布 `run.started` 后返回树 ID 和运行 ID。Driver 事件和 `run.finished` 按树序号追加，IPC 使用已提交事件的时间戳、序号和对应快照。快照按任务投影状态及截短正文。`status` 和 `root_view` 可装载冷树并建立订阅边界。新一代看到旧轮次尚无终态时返回 `run_unresolved`，后续查询重新读取日志。取消整轮须匹配树 ID 和运行 ID，轮次在 Driver 退出且终态发布后归还租约。[运行租约](../../internal/core/turn.go) · [树发布与重放](../../internal/core/tree.go)
 
-持久 Core 持续空闲 60 秒后停止接入并撤下监听端点。连接、待处理写请求、最近根查询、工作区装配和运行中的轮次都算活动。持久 CLI 断连只释放连接与订阅。空闲退出和宿主调用 `Close` 共用一次关停，从首次触发起给全部 Engine、官方 Driver 受管进程回收、终态补写和传输清理同一个 3 秒截止时间。超时返回可识别的截止错误，正在使用的存储由写者保留。[Core 关停](../../internal/core/core.go) · [轮次收尾](../../internal/core/scheduler_turn.go)
+持久 Core 持续空闲 60 秒后停止接入并撤下监听端点。连接、待处理写请求、最近根与首屏查询、工作区装配和运行中的轮次都算活动。持久 CLI 断连只释放连接与订阅。空闲退出和宿主调用 `Close` 共用一次关停，从首次触发起给全部 Engine、官方 Driver 受管进程回收、终态补写和传输清理同一个 3 秒截止时间。超时返回可识别的截止错误，正在使用的存储由写者保留。[Core 关停](../../internal/core/core.go) · [轮次收尾](../../internal/core/scheduler_turn.go)
 
 `run --ephemeral` 在客户端进程中通过 `net.Pipe` 接入同一 IPC 服务端。Core 使用 `session.NewMemoryTreeLog()`，Native Engine 使用 `agent.OpenOptions{Ephemeral: true}`，配置通过 `LoadSnapshot` 只读加载。临时 Core 跳过端点解析与监听、人工交互回调、配置模板、认证目录和运行日志。断连或客户端取消上下文即触发同一 3 秒关停流程。官方 Driver 与独立 worktree 要求持久 Core。[临时 Core](../../internal/core/ephemeral.go) · [工作区装配](../../internal/core/workspace.go)
 
@@ -291,7 +291,7 @@ Core 通过 `StartTrackedWithCleanup` 启动全部自有 Git 命令，包括探�
 
 每帧以 4 字节大端整数记录载荷长度，随后是 1 字节至 1 MiB 的 UTF-8 JSON 对象。`kind` 区分握手、请求、回执、快照和事件。固定字段区分大小写，事件 `payload` 保留原始 JSON 值。所有树游标在线上使用十进制字符串。[帧编解码](../../internal/localipc/frame.go)
 
-首帧 `hello` 按连接协商版本和双方支持的能力，`hello_ack` 返回协商结果及实例 ID。当前版本为 1.6，可向后协商 1.0–1.5。握手及每次写帧限 5 秒，握手后读帧从首字节开始计时，空闲连接可以继续等待。[连接状态机](../../internal/localipc/protocol.go)
+首帧 `hello` 按连接协商版本和双方支持的能力，`hello_ack` 返回协商结果及实例 ID。当前 Core 版本为 1.7，可向后协商 1.0–1.6，现役 CLI 使用 1.6。握手及每次写帧限 5 秒，握手后读帧从首字节开始计时，空闲连接可以继续等待。[连接状态机](../../internal/localipc/protocol.go)
 
 `start_turn` 可带五个可选字符串 `driver`、`provider`、`model`、`mode` 和 `role`。客户端在写帧前、服务端在登记写请求前检查该连接是否协商到至少 1.1 且包含 `turn_selection`。未经协商使用任一新字段会返回 `unsupported_command`，显式填写默认值也适用。1.0 请求格式仍可用，新字段参与类型化参数摘要。[写请求参数](../../internal/localipc/request.go)
 
@@ -320,6 +320,26 @@ CLI 用 `turn_rules` 查根轮的起始序号，从该序号订阅，并按 `run
 协商 IPC 1.6 和 `latest_root` 后，可发送同名只读请求。`params` 只含 `workspace`，须为现有目录的绝对路径。空路径、相对路径、缺失目录或普通文件返回 `invalid_workspace`，字段格式错误返回 `protocol_error`。能力由双方声明，未协商时客户端在写帧前、服务端在解析查询参数前返回 `unsupported_command`。旧实例请求返回 `instance_changed`，Core 关停时查询返回 `core_closing`。[查询协议](../../internal/localipc/request.go) · [能力门控](../../internal/localipc/protocol.go)
 
 结果 `{"root_id":"<ID>"}` 中的 ID 是 32 位小写十六进制 v2 树 ID。干净的无匹配返回 `{"root_id":""}`。找到健康匹配且有无法排除的坏树时，结果带 `"partial":true` 和非空 `root_id`。存在无法排除的坏树且没有健康匹配时返回 `storage_error`。每次查询都读取当次所见的提交边界，相同请求 ID 可以重查且无需写回执。[根查询实现](../../internal/core/latest_root.go) · [树日志查询](database.md#最近树查询)
+
+### 根线程首屏查询
+
+`root_view` 要求至少 IPC 1.7 且双方声明同名能力。`params` 仅含现有绝对目录 `workspace` 和 32 位小写十六进制 `tree_id`。缺少所需能力时，客户端在写帧前、服务端在解析查询参数前返回 `unsupported_command`。旧实例 ID 优先返回 `instance_changed`。畸形字段返回 `protocol_error`，非法目录返回 `invalid_workspace`。[能力门控](../../internal/localipc/protocol.go) · [查询格式](../../internal/localipc/root_view.go)
+
+成功响应的 `value` 只有 `root_view`。该对象中的字段来自同一个已提交树头。
+
+| 字段 | 值 |
+| --- | --- |
+| `tree_id`、`run_id` | 32 位小写十六进制 ID。轮次取当前已提交的活动轮，空闲时取最近已提交轮。 |
+| `start_seq`、`head_seq` | 根轮起始序号和当前树头，均为规范十进制字符串，且满足 `1 ≤ start_seq ≤ head_seq`。 |
+| `state` | `running`、`completed`、`failed` 或 `cancelled`。根排队和等待人工应答仍属于 `running`。 |
+| `selection` | 当前生效的 `driver`、`provider`、`model`、`role`、`requested_mode`、`effective_mode`、`effective_permission` 和原始 `backend_ref`。 |
+| `handoff_state` | 交接轮的 `pending`、`applied` 或 `unconfirmed`。普通轮省略。只有提交 `handoff.applied` 后，根绑定才切换到目标。 |
+| `tree_state`、`pending` | 按投影原序返回至多 256 个节点，每节点至多一个审批或提问占位。空数组编码为 `[]`。节点含 `task_id`、`parent_task_id` 和 `state`，根的父 ID 为空字符串。待项含 `kind`、`id` 和 `task_id`。 |
+| `root_reply` | `{text, truncated}`，取根任务的可见正文前缀，最多 8192 UTF-8 字节并保留完整字符。无正文时为 `{"text":"","truncated":false}`。 |
+
+查询缺树、非根记录或目录身份失配均返回无详情的 `not_found`。缺少已记录绑定的过渡树返回 `unsupported_session`。已提交的活动轮缺少本代匹配租约时返回 `run_unresolved`，包括 Core 换代后仍无终态的旧轮。日志、提交标记或目录确认失败以及已封树返回 `storage_error`。关停返回 `core_closing`。[Core 首屏查询](../../internal/core/root_view.go) · [冷树确认](database.md#首屏回放与确认)
+
+首屏查询确认冷树并建立订阅头，客户端可直接调用 `subscribe` 并令 `after_seq=head_seq`，从下一条事件开始接收。游标超出 64 帧或 4 MiB 的历史窗口后，订阅返回快照，客户端可再次查询 `root_view` 以关联轮次与绑定。查询可复用请求 ID 读取新提交，且无需写回执。服务端在编码中计入 JSON 转义，最终结果载荷最多 1 MiB。宿主结果非法返回 `invalid_result`，超出载荷上限返回 `receipt_too_large`。[发布与订阅](../../internal/localipc/subscription.go) · [结果帧](../../internal/localipc/frame.go)
 
 ### 轮次交接请求
 

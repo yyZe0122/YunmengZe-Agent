@@ -224,12 +224,13 @@ func (c *Core) loadTree(t *turnTree) (*treeState, error) {
 	if t.lease.Load() != nil {
 		return t.state, nil
 	}
-	return c.syncTree(t)
+	return c.syncTree(t, nil)
 }
 
 // syncTree validates and confirms the whole new boundary before publishing
-// any part of it. The caller holds t.mu.
-func (c *Core) syncTree(t *turnTree) (*treeState, error) {
+// any part of it. matchWorkspace, when supplied, gates the first cold event.
+// The caller holds t.mu.
+func (c *Core) syncTree(t *turnTree, matchWorkspace func(path, id string) bool) (*treeState, error) {
 	state := t.state
 	if !t.seeded {
 		state = emptyTree(t.id)
@@ -283,6 +284,12 @@ func (c *Core) syncTree(t *turnTree) (*treeState, error) {
 			view, err := state.project(row.Seq, record, c.drivers)
 			if err != nil {
 				return nil, commandError(errStorage, err)
+			}
+			if row.Seq == 1 && matchWorkspace != nil {
+				start := record.(startRecord)
+				if !matchWorkspace(start.Workspace, start.WorkspaceID) {
+					return nil, errNotFound
+				}
 			}
 			if err := checkFrames(view, row.Type, row.Payload); err != nil {
 				return nil, commandError(errStorage, err)

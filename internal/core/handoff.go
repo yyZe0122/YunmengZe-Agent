@@ -179,6 +179,16 @@ func handoffSelection(s driver.Selection) localipc.HandoffSelection {
 	}
 }
 
+func (a handoffAttempt) deliveryState(run string) string {
+	if a.appliedSeq > 0 {
+		return localipc.HandoffApplied
+	}
+	if run == running {
+		return localipc.HandoffPending
+	}
+	return localipc.HandoffUnconfirmed
+}
+
 func (c *Core) GetTurnHandoff(params localipc.RunParams) (localipc.TurnHandoffResult, error) {
 	var result localipc.TurnHandoffResult
 	if !idPattern.MatchString(params.TreeID) || !idPattern.MatchString(params.RunID) {
@@ -205,12 +215,9 @@ func (c *Core) GetTurnHandoff(params localipc.RunParams) (localipc.TurnHandoffRe
 	}
 	if attempt, ok := state.handoffs[params.RunID]; ok {
 		view := localipc.TurnHandoffRecord{HandoffMetadata: attempt.record.view(attempt.target),
-			State: localipc.HandoffUnconfirmed, Effective: attempt.record.Source.view()}
-		if attempt.appliedSeq > 0 {
-			view.State = localipc.HandoffApplied
+			State: attempt.deliveryState(run), Effective: attempt.record.Source.view()}
+		if view.State == localipc.HandoffApplied {
 			view.Effective = rootBinding{Seq: attempt.appliedSeq, Selection: selectionRecord(attempt.target)}.view()
-		} else if run == running {
-			view.State = localipc.HandoffPending
 		}
 		result.Handoff = &view
 	}
