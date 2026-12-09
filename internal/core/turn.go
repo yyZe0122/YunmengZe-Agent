@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/acp"
 	"github.com/yyZe0122/starscode/v2/internal/driver/claude"
 	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
@@ -61,17 +62,18 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (_ localipc.StartTurnR
 	}
 
 	var (
-		w         *workspace
-		t         *turnTree
-		r         *turn
-		treeID    string
-		handle    driver.Handle
-		selection driver.Selection
-		rules     rulesRecord
-		limits    treeLimits
-		budget    budgetRecord
-		handoff   *handoffRecord
-		accepted  bool
+		w          *workspace
+		t          *turnTree
+		r          *turn
+		treeID     string
+		handle     driver.Handle
+		selection  driver.Selection
+		rules      rulesRecord
+		limits     treeLimits
+		budget     budgetRecord
+		handoff    *handoffRecord
+		acpProfile *acpProfileRecord
+		accepted   bool
 	)
 	var closeCtx context.Context = c.cutoff
 	var stopClose context.CancelFunc
@@ -83,7 +85,7 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (_ localipc.StartTurnR
 			if err := handle.Close(closeCtx); err != nil {
 				c.recordShutdownError(err)
 				switch handle.(type) {
-				case *codex.Handle, *claude.Handle:
+				case *codex.Handle, *claude.Handle, *acp.Handle:
 					resultErr = errors.Join(resultErr, err)
 				}
 			}
@@ -106,6 +108,7 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (_ localipc.StartTurnR
 		selection = choice.spec.Selection
 		rules = rulesRecord(choice.spec.Rules.Summary())
 		limits, budget = choice.limits, choice.budget
+		acpProfile = choice.acpProfile
 		if selection.Driver == driver.NativeID {
 			w, err = c.workspace(path, info, id)
 			if err != nil {
@@ -226,6 +229,7 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (_ localipc.StartTurnR
 			}
 		}
 		limits, budget = choice.limits, choice.budget
+		acpProfile = choice.acpProfile
 		if err := state.checkTreeFit(limits); err != nil {
 			return noRun, selectionFailure(err)
 		}
@@ -251,6 +255,14 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (_ localipc.StartTurnR
 			handle, err = backend.Open(c.life, choice.spec)
 		} else {
 			bound := state.rootBackends[identityOf(previous)]
+			if acpProfile != nil {
+				if bound.acpProfile != *acpProfile {
+					return noRun, selectionFailure(driver.BindingMismatch)
+				}
+				if bound.ruleFree {
+					backend = backend.(acp.Driver).WithVerifiedRuleFreeRef(previous.BackendRef)
+				}
+			}
 			choice.spec.PriorUsage = bound.usage
 			choice.spec.TaskRegistered = bound.permission&driver.Task != 0
 			handle, err = backend.Resume(c.life, previous.BackendRef, choice.spec)
@@ -277,7 +289,7 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (_ localipc.StartTurnR
 		}
 		return noRun, errWorkspaceMismatch
 	}
-	if !driver.SelectionValue(selection.BackendRef) {
+	if !validBackendReference(selection) {
 		return noRun, c.driverFailure(errors.New("driver returned an invalid backend reference"))
 	}
 	if !c.beginActivity() {
@@ -286,7 +298,7 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (_ localipc.StartTurnR
 	started := startRecord{
 		RunID: r.id, InstanceID: c.instance, Workspace: r.workspace, WorkspaceID: r.workspaceID,
 		Selection: selectionRecord(selection), Handoff: handoff, Rules: &rules, Limits: &limits, Budget: &budget, SchedulerVersion: schedulerVersion,
-		WorktreeVersion: worktreeVersion, InteractionVersion: interactionVersion,
+		WorktreeVersion: worktreeVersion, InteractionVersion: interactionVersion, ACPProfile: acpProfile,
 	}
 	at := time.Now()
 	appendCtx := c.life

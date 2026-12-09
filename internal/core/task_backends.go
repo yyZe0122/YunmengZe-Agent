@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/acp"
 	"github.com/yyZe0122/starscode/v2/internal/driver/claude"
 	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
@@ -12,6 +13,9 @@ import (
 
 func (c *Core) runOfficialChild(call *scheduledCall, node *AdmittedNode, prompt string, opts driver.TurnOptions, finish *finishRecord) (_ string, err error) {
 	selected := node.Selection
+	if selected.Driver == acp.ID {
+		return "", driver.PermissionUnsupported
+	}
 	snapshot, err := c.loadSnapshot()
 	if err != nil {
 		return "", err

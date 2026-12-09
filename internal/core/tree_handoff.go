@@ -4,6 +4,7 @@ import (
 	"errors"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/acp"
 	"github.com/yyZe0122/starscode/v2/internal/driver/claude"
 	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
@@ -61,6 +62,8 @@ func identityOf(s driver.Selection) backendIdentity {
 type rootBackend struct {
 	permission driver.Permission
 	usage      providerapi.Usage
+	acpProfile acpProfileRecord
+	ruleFree   bool
 }
 
 func (s *treeState) rootBinding() rootBinding {
@@ -125,11 +128,20 @@ func (s *treeState) backendRefUsed(excludeTask string, selection driver.Selectio
 	return false
 }
 
-func (s *treeState) rememberRootBackend(selected driver.Selection) {
-	key := identityOf(selected)
-	if _, known := s.rootBackends[key]; !known && selected.BackendRef != "" {
-		s.rootBackends[key] = rootBackend{permission: selected.Permission}
+func (s *treeState) rememberRootBackend(selected driver.Selection, row startRecord) {
+	if selected.BackendRef == "" {
+		return
 	}
+	key := identityOf(selected)
+	bound, known := s.rootBackends[key]
+	if !known {
+		bound.permission = selected.Permission
+	}
+	if row.ACPProfile != nil {
+		bound.acpProfile = *row.ACPProfile
+		bound.ruleFree = (!known || bound.ruleFree) && row.Rules.Bytes == 0
+	}
+	s.rootBackends[key] = bound
 }
 
 func (s *treeState) setRootBinding(seq int64, selected driver.Selection) {
@@ -168,6 +180,8 @@ func validBackendReference(s driver.Selection) bool {
 		return codex.ValidThreadID(s.BackendRef)
 	case claude.ID:
 		return claude.ValidSessionID(s.BackendRef)
+	case acp.ID:
+		return acp.ValidSessionID(s.BackendRef)
 	default:
 		return driver.SelectionValue(s.BackendRef)
 	}

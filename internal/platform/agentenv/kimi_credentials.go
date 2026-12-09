@@ -9,7 +9,10 @@ import (
 )
 
 func (p directoryPolicy) checkKimiAuthEntries(root string) ([]launchDirectory, error) {
-	for _, name := range []string{"config.toml", "mcp.json", "device_id", "AGENTS.md"} {
+	if err := p.rejectKimiEntries(root, "mcp.json"); err != nil {
+		return nil, err
+	}
+	for _, name := range []string{"config.toml", "device_id", "AGENTS.md"} {
 		if err := p.checkCredential(filepath.Join(root, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("%s: %w", name, err)
 		}

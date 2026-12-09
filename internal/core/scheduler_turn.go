@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/acp"
 	"github.com/yyZe0122/starscode/v2/internal/driver/claude"
 	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
@@ -65,6 +66,8 @@ func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, hand
 		if interrupted {
 			finish.Usage = h.InterruptedUsage()
 		}
+	case *acp.Handle:
+		finish.ReclaimScope = h.ReclaimScope()
 	}
 	if finish.ReclaimScope != "" {
 		var reclaimErr *proctree.CleanupError
@@ -204,7 +207,8 @@ func (c *Core) turnOptions(call *scheduledCall) driver.TurnOptions {
 				c.expireCallLocked(call, signal.At)
 				if !call.retired {
 					reason := cancelFailure
-					if errors.Is(signal.Cause, codex.ErrInterrupted) || errors.Is(signal.Cause, claude.ErrInterrupted) {
+					if errors.Is(signal.Cause, codex.ErrInterrupted) || errors.Is(signal.Cause, claude.ErrInterrupted) ||
+						errors.Is(signal.Cause, acp.ErrInterrupted) {
 						reason = cancelBackendInterrupted
 					}
 					c.cancelCallLocked(call, reason, signal)

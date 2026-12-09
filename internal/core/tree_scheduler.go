@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/acp"
 	"github.com/yyZe0122/starscode/v2/internal/driver/claude"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 )
@@ -74,6 +75,7 @@ func (s *treeState) checkTaskCancel(row taskCancelRecord) error {
 		}
 	case cancelBackendInterrupted:
 		if !isOfficialDriver(call.selection.Driver) || !call.started || !s.rulesReady(row.TaskID) ||
+			(call.selection.Driver == acp.ID && row.TaskID != s.view.TreeID) ||
 			(call.selection.Driver == claude.ID && !s.handoffReady()) {
 			return errors.New("backend interruption requires a started official turn with confirmed rules")
 		}

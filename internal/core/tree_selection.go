@@ -9,6 +9,7 @@ import (
 	"slices"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/acp"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 )
 
@@ -17,12 +18,19 @@ import (
 type selectionRecord driver.Selection
 
 func (s *selectionRecord) UnmarshalJSON(raw []byte) error {
+	var ref json.RawMessage
 	if err := decodeRecordFields(raw, map[string]any{
 		"driver": &s.Driver, "provider": &s.Provider, "model": &s.Model, "role": &s.Role,
 		"requested_mode": &s.RequestedMode, "effective_mode": &s.Mode,
-		"effective_permission": &s.Permission, "backend_ref": &s.BackendRef,
+		"effective_permission": &s.Permission, "backend_ref": &ref,
 	}, nil); err != nil {
 		return err
+	}
+	if err := json.Unmarshal(ref, &s.BackendRef); err != nil {
+		return err
+	}
+	if s.Driver == acp.ID && !losslessACPRef(ref, s.BackendRef) {
+		return errors.New("invalid Unicode in committed ACP reference")
 	}
 	return validateRecordedSelection(driver.Selection(*s))
 }
@@ -72,8 +80,12 @@ func decodeRecordFields(raw []byte, required, optional map[string]any) error {
 
 func validateRecordedSelection(s driver.Selection) error {
 	provider, _, ok := driver.SplitModelRef(s.Model)
+	validRef := driver.SelectionValue(s.BackendRef)
+	if s.Driver == acp.ID {
+		validRef = acp.ValidSessionID(s.BackendRef)
+	}
 	if !ok || provider != s.Provider || !driver.SelectionValue(s.Driver) ||
-		!driver.ValidRole(s.Role) || (!driver.SelectionValue(s.BackendRef) && !(isOfficialDriver(s.Driver) && s.BackendRef == "")) ||
+		!driver.ValidRole(s.Role) || (!validRef && !(isOfficialDriver(s.Driver) && s.BackendRef == "")) ||
 		!s.RequestedMode.Valid() || !s.Mode.Valid() || s.Permission&^driver.AllEffects != 0 {
 		return errors.New("invalid committed selection")
 	}

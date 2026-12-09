@@ -186,8 +186,12 @@ func (s *treeState) checkRulesReceipt(row rulesReceiptRecord) error {
 	if s.schedulerVersion != 0 && (s.calls[row.TaskID].state != running || s.cancelledScope(row.TaskID)) {
 		return errors.New("rules receipt requires a running task")
 	}
+	selected := s.calls[row.TaskID].selection
+	if s.rootBackends[identityOf(selected)].acpProfile.Name == providerconfig.KimiCodeACPProfile {
+		return errors.New("kimi-code cannot acknowledge nonempty system rules")
+	}
 	method := driver.NativeSystemPrompt
-	if selected := s.calls[row.TaskID].selection.Driver; selected != "" && selected != driver.NativeID {
+	if selected.Driver != "" && selected.Driver != driver.NativeID {
 		method = driver.DriverInput
 	}
 	for _, start := range slices.Backward(s.ruleStarts[row.RunID]) {
@@ -206,7 +210,22 @@ func (s *treeState) checkRulesReceipt(row rulesReceiptRecord) error {
 func (s *treeState) rulesReady(taskID string) bool {
 	for _, start := range slices.Backward(s.ruleStarts[s.active]) {
 		if start.taskID == taskID {
-			return start.rules != nil && (start.applied || start.rules.Bytes == 0)
+			if start.rules == nil {
+				return false
+			}
+			if start.applied {
+				return true
+			}
+			if start.rules.Bytes != 0 {
+				return false
+			}
+			if taskID == s.view.TreeID {
+				bound := s.rootBackends[identityOf(s.calls[taskID].selection)]
+				if bound.acpProfile.Name == providerconfig.KimiCodeACPProfile && !bound.ruleFree {
+					return false
+				}
+			}
+			return true
 		}
 	}
 	return false

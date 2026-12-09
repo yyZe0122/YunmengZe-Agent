@@ -385,8 +385,14 @@ func TestCoreRegistersCodexAndKeepsNativeDefault(t *testing.T) {
 		t.Error("official provider reached the Native Engine factory")
 		return nil, errors.New("unexpected factory call")
 	})
-	if _, ok := c.drivers["codex"]; len(c.drivers) != 2 || !ok {
+	wantDrivers := []string{driver.NativeID, providerconfig.CodexDriver, providerconfig.ClaudeDriver, providerconfig.ACPDriver}
+	if len(c.drivers) != len(wantDrivers) {
 		t.Fatalf("unexpected production drivers: %v", c.drivers)
+	}
+	for _, id := range wantDrivers {
+		if _, ok := c.drivers[id]; !ok {
+			t.Fatalf("missing production driver %q", id)
+		}
 	}
 	p := localipc.StartTurnParams{Workspace: workspace, Input: "run", Driver: new("codex")}
 	_, err := c.StartTurn(p)

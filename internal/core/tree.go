@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/acp"
 	"github.com/yyZe0122/starscode/v2/internal/driver/claude"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
@@ -118,18 +119,19 @@ type treeState struct {
 }
 
 type startRecord struct {
-	RunID              string          `json:"run_id"`
-	InstanceID         string          `json:"instance_id"`
-	Workspace          string          `json:"workspace"`
-	WorkspaceID        string          `json:"workspace_id"`
-	Selection          selectionRecord `json:"selection,omitzero"`
-	Handoff            *handoffRecord  `json:"handoff,omitempty"`
-	Rules              *rulesRecord    `json:"rules,omitempty"`
-	Limits             *treeLimits     `json:"tree_limits,omitempty"`
-	Budget             *budgetRecord   `json:"budget,omitempty"`
-	SchedulerVersion   int             `json:"scheduler_version,omitempty"`
-	WorktreeVersion    int             `json:"worktree_version,omitempty"`
-	InteractionVersion int             `json:"interaction_version,omitempty"`
+	RunID              string            `json:"run_id"`
+	InstanceID         string            `json:"instance_id"`
+	Workspace          string            `json:"workspace"`
+	WorkspaceID        string            `json:"workspace_id"`
+	Selection          selectionRecord   `json:"selection,omitzero"`
+	Handoff            *handoffRecord    `json:"handoff,omitempty"`
+	Rules              *rulesRecord      `json:"rules,omitempty"`
+	Limits             *treeLimits       `json:"tree_limits,omitempty"`
+	Budget             *budgetRecord     `json:"budget,omitempty"`
+	SchedulerVersion   int               `json:"scheduler_version,omitempty"`
+	WorktreeVersion    int               `json:"worktree_version,omitempty"`
+	InteractionVersion int               `json:"interaction_version,omitempty"`
+	ACPProfile         *acpProfileRecord `json:"acp_profile,omitempty"`
 }
 
 type outputRecord struct {
@@ -361,7 +363,7 @@ func decodeVersionedTreeRecord(row session.TreeEvent, interactions int) (any, er
 			"workspace": &record.Workspace, "workspace_id": &record.WorkspaceID,
 		}, map[string]any{"selection": &record.Selection, "rules": &record.Rules, "tree_limits": &record.Limits,
 			"budget": &record.Budget, "scheduler_version": &version, "worktree_version": &worktrees,
-			"interaction_version": &interactions, "handoff": &record.Handoff})
+			"interaction_version": &interactions, "handoff": &record.Handoff, "acp_profile": &record.ACPProfile})
 		if err == nil && version != nil {
 			record.SchedulerVersion = *version
 			if *version != schedulerVersion {
@@ -611,8 +613,12 @@ func (s *treeState) project(seq int64, record any, drivers map[string]registered
 		if err := s.checkRootRules(row); err != nil {
 			return bad, err
 		}
+		if err := s.checkACPProfile(row); err != nil {
+			return bad, err
+		}
 		if isOfficialDriver(row.Selection.Driver) && (row.SchedulerVersion != schedulerVersion || row.Budget == nil || row.Budget.LimitedSteps ||
-			(row.Selection.Driver == claude.ID || row.Selection.Permission&driver.Task != 0) && row.InteractionVersion != interactionVersion) {
+			(row.Selection.Driver == claude.ID || row.Selection.Driver == acp.ID || row.Selection.Permission&driver.Task != 0) &&
+				row.InteractionVersion != interactionVersion) {
 			return bad, errors.New("invalid committed official root scheduler, interaction version or step budget")
 		}
 		if err := s.checkRootBudget(row); err != nil {
@@ -677,6 +683,9 @@ func (s *treeState) project(seq int64, record any, drivers map[string]registered
 		}
 		id := s.outputTaskID(e)
 		driverID := s.calls[id].selection.Driver
+		if driverID == acp.ID && (e.Type == "usage" || e.Usage != nil) {
+			return bad, errors.New("ACP does not record billable usage")
+		}
 		if isOfficialDriver(driverID) && e.Type == "task_end" {
 			if err := checkReclaim(string(e.State), row.ReclaimScope, row.ReclaimError); err != nil {
 				return bad, err
@@ -839,7 +848,7 @@ func (s *treeState) apply(view localipc.TreeView, record any) {
 		s.lastRun = row.RunID
 		s.runs[row.RunID] = running
 		selected := driver.Selection(row.Selection)
-		s.rememberRootBackend(selected)
+		s.rememberRootBackend(selected, row)
 		if row.Handoff != nil {
 			s.handoffs[row.RunID] = handoffAttempt{record: *row.Handoff, target: selected}
 		} else {

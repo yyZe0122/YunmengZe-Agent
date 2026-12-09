@@ -6,6 +6,7 @@ import (
 	"strconv"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/acp"
 	"github.com/yyZe0122/starscode/v2/internal/driver/claude"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 )
@@ -54,7 +55,8 @@ func (s *treeState) interactionPath(ref driver.ParentRef) ([]localipc.LineageEnt
 		s.interactionVersion != interactionVersion || s.cancelledScope(ref.TaskID) || !s.handoffReady() {
 		return nil, 0, driver.TaskParentMismatch
 	}
-	if s.calls[ref.TaskID].selection.Driver == claude.ID && !s.rulesReady(ref.TaskID) {
+	driverID := s.calls[ref.TaskID].selection.Driver
+	if (driverID == claude.ID || driverID == acp.ID) && !s.rulesReady(ref.TaskID) {
 		return nil, 0, driver.TaskParentMismatch
 	}
 	effects := driver.AllEffects
@@ -106,7 +108,8 @@ func (s *treeState) projectInteractionRequest(view localipc.TreeView, row intera
 			return bad, errors.New("invalid committed approval request")
 		}
 	case localipc.QuestionKind:
-		if row.Effects != nil || row.OptionCount == nil || *row.OptionCount < 0 || *row.OptionCount > maxQuestionOptions || row.Multiple == nil {
+		if call.selection.Driver == acp.ID || row.Effects != nil || row.OptionCount == nil || *row.OptionCount < 0 ||
+			*row.OptionCount > maxQuestionOptions || row.Multiple == nil {
 			return bad, errors.New("invalid committed question request")
 		}
 	default:

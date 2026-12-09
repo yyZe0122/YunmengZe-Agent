@@ -6,6 +6,53 @@ import (
 	"testing"
 )
 
+func TestPrepareKimiCodeRejectsAnyInstanceMCPEntry(t *testing.T) {
+	for _, kind := range []string{"file", "directory", "file symlink", "dangling symlink", "directory redirect"} {
+		t.Run(kind, func(t *testing.T) {
+			f, program := newKimiFixture(t)
+			a, _ := kimiInstances(t, f, program)
+			launch, err := Prepare(a, f.config, f.workspace, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			entry := filepath.Join(launch.AuthDir, "mcp.json")
+			target := filepath.Join(f.base, "mcp-target")
+			marker := entry
+			switch kind {
+			case "directory":
+				mkdirFixture(t, entry)
+				marker = filepath.Join(entry, "marker")
+			case "file symlink", "dangling symlink":
+				marker = target
+				linkTestFile(t, target, entry)
+			case "directory redirect":
+				mkdirFixture(t, target)
+				linkTestDirectory(t, target, entry)
+				marker = filepath.Join(target, "marker")
+			}
+			var security string
+			if kind != "dangling symlink" {
+				writeFixture(t, marker, "mcp-sentinel")
+				security = entrySecurity(t, marker)
+			}
+			before, err := os.Lstat(entry)
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireRejectedLaunch(t, a, f.config, f.workspace, false, "external entry mcp.json is present")
+			after, err := os.Lstat(entry)
+			if err != nil || !os.SameFile(before, after) || before.Mode() != after.Mode() {
+				t.Fatalf("preparation changed the rejected entry: %v", err)
+			}
+			if kind == "dangling symlink" {
+				requireAbsent(t, target)
+			} else {
+				checkUnchangedKimiCredential(t, marker, "mcp-sentinel", security)
+			}
+		})
+	}
+}
+
 func TestPrepareKimiCodeRejectsAuthenticationParentLink(t *testing.T) {
 	f, program := newKimiFixture(t)
 	a, b := kimiInstances(t, f, program)
@@ -89,7 +136,6 @@ func TestPrepareKimiCodeRejectsInvalidCredentialFiles(t *testing.T) {
 func TestPrepareKimiCodeRejectsAdditionalAuthEntryRedirects(t *testing.T) {
 	for _, test := range []struct{ name, relative, detail string }{
 		{"provider config", "config.toml", "config.toml"},
-		{"user MCP config", "mcp.json", "mcp.json"},
 		{"credentials root", "credentials", "credentials"},
 		{"MCP credentials root", "credentials/mcp", "credentials/mcp"},
 		{"MCP credential", "credentials/mcp/server.json", "credentials/mcp"},

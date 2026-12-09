@@ -7,10 +7,12 @@ import (
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/acp"
 	"github.com/yyZe0122/starscode/v2/internal/driver/claude"
 	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 	"github.com/yyZe0122/starscode/v2/internal/driver/native"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
 
@@ -32,6 +34,7 @@ func registerDrivers(extra []driverRegistration) (map[string]registeredDriver, e
 		},
 		codex.ID:  {capabilities: (codex.Driver{}).Describe()},
 		claude.ID: {capabilities: (claude.Driver{}).Describe()},
+		acp.ID:    {capabilities: (acp.Driver{}).Describe()},
 	}
 	for _, entry := range extra {
 		if _, exists := registered[entry.id]; exists {
@@ -48,37 +51,51 @@ func registerDrivers(extra []driverRegistration) (map[string]registeredDriver, e
 }
 
 type rootChoice struct {
-	spec     driver.TurnSpec
-	adapter  registeredDriver
-	resolved *providerconfig.Resolved
-	official driver.Driver
-	limits   treeLimits
-	budget   budgetRecord
+	spec       driver.TurnSpec
+	adapter    registeredDriver
+	resolved   *providerconfig.Resolved
+	official   driver.Driver
+	acpProfile *acpProfileRecord
+	limits     treeLimits
+	budget     budgetRecord
 }
 
 func isOfficialDriver(id string) bool {
-	return id == codex.ID || id == claude.ID
+	return id == codex.ID || id == claude.ID || id == acp.ID
 }
 
 func officialName(id string) string {
-	if id == claude.ID {
+	switch id {
+	case acp.ID:
+		return "ACP"
+	case claude.ID:
 		return "Claude Code"
+	default:
+		return "Codex"
 	}
-	return "Codex"
 }
 
 func checkOfficialSelection(s driver.Selection) error {
-	if s.Driver == claude.ID {
+	switch s.Driver {
+	case acp.ID:
+		return acp.CheckSelection(s)
+	case claude.ID:
 		return claude.CheckSelection(s)
+	default:
+		return codex.CheckSelection(s)
 	}
-	return codex.CheckSelection(s)
 }
 
 func (c *Core) officialDriver(instance providerconfig.OfficialInstance) driver.Driver {
-	if instance.Driver() == claude.ID {
-		return claude.NewDriver(instance, c.endpoint.ConfigDir(), !c.log.Persistent())
+	config, ephemeral := c.endpoint.ConfigDir(), !c.log.Persistent()
+	switch instance.Driver() {
+	case acp.ID:
+		return acp.NewDriver(instance, config, ephemeral)
+	case claude.ID:
+		return claude.NewDriver(instance, config, ephemeral)
+	default:
+		return codex.NewDriver(instance, config, ephemeral, c.codexPolicy)
 	}
-	return codex.NewDriver(instance, c.endpoint.ConfigDir(), !c.log.Persistent(), c.codexPolicy)
 }
 
 func (choice rootChoice) backend(w *workspace) (driver.Driver, error) {
@@ -153,7 +170,7 @@ func (c *Core) chooseRoot(params localipc.StartTurnParams, workspace string, pre
 	if params.Model != nil {
 		ref = *params.Model
 	}
-	if resuming && selected.Driver == claude.ID &&
+	if resuming && (selected.Driver == claude.ID || selected.Driver == acp.ID) &&
 		(ref != previous.Model || params.Provider != nil && *params.Provider != previous.Provider) {
 		return rootChoice{}, selectionFailure(driver.BindingMismatch)
 	}
@@ -206,6 +223,13 @@ func (c *Core) chooseRoot(params localipc.StartTurnParams, workspace string, pre
 			if !c.log.Persistent() {
 				return rootChoice{}, selectionFailure(fmt.Errorf("%w: Claude Code requires persistent authentication", providerconfig.ConfigError))
 			}
+		case acp.ID:
+			if choice.budget.LimitedSteps {
+				return rootChoice{}, selectionFailure(acp.LimitedSteps)
+			}
+			if !c.log.Persistent() {
+				return rootChoice{}, selectionFailure(fmt.Errorf("%w: ACP requires persistent authentication; ephemeral turns are unsupported", providerconfig.ConfigError))
+			}
 		}
 		provider, model, ok := driver.SplitModelRef(ref)
 		if !ok || selected.Driver == claude.ID && !claude.ValidModelID(model) {
@@ -214,6 +238,13 @@ func (c *Core) chooseRoot(params localipc.StartTurnParams, workspace string, pre
 		instance, err := snapshot.OfficialInstance(selected.Driver, provider)
 		if err != nil {
 			return rootChoice{}, selectionFailure(err)
+		}
+		if selected.Driver == acp.ID {
+			profile, ok := agentenv.DescribeACPProfile(instance.ACPProfile())
+			if !ok {
+				return rootChoice{}, selectionFailure(fmt.Errorf("%w: provider[%q].acp_profile: ACP has no verified authentication directory mapping", providerconfig.ConfigError, provider))
+			}
+			choice.acpProfile = &acpProfileRecord{Name: profile.Name, Version: profile.Version}
 		}
 		selected.Model, selected.Provider, modelID = ref, provider, model
 		choice.official = c.officialDriver(instance)
