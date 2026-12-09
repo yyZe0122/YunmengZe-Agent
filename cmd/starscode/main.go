@@ -66,6 +66,9 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 		command = args[0]
 		args = args[1:]
 	}
+	if command == "core" {
+		return runCore(ctx, args)
+	}
 	if command == "help" || len(args) > 0 && (args[0] == "--help" || args[0] == "-h") {
 		_, err := fmt.Fprint(out, usage)
 		return err
