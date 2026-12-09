@@ -40,7 +40,7 @@ type Request struct {
 
 // For encoding, Result.Value accepts Empty, StatusResult, StartTurnResult,
 // SubscribeResult, TurnRulesResult, InteractionResult, PrepareHandoffResult,
-// TurnHandoffResult, LatestRootResult, RootViewResult or non-nil pointers.
+// TurnHandoffResult, LatestRootResult, RootViewResult, ListRootsResult or non-nil pointers.
 type Result struct {
 	RequestID string `json:"request_id"`
 	Value     any    `json:"value"`
@@ -177,8 +177,8 @@ func decodeRequest(o object, deferGatedParams bool) (Frame, error) {
 		return nil, err
 	}
 	envelope := map[string]any{"instance_id": &req.InstanceID, "request_id": &req.RequestID}
-	deferRootView := deferGatedParams && req.Method == RootView
-	if deferRootView {
+	deferRootQuery := deferGatedParams && (req.Method == RootView || req.Method == ListRoots)
+	if deferRootQuery {
 		// The instance and capability gates run before interpreting the query.
 		raw = o["params"]
 		delete(o, "params")
@@ -194,7 +194,7 @@ func decodeRequest(o object, deferGatedParams bool) (Frame, error) {
 	if !validRequestID(req.RequestID) {
 		return nil, errors.New("localipc: invalid request_id")
 	}
-	if deferRootView || deferGatedParams && req.Method == LatestRoot {
+	if deferRootQuery || deferGatedParams && req.Method == LatestRoot {
 		req.Params = raw
 		return req, nil
 	}
@@ -222,6 +222,8 @@ func decodeParams(method string, o object, raw json.RawMessage) (any, error) {
 		return decodeLatestRootParams(o)
 	case RootView:
 		return decodeRootViewParams(o)
+	case ListRoots:
+		return decodeListRootsParams(o)
 	case methodStatus, methodCancelRun, GetTurnHandoff:
 		var p RunParams
 		err := o.decode(map[string]any{"tree_id": &p.TreeID, "run_id": &p.RunID}, nil)
@@ -353,6 +355,8 @@ func decodeResult(o object) (Frame, error) {
 	switch {
 	case len(value) == 0:
 		result.Value = Empty{}
+	case value["roots"] != nil:
+		result.Value, err = decodeListRootsResult(value)
 	case value[RootView] != nil:
 		var root RootViewResult
 		err = value.decode(map[string]any{RootView: &root.RootView}, nil)

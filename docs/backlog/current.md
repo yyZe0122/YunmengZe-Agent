@@ -22,12 +22,14 @@ M1.9 通过本机 IPC 1.6 提供按工作区查询最近活跃 v2 根线程的�
 
 M3.5C 已提供 IPC 1.7 的 `root_view`。客户端可按工作区和树 ID 读取当前已提交首屏，并从其树头直接订阅。[根线程首屏查询](../wiki/architecture.md#根线程首屏查询)
 
+M3.5E 已提供 IPC 1.7 的独立能力 `list_roots`。客户端可只读查询工作区最近活跃的最多 50 棵已提交 v2 根树。[工作区根列表查询](../wiki/architecture.md#工作区根列表查询)
+
 M1.4 已实现 CLI 的 Core 接入，包括按需后台启动、`run` 的 v2 最近根续接、`attach`、`cancel` 和 Native 临时内存 Core。CLI 可观察人工待项。[CLI 使用说明](../wiki/usage.md#cli)
 
 | 范围 | 待实现 |
 | --- | --- |
 | TUI Core 接入（阶段 3） | 将 TUI 接入本机线协议，支持按需启动 Core、订阅并接管活动轮次，以及查看和应答人工待项。[IPC 人工交互能力](../wiki/architecture.md#本机-ipc-线协议) |
-| TUI 根线程入口（M3.5） | 将 `latest_root` 和 `root_view` 接入 TUI 的 Core 会话入口，并从首屏的 `head_seq` 衔接订阅。 |
+| TUI 根线程入口（M3.5） | 将默认 TUI 入口切换到 Core，启用最近根查询、会话列表和从首屏 `head_seq` 衔接的订阅。 |
 | ACP 交接（M4.3H） | 接入 ACP 根轮双向交接，包括转出、转入、同实例换模与跨实例切换。 |
 | ACP 宿主子任务 MCP（M4.3T） | 接入 ACP 宿主子任务 MCP，核验任务派发及 ACP 子节点准入。 |
 | Windows 桌面端 | 用 Tauri 2 提供桌面薄壳，通过本机 IPC 查看活动轮次并应答人工待项。桌面端与 TUI 可接管同一轮次。 |

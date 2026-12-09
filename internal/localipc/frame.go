@@ -194,6 +194,8 @@ func checkRequestParams(method string, params any) error {
 		return checkTypedRequestParams(params, func(p RootViewParams) error {
 			return checkFrameStrings(p.Workspace, p.TreeID)
 		})
+	case ListRoots:
+		return checkTypedRequestParams(params, func(p ListRootsParams) error { return checkFrameStrings(p.Workspace) })
 	case methodStatus, methodCancelRun, GetTurnHandoff:
 		return checkTypedRequestParams(params, func(p RunParams) error {
 			return checkFrameStrings(p.TreeID, p.RunID)
@@ -307,6 +309,12 @@ func checkResultValue(value any) error {
 	case RootViewResult:
 		return v.RootView.validate()
 	case *RootViewResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case ListRootsResult:
+		return v.validate()
+	case *ListRootsResult:
 		if v != nil {
 			return checkResultValue(*v)
 		}

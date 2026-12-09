@@ -161,7 +161,7 @@ func assembleCore(configDir string, drivers map[string]registeredDriver, options
 	}
 	server, err := localipc.NewServer(c.instance, []string{
 		"tree", localipc.TurnSelection, localipc.TurnRules, localipc.TurnDeadline, localipc.HumanInteractions, localipc.TurnHandoff,
-		localipc.LatestRoot, localipc.RootView,
+		localipc.LatestRoot, localipc.RootView, localipc.ListRoots,
 	}, c)
 	if err != nil {
 		return nil, err

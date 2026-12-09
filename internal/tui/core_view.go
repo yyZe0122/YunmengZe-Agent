@@ -10,15 +10,17 @@ import (
 )
 
 func (m *coreModel) openPanel(content string) {
+	m.stopSessions()
 	m.panel = content
 	m.confirm = coreRunView{}
 	m.refresh(false)
 }
 
 func (m *coreModel) closePanel() bool {
-	if m.panel == "" {
+	if m.panel == "" && m.sessions == nil {
 		return false
 	}
+	m.stopSessions()
 	m.panel = ""
 	m.refresh(false)
 	return true
@@ -26,7 +28,9 @@ func (m *coreModel) closePanel() bool {
 
 func (m *coreModel) panelText() string {
 	var lines []string
-	if m.panel != "" {
+	if m.sessions != nil {
+		lines = append(lines, cleanText(m.sessionsText()))
+	} else if m.panel != "" {
 		lines = append(lines, cleanText(m.panel))
 	}
 	if m.busy() {
@@ -99,12 +103,17 @@ func (m *coreModel) View() tea.View {
 		footer = append(footer, selection.Driver, selection.Model, selection.Mode)
 	}
 	hints := "Shift+Enter 换行 · PgUp/PgDn 滚动 · Ctrl+C 退出"
-	if m.panel != "" {
+	if m.sessions != nil {
+		hints = "↑↓ 选择 · Enter 打开 · Esc 收起 · Ctrl+S 会话"
+	} else if m.panel != "" {
 		hints = "Esc 收起面板 · " + hints
 	} else if m.canCancel() {
 		hints = "Esc 取消 · " + hints
 	} else if m.phase == coreReady && m.work == nil && !m.busy() {
 		hints = "Enter 发送 · " + hints
+	}
+	if m.sessions == nil && m.panel == "" {
+		hints = "Ctrl+S 会话 · " + hints
 	}
 	before := m.viewport.View() + "\n"
 	if panel := m.panelText(); panel != "" {
@@ -115,7 +124,7 @@ func (m *coreModel) View() tea.View {
 		accent.Render(ansi.Truncate(cleanText(strings.Join(footer, " · ")), m.width, "…")) + "\n" +
 		muted.Render(ansi.Truncate(hints, m.width, "…")))
 	view.AltScreen = true
-	if cursor := m.input.Cursor(); cursor != nil {
+	if cursor := m.input.Cursor(); cursor != nil && m.sessions == nil {
 		cursor.Y += strings.Count(before, "\n")
 		view.Cursor = cursor
 	}

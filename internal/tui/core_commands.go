@@ -20,6 +20,7 @@ const (
 	coreLoad coreWorkKind = iota
 	coreStart
 	coreCancel
+	coreResume
 )
 
 // There is one command that can replace the connection at a time. The stream
@@ -31,6 +32,8 @@ type coreWork struct {
 	input    string
 	draftKey string
 	prevRun  string
+	target   CoreTarget
+	picker   *coreSessionPicker
 	stop     context.CancelFunc
 	done     chan struct{}
 	result   coreWorkResult // published by closing done
@@ -49,7 +52,7 @@ type coreWorkResult struct {
 func (m *coreModel) begin(w *coreWork, fn func(context.Context) coreWorkResult) tea.Cmd {
 	w.gen, w.done = m.gen, make(chan struct{})
 	ctx := m.ctx
-	if w.kind == coreLoad {
+	if w.kind == coreLoad || w.kind == coreResume {
 		ctx, w.stop = context.WithCancel(ctx)
 	}
 	m.work = w
@@ -71,6 +74,7 @@ func (m *coreModel) finishWork(w *coreWork) {
 	}
 	r := w.result
 	if r.client != nil && r.client != m.client {
+		m.stopSessions()
 		m.detach()
 		_ = m.client.Close()
 		m.client = r.client
@@ -85,6 +89,8 @@ func (m *coreModel) finishWork(w *coreWork) {
 		switch w.kind {
 		case coreLoad:
 			m.finishLoad(r)
+		case coreResume:
+			m.finishResume(w)
 		case coreStart:
 			if r.err == nil {
 				m.acceptStart(r.started, w.prevRun)

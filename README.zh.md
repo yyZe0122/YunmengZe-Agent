@@ -181,6 +181,8 @@ Core 支持本机 IPC 1.7，提供有界 JSON 帧、版本协商、幂等命令�
 
 协商 `latest_root` 后，可按工作区绝对路径查询最近活跃的 v2 根线程。Core 按每棵匹配树末条已提交事件的时间选根，查询只读日志边界，无需打开后端会话。[最近根查询](docs/wiki/architecture.md#最近根查询)
 
+IPC 1.7 客户端可独立协商 `list_roots`，只读查询工作区最近活跃的最多 50 棵 v2 根树。每项包含根 ID 与末条已提交事件的时间，结果包含 `truncated` 和 `partial` 标志。[工作区根列表查询](docs/wiki/architecture.md#工作区根列表查询)
+
 协商 IPC 1.7 和 `root_view` 后，可按工作区与树 ID 查询 v2 根线程首屏。结果包含已提交轮次、生效绑定、任务状态、人工待项及最多 8 KiB 的根回复节选。Core 在返回冷树前确认提交边界，客户端可直接从 `head_seq` 订阅。[根线程首屏查询](docs/wiki/architecture.md#根线程首屏查询)
 
 协商 `turn_handoff` 和 `turn_selection` 的 Core 客户端可在同一棵任务树的空闲根轮边界切换 Native、Codex 或 Claude 后端。用 `prepare_handoff` 预览草稿或准备编辑后的正文，在下一次 `start_turn.handoff` 中确认，并用 `get_turn_handoff` 查询投递状态。目标打开新的后端会话，`handoff.applied` 提交后根绑定才切换。Core 在树日志中只记录交接元数据及 SHA-256 散列。[根轮交接与后端切换](docs/wiki/architecture.md#根轮交接与后端切换)

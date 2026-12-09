@@ -20,6 +20,7 @@ const (
 	HumanInteractions = "human_interactions"
 	LatestRoot        = "latest_root"
 	RootView          = "root_view"
+	ListRoots         = "list_roots"
 	frameTimeout      = 5 * time.Second
 	maxControlReplies = 32
 )
@@ -65,6 +66,10 @@ func (h HelloAck) supportsLatestRoot() bool {
 
 func (h HelloAck) supportsRootView() bool {
 	return h.Minor >= 7 && slices.Contains(h.Capabilities, RootView)
+}
+
+func (h HelloAck) supportsListRoots() bool {
+	return h.Minor >= 7 && slices.Contains(h.Capabilities, ListRoots)
 }
 
 func (Hello) frameKind() string    { return "hello" }
@@ -159,6 +164,7 @@ type Server struct {
 	handoffs     handoffHost
 	latestRoot   latestRootHost
 	rootView     rootViewHost
+	listRoots    listRootsHost
 	now          func() time.Time
 
 	writeMu sync.Mutex
@@ -197,6 +203,10 @@ func NewServer(instanceID string, capabilities []string, host Host) (*Server, er
 	if slices.Contains(capabilities, RootView) && !hasRootView {
 		return nil, errors.New("localipc: root_view requires a root view query host")
 	}
+	listRoots, hasListRoots := host.(listRootsHost)
+	if slices.Contains(capabilities, ListRoots) && !hasListRoots {
+		return nil, errors.New("localipc: list_roots requires a root list query host")
+	}
 	// The host's advertised set must fit even when the peer offers all of it.
 	if _, err := EncodeFrame(HelloAck{
 		Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: capabilities, InstanceID: instanceID,
@@ -205,7 +215,7 @@ func NewServer(instanceID string, capabilities []string, host Host) (*Server, er
 	}
 	return &Server{
 		instanceID: instanceID, capabilities: capabilities, host: host, rules: rules, interactions: interactions,
-		handoffs: handoffs, latestRoot: latestRoot, rootView: rootView, now: time.Now,
+		handoffs: handoffs, latestRoot: latestRoot, rootView: rootView, listRoots: listRoots, now: time.Now,
 		writes: make(map[string]*receipt),
 	}, nil
 }
@@ -262,7 +272,7 @@ func (s *Server) Serve(conn net.Conn) error {
 	c := &serverConn{
 		server: s, wire: wire, selection: ack.supportsTurnSelection(), rules: ack.supportsTurnRules(),
 		deadline: ack.supportsTurnDeadline(), interactions: ack.supportsHumanInteractions(), handoff: ack.supportsTurnHandoff(),
-		latestRoot: ack.supportsLatestRoot(), rootView: ack.supportsRootView(),
+		latestRoot: ack.supportsLatestRoot(), rootView: ack.supportsRootView(), listRoots: ack.supportsListRoots(),
 		subscriptions: make(map[string]*tree), requests: make(map[string]localReceipt),
 		wake: make(chan struct{}, 1), done: make(chan struct{}),
 	}
@@ -292,7 +302,7 @@ func (s *Server) handshake(wire frameConn) (HelloAck, error) {
 			return name == TurnSelection && ack.Minor < 1 || name == TurnRules && ack.Minor < 2 ||
 				name == TurnDeadline && ack.Minor < 3 || name == HumanInteractions && ack.Minor < 4 ||
 				name == TurnHandoff && ack.Minor < 5 || name == LatestRoot && ack.Minor < 6 ||
-				name == RootView && ack.Minor < 7
+				(name == RootView || name == ListRoots) && ack.Minor < 7
 		})
 		return ack, wire.write(fixedFrame(ack), deadline)
 	}
@@ -328,6 +338,7 @@ type serverConn struct {
 	handoff      bool
 	latestRoot   bool
 	rootView     bool
+	listRoots    bool
 
 	// Only the reader changes the connection's subscription and request maps.
 	subscriptions map[string]*tree
@@ -459,6 +470,22 @@ func (c *serverConn) dispatch(req Request) error {
 				return nil, CommandError("invalid_result")
 			}
 			return result, err
+		})
+	case ListRoots:
+		if !c.listRoots {
+			c.reply(errorReply(req.RequestID, "unsupported_command"))
+			return nil
+		}
+		o, err := parseObject(req.Params.(json.RawMessage))
+		if err != nil {
+			return err
+		}
+		params, err := decodeListRootsParams(o)
+		if err != nil {
+			return err
+		}
+		c.readCommand(req.RequestID, func() (any, error) {
+			return c.server.listRoots.ListRoots(context.Background(), params)
 		})
 	case TurnRules:
 		if !c.rules {
@@ -782,6 +809,9 @@ func (c *Client) Send(id, method string, params any) error {
 	if method == RootView && !c.ack.supportsRootView() {
 		return Error{RequestID: id, Code: "unsupported_command"}
 	}
+	if method == ListRoots && !c.ack.supportsListRoots() {
+		return Error{RequestID: id, Code: "unsupported_command"}
+	}
 	if method == TurnRules && !c.ack.supportsTurnRules() {
 		return Error{RequestID: id, Code: "unsupported_command"}
 	}
@@ -823,6 +853,11 @@ func (c *Client) LatestRoot(id string, params LatestRootParams) error {
 // RootView sends a read-only query. Read returns its result or command error.
 func (c *Client) RootView(id string, params RootViewParams) error {
 	return c.Send(id, RootView, params)
+}
+
+// ListRoots sends a read-only workspace query. Read returns its result or error.
+func (c *Client) ListRoots(id string, params ListRootsParams) error {
+	return c.Send(id, ListRoots, params)
 }
 
 func (c *Client) Subscribe(id, treeID string, afterSeq int64) (*Cursor, error) {

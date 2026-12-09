@@ -230,7 +230,7 @@ func (l *TreeLog) replayFile(ctx context.Context, id string, after int64) (*Tree
 	return &TreeReplay{id: id, file: file, head: head, offset: offset, after: after}, nil
 }
 
-func (l *TreeLog) latestFile(ctx context.Context, matchFirst func(TreeEvent) (bool, error), best *latestTree) error {
+func (l *TreeLog) scanFileTrees(ctx context.Context, matchFirst func(TreeEvent) (bool, error), visit func(string, string, error) error) error {
 	root, err := os.Open(l.dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -254,8 +254,8 @@ func (l *TreeLog) latestFile(ctx context.Context, matchFirst func(TreeEvent) (bo
 			if !entry.IsDir() || !treeIDPattern.MatchString(id) {
 				continue
 			}
-			at, err := l.latestFileTime(ctx, id, matchFirst)
-			if err := best.consider(id, at, err); err != nil {
+			at, err := l.fileTreeTime(ctx, id, matchFirst)
+			if err := visit(id, at, err); err != nil {
 				return err
 			}
 		}
@@ -265,7 +265,7 @@ func (l *TreeLog) latestFile(ctx context.Context, matchFirst func(TreeEvent) (bo
 	}
 }
 
-func (l *TreeLog) latestFileTime(ctx context.Context, id string, matchFirst func(TreeEvent) (bool, error)) (string, error) {
+func (l *TreeLog) fileTreeTime(ctx context.Context, id string, matchFirst func(TreeEvent) (bool, error)) (string, error) {
 	file, head, err := l.openTreeSnapshot(ctx, filepath.Join(l.dir, id), id)
 	if err != nil {
 		return "", err

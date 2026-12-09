@@ -68,7 +68,7 @@ providers 不依赖 tools，tools 不依赖 providerconfig。session 负责会�
 
 持久 CLI 拨号时如遇到 `ErrNotRunning`，会尝试通过当前二进制的内部入口 `core serve --config-dir` 启动后台 Core。监听胜者由操作系统用户和规范化配置目录确定，每次启动生成独立实例 ID。Core 与启动方终端的生命周期独立。[按需启动入口](../../cmd/starscode/core.go)
 
-启动、握手、`ping`、`status`、`latest_root` 和 `root_view` 无需 Engine。首次有效轮次从现有配置只读加载快照，同一代的 Engine 共用该快照。实际目录相同的工作区路径共用一次 Engine 装配。缺少配置或凭证时，新轮次返回错误。会话 Store 保持在 Engine 内部，持久 Core 的 Native 会话存入 `<config>/platform/v2/native-sessions/`。[工作区装配](../../internal/core/workspace.go)
+启动、握手、`ping`、`status`、`latest_root`、`list_roots` 和 `root_view` 无需 Engine。首次有效轮次从现有配置只读加载快照，同一代的 Engine 共用该快照。实际目录相同的工作区路径共用一次 Engine 装配。缺少配置或凭证时，新轮次返回错误。会话 Store 保持在 Engine 内部，持久 Core 的 Native 会话存入 `<config>/platform/v2/native-sessions/`。[工作区装配](../../internal/core/workspace.go)
 
 每棵树同一时间持有一份运行租约。`start_turn` 提交并发布 `run.started` 后返回树 ID 和运行 ID。Driver 事件和 `run.finished` 按树序号追加，IPC 使用已提交事件的时间戳、序号和对应快照。快照按任务投影状态及截短正文。`status` 和 `root_view` 可装载冷树并建立订阅边界。新一代看到旧轮次尚无终态时返回 `run_unresolved`，后续查询重新读取日志。取消整轮须匹配树 ID 和运行 ID，轮次在 Driver 退出且终态发布后归还租约。[运行租约](../../internal/core/turn.go) · [树发布与重放](../../internal/core/tree.go)
 
@@ -320,6 +320,14 @@ CLI 用 `turn_rules` 查根轮的起始序号，从该序号订阅，并按 `run
 协商 IPC 1.6 和 `latest_root` 后，可发送同名只读请求。`params` 只含 `workspace`，须为现有目录的绝对路径。空路径、相对路径、缺失目录或普通文件返回 `invalid_workspace`，字段格式错误返回 `protocol_error`。能力由双方声明，未协商时客户端在写帧前、服务端在解析查询参数前返回 `unsupported_command`。旧实例请求返回 `instance_changed`，Core 关停时查询返回 `core_closing`。[查询协议](../../internal/localipc/request.go) · [能力门控](../../internal/localipc/protocol.go)
 
 结果 `{"root_id":"<ID>"}` 中的 ID 是 32 位小写十六进制 v2 树 ID。干净的无匹配返回 `{"root_id":""}`。找到健康匹配且有无法排除的坏树时，结果带 `"partial":true` 和非空 `root_id`。存在无法排除的坏树且没有健康匹配时返回 `storage_error`。每次查询都读取当次所见的提交边界，相同请求 ID 可以重查且无需写回执。[根查询实现](../../internal/core/latest_root.go) · [树日志查询](database.md#最近树查询)
+
+### 工作区根列表查询
+
+`list_roots` 要求至少 IPC 1.7 且双方声明同名能力，与 `root_view` 独立协商。`params` 仅含字符串 `workspace`，须为现有目录的绝对路径。缺少能力时客户端在写帧前、服务端在解参数前返回 `unsupported_command`，旧实例优先返回 `instance_changed`。未知、重复、缺失或错型字段返回 `protocol_error`，非法目录返回 `invalid_workspace`。[能力门控](../../internal/localipc/protocol.go) · [查询格式](../../internal/localipc/list_roots.go)
+
+成功结果包含 `roots`、`truncated` 和 `partial`。每项只含 32 位小写十六进制 `root_id` 与 UTC RFC3339Nano `updated_at`，按末条已提交事件时间降序排列，同刻按 ID 升序。第 51 个健康匹配使 `truncated` 为 `true`，恰好 50 个时为 `false`。有健康匹配且存在无法排除的坏树时，`partial` 为 `true`，可与 `truncated` 同时出现。无健康匹配但存在无法排除的坏树时返回 `storage_error`。干净的空结果为 `{"roots":[],"truncated":false,"partial":false}`。[树日志查询](database.md#最近树查询)
+
+相同请求 ID 可重新读取当前提交边界，查询不占用写回执。返回结果最多含 50 个唯一 ID，最长 64 字节请求 ID 对应的整帧仍小于 1 MiB。宿主结果非法时返回 `invalid_result`，Core 关停时返回 `core_closing`。[Core 列表查询](../../internal/core/list_roots.go) · [帧编解码](../../internal/localipc/frame.go)
 
 ### 根线程首屏查询
 

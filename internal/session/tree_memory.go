@@ -92,7 +92,7 @@ func (l *TreeLog) replayMemory(ctx context.Context, id string, after int64) (*Tr
 	return &TreeReplay{id: id, head: tree.head, lines: tree.lines, after: after}, nil
 }
 
-func (l *TreeLog) latestMemory(ctx context.Context, matchFirst func(TreeEvent) (bool, error), best *latestTree) error {
+func (l *TreeLog) scanMemoryTrees(ctx context.Context, matchFirst func(TreeEvent) (bool, error), visit func(string, string, error) error) error {
 	var scanErr error
 	l.memory.Range(func(key, value any) bool {
 		id, tree := key.(string), value.(*memoryTree)
@@ -115,7 +115,7 @@ func (l *TreeLog) latestMemory(ctx context.Context, matchFirst func(TreeEvent) (
 			}
 			at = event.At
 		}
-		scanErr = best.consider(id, at, err)
+		scanErr = visit(id, at, err)
 		return scanErr == nil
 	})
 	return scanErr

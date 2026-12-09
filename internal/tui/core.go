@@ -119,6 +119,7 @@ type coreModel struct {
 	handoff    localipc.HandoffSelection
 	notice     string
 	panel      string
+	sessions   *coreSessionPicker
 
 	input         textarea.Model
 	viewport      viewport.Model
@@ -168,6 +169,16 @@ func (m *coreModel) exitResult() CoreExit {
 }
 
 func (m *coreModel) enterView(target CoreTarget) tea.Cmd {
+	m.resetView(target)
+	if target.Continue || target.TreeID != "" {
+		m.phase = coreOpening
+	}
+	m.refresh(true)
+	return m.advance()
+}
+
+func (m *coreModel) resetView(target CoreTarget) {
+	m.stopSessions()
 	m.gen++
 	m.detach()
 	if m.work != nil && m.work.stop != nil {
@@ -183,11 +194,6 @@ func (m *coreModel) enterView(target CoreTarget) tea.Cmd {
 		delete(m.unresolved, m.draftKey)
 	}
 	m.phase = coreReady
-	if target.Continue || target.TreeID != "" {
-		m.phase = coreOpening
-	}
-	m.refresh(true)
-	return m.advance()
 }
 
 func (m *coreModel) switchDraft(treeID string) {
@@ -230,18 +236,29 @@ func (m *coreModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case coreStreamMsg:
 		cmd = m.applyStream(msg)
+	case coreSessionsMsg:
+		m.applySessions(msg)
 	case tea.KeyPressMsg:
 		cmd = m.coreKey(msg)
 	default:
-		m.input, cmd = m.input.Update(msg)
+		if m.sessions == nil {
+			m.input, cmd = m.input.Update(msg)
+		}
 	}
 	return m, cmd
 }
 
 func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
-	switch msg.String() {
+	pressed := msg.String()
+	switch pressed {
 	case "ctrl+c":
 		return tea.Quit
+	case "ctrl+s":
+		if m.sessions != nil {
+			m.closePanel()
+			return nil
+		}
+		return m.openSessions()
 	case "esc":
 		if m.closePanel() {
 			return nil
@@ -254,22 +271,33 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 			m.refresh(false)
 		}
 		return nil
+	}
+	if m.sessions != nil {
+		return m.sessionsKey(pressed)
+	}
+	switch pressed {
 	case "enter":
 		input := m.input.Value()
 		command := strings.TrimSpace(input)
-		name, _, _ := strings.Cut(command, " ")
-		switch name {
-		case "/quit":
-			return tea.Quit
-		case "/new":
-			m.input.Reset()
-			return m.enterView(CoreTarget{})
-		case "/compact":
-			m.input.Reset()
-			m.confirm = coreRunView{}
-			m.notice = "仅使用自动压缩"
-			m.refresh(true)
-			return nil
+		if strings.HasPrefix(command, "/") && !strings.ContainsAny(command, "\r\n") {
+			name, _, _ := strings.Cut(command, " ")
+			switch name {
+			case "/quit":
+				return tea.Quit
+			case "/new":
+				m.input.Reset()
+				return m.enterView(CoreTarget{})
+			case "/compact":
+				m.input.Reset()
+				m.confirm = coreRunView{}
+				m.notice = "仅使用自动压缩"
+				m.refresh(true)
+				return nil
+			default:
+				if args := strings.Fields(command); args[0] == "/sessions" || args[0] == "/resume" {
+					return m.resumeCommand(args)
+				}
+			}
 		}
 		if m.canCancel() && m.confirm == m.turnView() {
 			return m.cancelRun()
@@ -364,6 +392,9 @@ func (m *coreModel) acceptStart(started localipc.StartTurnResult, prevRun string
 		return
 	}
 	m.gen++
+	if m.sessions != nil {
+		m.sessions.gen = m.gen
+	}
 	m.detach()
 	if m.root.RunID != started.RunID {
 		m.replaceRoot(localipc.RootViewSnapshot{TreeID: started.TreeID, RunID: started.RunID, State: "running"})

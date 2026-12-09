@@ -66,6 +66,7 @@ type treeLog interface {
 	ConfirmEvent(context.Context, string, session.TreeEvent) (session.TreeEvent, error)
 	OpenReplay(context.Context, string, int64) (*session.TreeReplay, error)
 	LatestTreeID(context.Context, func(session.TreeEvent) (bool, error)) (string, bool, error)
+	ListTrees(context.Context, func(session.TreeEvent) (bool, error)) (session.TreeList, error)
 }
 
 type turnTree struct {
