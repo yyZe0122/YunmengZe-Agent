@@ -1,0 +1,381 @@
+package tui
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+
+	"charm.land/bubbles/v2/key"
+	"charm.land/bubbles/v2/textarea"
+	"charm.land/bubbles/v2/viewport"
+	tea "charm.land/bubbletea/v2"
+	"github.com/yyZe0122/starscode/v2/internal/coreclient"
+	"github.com/yyZe0122/starscode/v2/internal/localipc"
+)
+
+// CoreTarget opens a blank draft by default, the most recent root with
+// Continue, a specific tree with TreeID, or a fixed turn with TreeID and RunID.
+type CoreTarget struct {
+	TreeID, RunID string
+	Continue      bool
+}
+
+// CoreConfig supplies an already negotiated IPC client and a canonical workspace.
+// For a persistent Core, pass the same dial-only Redial to coreclient.Open and
+// here. The former recovers write receipts, the latter resumes subscriptions.
+type CoreConfig struct {
+	Client     *coreclient.Client
+	Workspace  string
+	Persistent bool
+	Target     CoreTarget
+	Redial     coreclient.Redial
+}
+
+// CoreExit contains the full active turn identity in the final persistent view,
+// when known. Both fields are empty when there is no such turn.
+type CoreExit struct {
+	TreeID, RunID string
+}
+
+// RunCore owns the client until the alternate screen is restored. The caller
+// owns any ephemeral Core and can use CoreExit to print attach and cancel commands.
+func RunCore(ctx context.Context, cfg CoreConfig) (CoreExit, error) {
+	hangup, stop := notifyCoreHangup()
+	defer stop()
+	return runCore(ctx, cfg, hangup)
+}
+
+var coreID = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+func runCore(ctx context.Context, cfg CoreConfig, hangup <-chan struct{}, options ...tea.ProgramOption) (CoreExit, error) {
+	if cfg.Client == nil {
+		return CoreExit{}, errors.New("tui: a negotiated Core client is required")
+	}
+	if !filepath.IsAbs(cfg.Workspace) || cfg.Target.RunID != "" && cfg.Target.TreeID == "" ||
+		cfg.Target.Continue && cfg.Target.TreeID != "" || cfg.Target.TreeID != "" && !coreID.MatchString(cfg.Target.TreeID) {
+		_ = cfg.Client.Close()
+		return CoreExit{}, errors.New("tui: an absolute workspace and a valid Core target are required")
+	}
+	ack := cfg.Client.Negotiated()
+	if ack.Minor < 7 || !slices.Contains(ack.Capabilities, localipc.RootView) {
+		_ = cfg.Client.Close()
+		return CoreExit{}, localipc.Error{Code: "unsupported_command", Detail: "Core TUI requires IPC 1.7 and root_view"}
+	}
+	m := newCoreModel(ctx, cfg)
+	p := tea.NewProgram(m, append([]tea.ProgramOption{tea.WithContext(ctx)}, options...)...)
+	if hangup != nil {
+		go func() {
+			select {
+			case <-hangup:
+				p.Quit()
+			case <-m.ctx.Done():
+			}
+		}()
+	}
+	_, err := p.Run()
+	m.close()
+	return m.exitResult(), err
+}
+
+type corePhase uint8
+
+const (
+	coreReady corePhase = iota
+	coreOpening
+	coreCheckingReceipt
+	coreRebuilding
+	coreReconnecting
+	coreBlocked
+)
+
+type coreRunView struct {
+	gen uint64
+	localipc.RunParams
+}
+
+type coreModel struct {
+	ctx    context.Context
+	stop   context.CancelFunc
+	cfg    CoreConfig
+	client *coreclient.Client
+	work   *coreWork
+	stream *coreStream
+	phase  corePhase
+
+	gen        uint64
+	target     CoreTarget
+	root       localipc.RootViewSnapshot
+	drafts     map[string]string
+	unresolved map[string]string
+	draftKey   string
+	confirm    coreRunView
+	cancelSent bool
+	partial    bool
+	truncated  bool
+	replyEnded bool
+	handoff    localipc.HandoffSelection
+	notice     string
+	panel      string
+
+	input         textarea.Model
+	viewport      viewport.Model
+	width, height int
+}
+
+func newCoreModel(ctx context.Context, cfg CoreConfig) *coreModel {
+	ctx, stop := context.WithCancel(ctx)
+	input := textarea.New()
+	input.Placeholder = "输入消息"
+	input.ShowLineNumbers = false
+	input.CharLimit = 0
+	input.SetWidth(80)
+	input.SetHeight(3)
+	input.SetVirtualCursor(false)
+	input.KeyMap.InsertNewline = key.NewBinding(key.WithKeys("shift+enter", "ctrl+j"))
+	input.Focus()
+	return &coreModel{
+		ctx: ctx, stop: stop, cfg: cfg, client: cfg.Client,
+		drafts: make(map[string]string), unresolved: make(map[string]string),
+		input: input, viewport: viewport.New(viewport.WithWidth(80)), width: 80, height: 24,
+	}
+}
+
+func (m *coreModel) Init() tea.Cmd { return m.enterView(m.cfg.Target) }
+
+func (m *coreModel) close() {
+	m.stop()
+	c := m.client
+	_ = c.Close()
+	// Bubble Tea can exit before dispatching a completed command. Join the
+	// worker and settle its receipt without starting more work.
+	if w := m.work; w != nil {
+		<-w.done
+		m.finishWork(w)
+		if m.client != c {
+			_ = m.client.Close()
+		}
+	}
+}
+
+func (m *coreModel) exitResult() CoreExit {
+	if runID := m.activeRun(); m.cfg.Persistent && runID != "" {
+		return CoreExit{TreeID: m.root.TreeID, RunID: runID}
+	}
+	return CoreExit{}
+}
+
+func (m *coreModel) enterView(target CoreTarget) tea.Cmd {
+	m.gen++
+	m.detach()
+	if m.work != nil && m.work.stop != nil {
+		m.work.stop()
+	}
+	m.target = target
+	m.replaceRoot(localipc.RootViewSnapshot{})
+	m.confirm, m.cancelSent = coreRunView{}, false
+	m.notice, m.panel, m.partial, m.truncated = "", "", false, false
+	m.switchDraft(target.TreeID)
+	if notice := m.unresolved[m.draftKey]; notice != "" {
+		m.notice = notice
+		delete(m.unresolved, m.draftKey)
+	}
+	m.phase = coreReady
+	if target.Continue || target.TreeID != "" {
+		m.phase = coreOpening
+	}
+	m.refresh(true)
+	return m.advance()
+}
+
+func (m *coreModel) switchDraft(treeID string) {
+	if m.draftKey != treeID {
+		if draft := m.input.Value(); draft != "" {
+			m.drafts[m.draftKey] = draft
+		}
+		m.draftKey = treeID
+		m.input.Reset()
+	}
+	if draft := m.drafts[treeID]; draft != "" {
+		if m.input.Value() == "" {
+			m.input.SetValue(draft)
+			m.input.CursorEnd()
+		}
+		delete(m.drafts, treeID)
+	}
+}
+
+func (m *coreModel) turnView() coreRunView {
+	return coreRunView{m.gen, localipc.RunParams{TreeID: m.root.TreeID, RunID: m.root.RunID}}
+}
+
+func (m *coreModel) busy() bool {
+	return m.root.State == "running" || m.work != nil && m.work.gen == m.gen && m.work.kind == coreStart
+}
+
+func (m *coreModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	var cmd tea.Cmd
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width, m.height = max(4, msg.Width), max(1, msg.Height)
+		m.input.SetWidth(m.width)
+		m.input.SetHeight(min(3, max(1, m.height-4)))
+		m.refresh(false)
+	case *coreWork:
+		if m.work == msg {
+			m.finishWork(msg)
+			cmd = m.advance()
+		}
+	case coreStreamMsg:
+		cmd = m.applyStream(msg)
+	case tea.KeyPressMsg:
+		cmd = m.coreKey(msg)
+	default:
+		m.input, cmd = m.input.Update(msg)
+	}
+	return m, cmd
+}
+
+func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
+	switch msg.String() {
+	case "ctrl+c":
+		return tea.Quit
+	case "esc":
+		if m.closePanel() {
+			return nil
+		}
+		if m.canCancel() {
+			if m.confirm == m.turnView() {
+				return m.cancelRun()
+			}
+			m.confirm = m.turnView()
+			m.refresh(false)
+		}
+		return nil
+	case "enter":
+		input := m.input.Value()
+		command := strings.TrimSpace(input)
+		name, _, _ := strings.Cut(command, " ")
+		switch name {
+		case "/quit":
+			return tea.Quit
+		case "/new":
+			m.input.Reset()
+			return m.enterView(CoreTarget{})
+		case "/compact":
+			m.input.Reset()
+			m.confirm = coreRunView{}
+			m.notice = "仅使用自动压缩"
+			m.refresh(true)
+			return nil
+		}
+		if m.canCancel() && m.confirm == m.turnView() {
+			return m.cancelRun()
+		}
+		if command != "" && m.work == nil && m.phase == coreReady && !m.busy() {
+			return m.startTurn(input)
+		}
+		return nil
+	case "pgup", "pgdown":
+		var cmd tea.Cmd
+		m.viewport, cmd = m.viewport.Update(msg)
+		return cmd
+	}
+	var cmd tea.Cmd
+	before := m.input.Value()
+	m.input, cmd = m.input.Update(msg)
+	if m.confirm.gen != 0 && m.input.Value() != before {
+		m.confirm = coreRunView{}
+		m.refresh(false)
+	}
+	return cmd
+}
+
+func (m *coreModel) canCancel() bool {
+	return m.phase == coreReady && m.work == nil && m.root.State == "running" && !m.cancelSent
+}
+
+func (m *coreModel) advance() tea.Cmd {
+	if m.work != nil {
+		return nil
+	}
+	switch m.phase {
+	case coreReady:
+		if m.stream == nil && m.root.HeadSeq > 0 {
+			return m.follow()
+		}
+	case coreBlocked:
+	default:
+		return m.loadView()
+	}
+	return nil
+}
+
+func (m *coreModel) startTurn(input string) tea.Cmd {
+	c := m.client
+	params := localipc.StartTurnParams{Workspace: m.cfg.Workspace, Input: input}
+	if m.root.TreeID != "" {
+		params.SessionID = new(m.root.TreeID)
+	}
+	m.input.Reset()
+	m.notice = ""
+	cmd := m.begin(&coreWork{kind: coreStart, input: input, draftKey: m.draftKey, prevRun: m.root.RunID}, func(ctx context.Context) coreWorkResult {
+		started, next, err := c.StartTurn(ctx, params)
+		if err == nil && (!coreID.MatchString(started.RunID) || params.SessionID != nil && *params.SessionID != started.TreeID) {
+			err = localipc.Error{Code: "run_unresolved", Detail: "Core returned an invalid start_turn identity"}
+		}
+		return coreWorkResult{started: started, client: next, err: err}
+	})
+	m.refresh(false)
+	return cmd
+}
+
+func (m *coreModel) cancelRun() tea.Cmd {
+	c, turn := m.client, m.turnView()
+	m.confirm, m.cancelSent = coreRunView{}, true
+	cmd := m.begin(&coreWork{kind: coreCancel, turn: turn}, func(ctx context.Context) coreWorkResult {
+		next, err := c.CancelRun(ctx, turn.RunParams)
+		return coreWorkResult{client: next, err: err}
+	})
+	m.refresh(false)
+	return cmd
+}
+
+func (m *coreModel) acceptStart(started localipc.StartTurnResult, prevRun string) {
+	delete(m.unresolved, m.draftKey)
+	delete(m.unresolved, started.TreeID)
+	if m.draftKey == "" {
+		// The editor already holds anything typed while the new tree was starting.
+		delete(m.drafts, "")
+		m.draftKey = started.TreeID
+	}
+	if m.root.TreeID == started.TreeID && m.root.RunID != "" && m.root.RunID != prevRun {
+		// The live subscription already projected started or a newer run on this tree.
+		return
+	}
+	m.target.TreeID = started.TreeID
+	if m.target.RunID != "" {
+		m.target.RunID = started.RunID
+	}
+	if m.root.RunID == started.RunID && (m.phase == coreReady || m.phase == coreReconnecting) {
+		// The existing subscription may have already projected this run.
+		return
+	}
+	m.gen++
+	m.detach()
+	if m.root.RunID != started.RunID {
+		m.replaceRoot(localipc.RootViewSnapshot{TreeID: started.TreeID, RunID: started.RunID, State: "running"})
+	}
+	m.phase = coreCheckingReceipt
+}
+
+func (m *coreModel) replaceRoot(root localipc.RootViewSnapshot) {
+	if m.root.TreeID != root.TreeID || m.root.RunID != root.RunID || root.State != "running" {
+		m.confirm, m.cancelSent = coreRunView{}, false
+	}
+	m.root = root
+	m.replyEnded = false
+	m.handoff = localipc.HandoffSelection{}
+}
