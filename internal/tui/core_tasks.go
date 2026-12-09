@@ -163,47 +163,18 @@ func (m *coreModel) finishTask(taskID, state string, admissionSeq int64) bool {
 	return false
 }
 
-func (m *coreModel) replacePending(pending []localipc.Pending) {
-	m.root.Pending = pending
-	m.tasks.pending = make(map[string]localipc.Pending, len(pending))
-	for _, p := range pending {
-		m.tasks.pending[p.TaskID] = p
-	}
-}
-
-func (m *coreModel) removePending(match func(localipc.Pending) bool) {
-	m.root.Pending = slices.DeleteFunc(m.root.Pending, func(p localipc.Pending) bool {
-		if match(p) {
-			delete(m.tasks.pending, p.TaskID)
+func (m *coreModel) inCancelledScope(taskID string) bool {
+	for id := taskID; id != ""; id = m.tasks.parent(m.root.TreeState, id) {
+		if m.tasks.cancelled[id] {
 			return true
 		}
-		return false
-	})
-}
-
-func (m *coreModel) requestInteraction(p localipc.Pending) bool {
-	if m.root.State != "running" || m.tasks.pending[p.TaskID].ID != "" {
-		return false
 	}
-	if !m.setNodeState(p.TaskID, "waiting") {
-		return true
-	}
-	m.root.Pending = append(m.root.Pending, p)
-	m.tasks.pending[p.TaskID] = p
 	return false
 }
 
 func (m *coreModel) cancelTask(taskID string) {
-	t := &m.tasks
-	t.cancelled[taskID] = true
-	m.removePending(func(p localipc.Pending) bool {
-		for id := p.TaskID; id != ""; id = t.parent(m.root.TreeState, id) {
-			if id == taskID {
-				return true
-			}
-		}
-		return false
-	})
+	m.tasks.cancelled[taskID] = true
+	m.removePending(func(p localipc.Pending) bool { return m.inCancelledScope(p.TaskID) })
 }
 
 func (m *coreModel) tasksKey(pressed string) {

@@ -15,6 +15,7 @@ const (
 	coreNoPanel corePanelMode = iota
 	coreTasksPanel
 	coreOutputPanel
+	coreInteractionPanel
 )
 
 func (m *coreModel) openPanel(content string) {
@@ -44,12 +45,18 @@ func (m *coreModel) closePanel() bool {
 		return false
 	}
 	m.stopSessions()
+	if m.panelMode == coreInteractionPanel {
+		m.interactions.hidden = true
+	}
 	m.panel, m.panelMode = "", coreNoPanel
 	m.refresh(false)
 	return true
 }
 
 func (m *coreModel) panelText() string {
+	if m.panelMode == coreInteractionPanel {
+		return m.interactionText()
+	}
 	var lines []string
 	if m.sessions != nil {
 		lines = append(lines, cleanCoreText(m.sessionsText()))
@@ -99,9 +106,6 @@ func (m *coreModel) refresh(bottom bool) {
 	if m.truncated {
 		notices = append(notices, "事件历史已截断")
 	}
-	if len(m.root.Pending) != 0 {
-		notices = append(notices, fmt.Sprintf("待项 %d", len(m.root.Pending)))
-	}
 	if m.notice != "" {
 		notices = append(notices, cleanCoreText(m.notice))
 	}
@@ -143,6 +147,13 @@ func (m *coreModel) View() tea.View {
 		state = "新会话"
 	}
 	footer := []string{state}
+	if n := len(m.root.Pending); n != 0 {
+		pending := fmt.Sprintf("待项 %d", n)
+		if m.panelMode != coreInteractionPanel {
+			pending += " (F6)"
+		}
+		footer = append(footer, pending)
+	}
 	if id := m.root.TreeID; id != "" {
 		footer = append(footer, id[:min(8, len(id))])
 	}
@@ -161,6 +172,7 @@ func (m *coreModel) View() tea.View {
 		accent.Render(ansi.Truncate(cleanCoreText(strings.Join(footer, " · ")), m.width, "…")) + "\n" +
 		muted.Render(ansi.Truncate(m.keyHints(), m.width, "…")))
 	view.AltScreen = true
+	view.KeyboardEnhancements.ReportEventTypes = true
 	if cursor := m.input.Cursor(); cursor != nil && !m.hasPanel() {
 		cursor.Y += strings.Count(before, "\n")
 		view.Cursor = cursor
@@ -170,6 +182,8 @@ func (m *coreModel) View() tea.View {
 
 func (m *coreModel) keyHints() string {
 	switch {
+	case m.panelMode == coreInteractionPanel:
+		return m.interactionHints()
 	case m.sessions != nil:
 		return "↑↓ 选择 · Enter 打开 · Esc 收起 · F5 任务树"
 	case m.panelMode == coreTasksPanel:
@@ -181,11 +195,11 @@ func (m *coreModel) keyHints() string {
 	case m.panel != "":
 		return "Esc 收起面板"
 	}
-	hints := "F5 任务树 · Ctrl+O 输出 · Ctrl+S 会话"
+	hints := "F5 任务树 · F6 待项 · Ctrl+O 输出 · Ctrl+S 会话"
 	if m.canCancel() {
 		return hints + " · Esc 取消 · Ctrl+C 退出"
 	}
-	if m.phase == coreReady && m.work == nil && !m.busy() {
+	if m.readyToWrite() && !m.busy() {
 		return hints + " · Enter 发送 · Shift+Enter 换行 · Ctrl+C 退出"
 	}
 	return hints + " · PgUp/PgDn 滚动 · Ctrl+C 退出"

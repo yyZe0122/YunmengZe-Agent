@@ -19,32 +19,39 @@ type coreSessionPicker struct {
 	localipc.ListRootsResult
 	focus   int
 	loading bool
+	redial  bool
 	notice  string
 }
 
 type coreSessionsMsg struct {
 	picker *coreSessionPicker
+	client *coreclient.Client
 	list   localipc.ListRootsResult
 	err    error
 }
 
 func (m *coreModel) openSessions() tea.Cmd {
-	ctx, stop := context.WithCancel(m.ctx)
-	p := &coreSessionPicker{gen: m.gen, client: m.client, stop: stop, loading: true}
+	p := &coreSessionPicker{gen: m.gen, client: m.client, loading: true}
 	m.sessions, m.panel, m.panelMode, m.confirm = p, "", coreNoPanel, coreRunView{}
 	m.refresh(false)
-	params := localipc.ListRootsParams{Workspace: m.cfg.Workspace}
+	return m.querySessions(p)
+}
+
+func (m *coreModel) querySessions(p *coreSessionPicker) tea.Cmd {
+	ctx, stop := context.WithCancel(m.ctx)
+	p.stop, p.redial = stop, false
+	client, params := p.client, localipc.ListRootsParams{Workspace: m.cfg.Workspace}
 	return func() tea.Msg {
-		list, err := p.client.ListRoots(ctx, params)
-		return coreSessionsMsg{picker: p, list: list, err: err}
+		list, err := client.ListRoots(ctx, params)
+		return coreSessionsMsg{picker: p, client: client, list: list, err: err}
 	}
 }
 
 func (m *coreModel) stopSessions() {
 	if p := m.sessions; p != nil {
 		p.stop()
-		if m.work != nil && m.work.picker == p {
-			m.work.stop()
+		if w := m.resumeWork(); w != nil && w.picker == p {
+			w.stop()
 		}
 		m.sessions = nil
 	}
@@ -52,22 +59,50 @@ func (m *coreModel) stopSessions() {
 
 func (m *coreModel) applySessions(msg coreSessionsMsg) {
 	p := msg.picker
-	if p != m.sessions || p.gen != m.gen || p.client != m.client || !p.loading {
+	if p != m.sessions || p.gen != m.gen || msg.client != p.client || !p.loading {
 		return
 	}
 	p.stop()
+	if m.canRedial(msg.err) && m.ctx.Err() == nil {
+		p.redial = true
+		return
+	}
+	m.finishSessions(p, msg.list, msg.err)
+}
+
+func (m *coreModel) retrySessions() tea.Cmd {
+	p := m.sessions
+	if p == nil || !p.redial || m.work != nil || m.resume != nil || m.ctx.Err() != nil {
+		return nil
+	}
+	p.redial = false
+	client, life, cfg := p.client, m.ctx, m.cfg
+	w := &coreWork{kind: coreListSessions, picker: p}
+	cmd := m.begin(w, func(ctx context.Context) coreWorkResult {
+		next, changed, err := redialCore(ctx, life, client, cfg.Redial)
+		r := coreWorkResult{client: next, instanceChanged: changed, err: err}
+		if err == nil {
+			r.list, r.err = next.ListRoots(ctx, localipc.ListRootsParams{Workspace: cfg.Workspace})
+		}
+		return r
+	})
+	p.stop = w.stop
+	return cmd
+}
+
+func (m *coreModel) finishSessions(p *coreSessionPicker, list localipc.ListRootsResult, err error) {
 	p.loading = false
-	if msg.err != nil {
-		p.notice = msg.err.Error()
+	if err != nil {
+		p.notice = err.Error()
 	} else {
-		p.ListRootsResult = msg.list
+		p.ListRootsResult = list
 	}
 	m.refresh(false)
 }
 
 func (m *coreModel) sessionsKey(pressed string) tea.Cmd {
 	p := m.sessions
-	if len(p.Roots) == 0 || m.work != nil && m.work.picker == p {
+	if w := m.resumeWork(); len(p.Roots) == 0 || w != nil && w.picker == p {
 		return nil
 	}
 	switch pressed {
@@ -99,29 +134,85 @@ func (m *coreModel) resumeCommand(args []string) tea.Cmd {
 	if len(args) == 3 {
 		target.RunID = args[2]
 	}
-	if m.work == nil {
+	if m.canResume() {
 		m.input.Reset()
 	}
 	return m.resumeView(target)
 }
 
 func (m *coreModel) resumeView(target CoreTarget) tea.Cmd {
-	if m.work != nil {
+	if !m.canResume() {
 		m.resumeNotice("请等待当前 Core 请求完成")
 		return nil
 	}
 	m.confirm = coreRunView{}
 	m.resumeNotice("正在打开会话")
-	c, workspace, prior := m.client, m.cfg.Workspace, m.root
-	prior.TreeState = slices.Clone(prior.TreeState) // The current stream can still update its nodes.
 	w := &coreWork{kind: coreResume, target: target, picker: m.sessions}
-	if target.RunID != "" && target.TreeID == prior.TreeID && target.RunID == prior.RunID {
+	if target.RunID != "" && target.TreeID == m.root.TreeID && target.RunID == m.root.RunID {
 		w.turn = m.turnView()
 	}
+	return m.lookupResume(w)
+}
+
+func (m *coreModel) lookupResume(w *coreWork) tea.Cmd {
+	c, life, cfg, prior := m.client, m.ctx, m.cfg, m.root
+	prior.TreeState = slices.Clone(prior.TreeState) // The current stream can still update its nodes.
+	target, canRedial := w.target, m.work == nil && cfg.Persistent && cfg.Redial != nil
 	return m.begin(w, func(ctx context.Context) coreWorkResult {
-		root, partial, keepOutput, err := locateCoreView(ctx, c, workspace, target, prior, "")
-		return coreWorkResult{root: root, partial: partial, keepOutput: keepOutput, err: err}
+		var r coreWorkResult
+		r.root, r.partial, r.keepOutput, r.err = locateCoreView(ctx, c, cfg.Workspace, target, prior, "")
+		if canRedial && coreTransportLost(r.err) && ctx.Err() == nil {
+			r.client, r.instanceChanged, r.err = redialCore(ctx, life, c, cfg.Redial)
+			if r.err == nil {
+				r.root, r.partial, r.keepOutput, r.err = locateCoreView(ctx, r.client, cfg.Workspace, target, prior, "")
+			}
+		}
+		return r
 	})
+}
+
+func (m *coreModel) resumeWork() *coreWork {
+	if m.resume != nil {
+		return m.resume
+	}
+	if m.work != nil && m.work.kind == coreResume {
+		return m.work
+	}
+	return nil
+}
+
+func (m *coreModel) stopResume() {
+	if m.resume != nil {
+		m.resume.stop()
+		m.resume = nil
+	}
+}
+
+func (m *coreModel) canResume() bool {
+	return m.resume == nil && (m.work == nil || m.work.kind == coreAnswer && (m.phase == coreReady || m.phase == coreReconnecting))
+}
+
+func (m *coreModel) finishConcurrentResume(w *coreWork) {
+	w.stop()
+	if m.canRedial(w.result.err) && (w.picker == nil || w.picker == m.sessions) {
+		w.retryResume = true
+		return
+	}
+	m.resume = nil
+	m.finishResume(w)
+	m.refresh(true)
+}
+
+func (m *coreModel) retryResume() tea.Cmd {
+	w := m.resume
+	if m.work != nil || w == nil || !w.retryResume {
+		return nil
+	}
+	m.resume = nil
+	if w.picker != nil && w.picker != m.sessions || m.ctx.Err() != nil {
+		return nil
+	}
+	return m.lookupResume(w)
 }
 
 func (m *coreModel) finishResume(w *coreWork) {
@@ -136,8 +227,12 @@ func (m *coreModel) finishResume(w *coreWork) {
 	if w.turn == m.turnView() {
 		priorOutput = m.output.blocks
 	}
+	recovering := m.phase == coreReconnecting && m.work != nil && m.work.kind == coreAnswer
 	m.resetView(w.target)
 	m.finishLoad(w.result, priorOutput)
+	if recovering {
+		m.phase = coreReconnecting
+	}
 }
 
 func (m *coreModel) resumeNotice(notice string) {

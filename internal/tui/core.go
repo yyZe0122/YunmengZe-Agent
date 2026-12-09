@@ -102,6 +102,7 @@ type coreModel struct {
 	cfg    CoreConfig
 	client *coreclient.Client
 	work   *coreWork
+	resume *coreWork
 	stream *coreStream
 	phase  corePhase
 
@@ -123,6 +124,8 @@ type coreModel struct {
 	tasks      coreTaskTree
 	treeSync   coreTreeSync
 	output     coreOutput
+
+	interactions coreInteractionQueue
 
 	input         textarea.Model
 	viewport      viewport.Model
@@ -187,7 +190,9 @@ func (m *coreModel) resetView(target CoreTarget) {
 	if m.work != nil && m.work.stop != nil {
 		m.work.stop()
 	}
+	m.stopResume()
 	m.target = target
+	m.interactions = coreInteractionQueue{}
 	m.replaceRoot(localipc.RootViewSnapshot{})
 	m.confirm, m.cancelSent = coreRunView{}, false
 	m.notice, m.panel, m.panelMode, m.partial, m.truncated = "", "", coreNoPanel, false, false
@@ -234,16 +239,34 @@ func (m *coreModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.output.reveal = m.panelMode == coreOutputPanel
 		m.refresh(false)
 	case *coreWork:
-		if m.work == msg {
-			m.finishWork(msg)
-			cmd = m.advance()
+		switch msg {
+		case m.work:
+			cmd = m.finishWork(msg)
+		case m.resume:
+			m.finishConcurrentResume(msg)
+		default:
+			return m, m.checkInteraction()
 		}
+		cmd = tea.Batch(cmd, m.retryResume(), m.retrySessions(), m.advance())
 	case coreStreamMsg:
 		cmd = m.applyStream(msg)
 	case coreSessionsMsg:
 		m.applySessions(msg)
+		cmd = m.retrySessions()
 	case coreTreeReply:
 		cmd = m.applyTreeReply(msg)
+	case coreInteractionReply:
+		m.applyInteractionReply(msg)
+	case tea.PasteMsg:
+		if card := m.currentInteraction(); card != nil {
+			if m.canEditInteraction(card) && card.manuallyFocused() {
+				card.editor.insert(msg.Content)
+				card.notice = ""
+				m.refresh(false)
+			}
+		} else if !m.hasPanel() {
+			m.input, cmd = m.input.Update(msg)
+		}
 	case tea.KeyPressMsg:
 		cmd = m.coreKey(msg)
 	default:
@@ -251,11 +274,14 @@ func (m *coreModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.input, cmd = m.input.Update(msg)
 		}
 	}
-	return m, cmd
+	return m, tea.Batch(cmd, m.checkInteraction())
 }
 
 func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 	pressed := msg.String()
+	if pressed == "enter" && msg.IsRepeat {
+		return nil
+	}
 	switch pressed {
 	case "ctrl+c":
 		return tea.Quit
@@ -267,6 +293,9 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 		return m.openSessions()
 	case "f5":
 		m.togglePanel(coreTasksPanel)
+		return nil
+	case "f6":
+		m.toggleInteractions()
 		return nil
 	case "ctrl+o":
 		m.togglePanel(coreOutputPanel)
@@ -288,6 +317,8 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 		return m.sessionsKey(pressed)
 	}
 	switch m.panelMode {
+	case coreInteractionPanel:
+		return m.interactionKey(msg)
 	case coreTasksPanel:
 		m.tasksKey(pressed)
 		return nil
@@ -332,7 +363,7 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 		if m.canCancel() && m.confirm == m.turnView() {
 			return m.cancelRun()
 		}
-		if command != "" && m.work == nil && m.phase == coreReady && !m.busy() {
+		if command != "" && m.readyToWrite() && !m.busy() {
 			return m.startTurn(input)
 		}
 		return nil
@@ -352,11 +383,17 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 }
 
 func (m *coreModel) canCancel() bool {
-	return m.phase == coreReady && m.work == nil && m.root.State == "running" && !m.cancelSent
+	return m.readyToWrite() && m.root.State == "running" && !m.cancelSent
+}
+
+func (m *coreModel) readyToWrite() bool {
+	return m.phase == coreReady && m.work == nil && m.resume == nil
 }
 
 func (m *coreModel) advance() tea.Cmd {
-	if m.work != nil {
+	// A new view can follow the existing transport while an old answer is in flight.
+	// Connect or rebuild only after the write has handed back its connection.
+	if m.work != nil && !(m.work.kind == coreAnswer && m.work.gen != m.gen && m.phase == coreReady) {
 		return nil
 	}
 	switch m.phase {
@@ -440,7 +477,7 @@ func (m *coreModel) replaceRoot(root localipc.RootViewSnapshot) {
 	m.stopTreeQuery()
 	m.treeSync = coreTreeSync{treeSeq: root.HeadSeq}
 	if !sameRun {
-		if w := m.work; w != nil && w.kind == coreResume && w.turn == m.turnView() {
+		if w := m.resumeWork(); w != nil && w.turn == m.turnView() {
 			// Leave the current run's blocks with the pending exact lookup.
 			w.priorOutput = m.output.blocks
 		}

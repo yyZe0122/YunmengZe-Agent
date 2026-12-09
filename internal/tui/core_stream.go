@@ -53,6 +53,7 @@ func (m *coreModel) follow() tea.Cmd {
 
 func (m *coreModel) detach() {
 	m.stopTreeQuery()
+	m.stopInteractionQuery()
 	if m.stream != nil {
 		m.stream.stop()
 		m.stream = nil
@@ -216,6 +217,7 @@ type coreEventData struct {
 	Error        string                    `json:"error"`
 	Kind         string                    `json:"kind"`
 	ID           string                    `json:"id"`
+	Lineage      []localipc.LineageEntry   `json:"lineage"`
 	AdmissionSeq int64                     `json:"admission_seq"`
 	Children     []int64                   `json:"children"`
 	Selection    localipc.HandoffSelection `json:"selection"`
@@ -304,15 +306,22 @@ func (m *coreModel) projectEvent(event localipc.TreeEvent) (bool, error) {
 	case "task.cancel_requested":
 		m.cancelTask(row.TaskID)
 	case "interaction.requested", "interaction.answered":
-		if row.ID == "" || (row.Kind != localipc.ApprovalKind && row.Kind != localipc.QuestionKind) {
+		if !coreID.MatchString(row.TaskID) || row.ID == "" || (row.Kind != localipc.ApprovalKind && row.Kind != localipc.QuestionKind) {
 			return false, fmt.Errorf("tui: invalid %s identity", event.Type)
 		}
 		pending := localipc.Pending{TaskID: row.TaskID, Kind: row.Kind, ID: row.ID}
 		if event.Type == "interaction.requested" {
-			checkTree = m.requestInteraction(pending)
+			checkTree = m.requestInteraction(pending, row.Lineage)
 		} else {
+			known := m.interactions.index(pending) >= 0 || m.interactions.expired[pending]
 			m.removePending(func(p localipc.Pending) bool { return p == pending })
-			checkTree = !m.setNodeState(row.TaskID, "queued")
+			if known && m.root.State == "running" && m.tasks.pending[row.TaskID].ID == "" && !m.inCancelledScope(row.TaskID) {
+				if i, ok := m.tasks.index[row.TaskID]; !ok {
+					checkTree = true
+				} else if m.root.TreeState[i].State == "waiting" && len(m.tasks.waiting[row.TaskID]) == 0 {
+					m.setNodeState(row.TaskID, "queued")
+				}
+			}
 		}
 	}
 	m.treeSync.treeSeq = event.Seq

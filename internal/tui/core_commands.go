@@ -21,6 +21,8 @@ const (
 	coreStart
 	coreCancel
 	coreResume
+	coreListSessions
+	coreAnswer
 )
 
 // There is one command that can replace the connection at a time. The stream
@@ -29,12 +31,14 @@ type coreWork struct {
 	gen         uint64
 	kind        coreWorkKind
 	turn        coreRunView
+	answer      coreInteractionKey
 	input       string
 	draftKey    string
 	prevRun     string
 	target      CoreTarget
 	picker      *coreSessionPicker
 	priorOutput []coreOutputBlock // retained by Update until an exact resume completes
+	retryResume bool              // the lookup lost its transport while a write owned recovery
 	stop        context.CancelFunc
 	done        chan struct{}
 	result      coreWorkResult // published by closing done
@@ -44,6 +48,7 @@ type coreWorkResult struct {
 	client          *coreclient.Client
 	started         localipc.StartTurnResult
 	root            localipc.RootViewSnapshot
+	list            localipc.ListRootsResult
 	keepOutput      bool
 	partial         bool
 	replay          bool
@@ -54,10 +59,15 @@ type coreWorkResult struct {
 func (m *coreModel) begin(w *coreWork, fn func(context.Context) coreWorkResult) tea.Cmd {
 	w.gen, w.done = m.gen, make(chan struct{})
 	ctx := m.ctx
-	if w.kind == coreLoad || w.kind == coreResume {
+	if w.kind == coreLoad || w.kind == coreResume || w.kind == coreListSessions {
 		ctx, w.stop = context.WithCancel(ctx)
 	}
-	m.work = w
+	if w.kind == coreResume && m.work != nil {
+		// A workspace lookup can switch the view while an answer owns write recovery.
+		m.resume = w
+	} else {
+		m.work = w
+	}
 	go func() {
 		w.result = fn(ctx)
 		close(w.done)
@@ -69,20 +79,44 @@ func (m *coreModel) begin(w *coreWork, fn func(context.Context) coreWorkResult) 
 	}
 }
 
-func (m *coreModel) finishWork(w *coreWork) {
+func (m *coreModel) finishWork(w *coreWork) tea.Cmd {
 	m.work = nil
 	if w.stop != nil {
 		w.stop()
 	}
 	r := w.result
+	var listCmd tea.Cmd
 	if r.client != nil && r.client != m.client {
-		m.stopSessions()
 		m.detach()
 		if r.instanceChanged {
+			if w.kind == coreResume && w.picker == m.sessions {
+				// The active selection can report its result from the new instance.
+				w.picker = nil
+			}
+			// A list that opened the new connection already queried that instance.
+			if w.kind != coreListSessions || w.picker != m.sessions {
+				m.stopSessions()
+			}
+			m.stopResume()
 			m.treeSync = coreTreeSync{treeSeq: m.root.HeadSeq}
+			if w.kind != coreLoad && m.root.RunID != "" {
+				m.confirm = coreRunView{}
+				m.phase = coreBlocked
+				m.markRunUnavailable("run_unresolved")
+			}
 		}
 		_ = m.client.Close()
 		m.client = r.client
+		if p := m.sessions; p != nil {
+			p.client = m.client
+			if p.loading && p != w.picker {
+				p.stop()
+				listCmd = m.querySessions(p)
+			}
+		}
+		if card := m.currentInteraction(); card != nil {
+			card.retryDetail()
+		}
 		if w.kind != coreLoad && m.phase == coreReconnecting {
 			m.phase = coreReady
 		}
@@ -90,12 +124,20 @@ func (m *coreModel) finishWork(w *coreWork) {
 	if w.kind == coreStart && r.err != nil {
 		m.restoreRejectedDraft(w)
 	}
+	if w.kind == coreAnswer {
+		m.finishInteractionAnswer(w.answer, r.err)
+		return listCmd
+	}
 	if w.gen == m.gen {
 		switch w.kind {
 		case coreLoad:
 			m.finishLoad(r, m.output.blocks)
 		case coreResume:
 			m.finishResume(w)
+		case coreListSessions:
+			if w.picker == m.sessions {
+				m.finishSessions(w.picker, r.list, r.err)
+			}
 		case coreStart:
 			if r.err == nil {
 				m.acceptStart(r.started, w.prevRun)
@@ -115,6 +157,7 @@ func (m *coreModel) finishWork(w *coreWork) {
 		}
 		m.refresh(true)
 	}
+	return listCmd
 }
 
 func (m *coreModel) restoreRejectedDraft(w *coreWork) {
@@ -163,21 +206,10 @@ func (m *coreModel) loadView() tea.Cmd {
 				return r
 			}
 		}
-		conn, err := cfg.Redial(ctx)
-		if err != nil {
-			r.err = fmt.Errorf("重新连接 Core: %w", err)
+		r.client, r.instanceChanged, r.err = redialCore(ctx, life, c, cfg.Redial)
+		if r.err != nil {
 			return r
 		}
-		ack := c.Negotiated()
-		next, err := coreclient.Open(life, conn, coreclient.Handshake{
-			MinMinor: ack.Minor, MaxMinor: ack.Minor, Capabilities: ack.Capabilities,
-		}, cfg.Redial)
-		if err != nil {
-			r.err = err
-			return r
-		}
-		r.client = next
-		r.instanceChanged = next.Negotiated().InstanceID != ack.InstanceID
 		if phase == coreReconnecting && !r.instanceChanged {
 			r.replay = true
 			return r
@@ -185,12 +217,33 @@ func (m *coreModel) loadView() tea.Cmd {
 		if r.instanceChanged {
 			verifyRun = prior.RunID
 		}
-		r.root, r.partial, r.keepOutput, r.err = locateCoreView(ctx, next, cfg.Workspace, target, prior, verifyRun)
+		r.root, r.partial, r.keepOutput, r.err = locateCoreView(ctx, r.client, cfg.Workspace, target, prior, verifyRun)
 		if r.instanceChanged && verifyRun != "" && r.err != nil {
 			r.err = fmt.Errorf("run_unresolved: Core 已换代，无法确认轮次 %s: %w", verifyRun, r.err)
 		}
 		return r
 	})
+}
+
+func redialCore(ctx, life context.Context, c *coreclient.Client, redial coreclient.Redial) (*coreclient.Client, bool, error) {
+	conn, err := redial(ctx)
+	if err != nil {
+		return nil, false, fmt.Errorf("重新连接 Core: %w", err)
+	}
+	ack := c.Negotiated()
+	stopHandshake := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	next, err := coreclient.Open(life, conn, coreclient.Handshake{
+		MinMinor: ack.Minor, MaxMinor: ack.Minor, Capabilities: ack.Capabilities,
+	}, redial)
+	stopHandshake()
+	if err != nil {
+		return nil, false, err
+	}
+	if err := ctx.Err(); err != nil {
+		_ = next.Close()
+		return nil, false, err
+	}
+	return next, next.Negotiated().InstanceID != ack.InstanceID, nil
 }
 
 func (m *coreModel) finishLoad(r coreWorkResult, priorOutput []coreOutputBlock) {
