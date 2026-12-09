@@ -105,7 +105,7 @@ func TestCLIStreamFollowsOnlyTheReceivedTurn(t *testing.T) {
 			if jsonMode {
 				args = append([]string{"--json"}, args...)
 			}
-			err := runTurnCommand(fixtureTurnContext(t), "run", args, &out, &diagnostics, fixtureTurnDial(t, server))
+			err := runTurnCommand(fixtureTurnContext(t), "run", args, &out, &diagnostics, fixtureTurnOpen(t, server))
 			if err != nil {
 				t.Fatalf("run = %v, stdout = %q, stderr = %q", err, out.String(), diagnostics.String())
 			}
@@ -148,16 +148,17 @@ func TestCLISilentSubscriptionReportsTreeCommitFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer server.Close()
-	conn, err := dialTurnCore(ctx, home, false)
+	connection, err := openCoreConnection(ctx, home, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	client, err := openTurnIPC(ctx, conn)
+	defer closeTestCoreConnection(t, connection)
+	client, err := openTurnIPC(ctx, connection.conn)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer client.close()
-	target, err := startTurn(client, nil, workspace, agentRunOptions{objective: "objective"}, io.Discard)
+	target, err := startTurn(client, connection, workspace, agentRunOptions{objective: "objective"}, io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -345,7 +346,7 @@ func TestCLISnapshotChecksTheTargetAfterReceipt(t *testing.T) {
 			if test.jsonMode {
 				args = append([]string{"--json"}, args...)
 			}
-			err := runTurnCommand(fixtureTurnContext(t), "attach", args, &out, &diagnostics, fixtureTurnDial(t, server))
+			err := runTurnCommand(fixtureTurnContext(t), "attach", args, &out, &diagnostics, fixtureTurnOpen(t, server))
 			if queries.Load() != 2 {
 				t.Fatalf("status queries = %d, want one before and one after snapshot", queries.Load())
 			}

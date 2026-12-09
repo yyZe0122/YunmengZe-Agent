@@ -4,18 +4,18 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/internal/localipc/endpoint"
 )
 
 const (
@@ -115,19 +115,23 @@ func (c recordTurnRequests) Write(p []byte) (int, error) {
 	return c.Conn.Write(p)
 }
 
-func fixtureTurnDial(t *testing.T, server *localipc.Server) turnDial {
+func fixtureTurnOpen(t *testing.T, server *localipc.Server) coreOpen {
 	t.Helper()
-	return func(context.Context, string, bool) (net.Conn, error) {
-		return connectFixtureTurnServer(t, server, false), nil
-	}
+	return fixturePipeCoreOpen(t, func() net.Conn { return connectFixtureTurnServer(t, server, false) })
 }
 
-func rejectPersistentDial(t *testing.T) turnDial {
+func fixturePipeCoreOpen(t *testing.T, pipe func() net.Conn) coreOpen {
 	t.Helper()
-	return func(_ context.Context, dir string, launch bool) (net.Conn, error) {
-		t.Errorf("unexpected persistent Core dial (%s, launch=%t)", dir, launch)
-		return nil, errors.New("unexpected persistent Core dial")
+	ep, err := endpoint.Resolve(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
 	}
+	connector := rejectPersistentCoreCalls(t)
+	connector.resolve = func(string) (endpoint.Endpoint, error) { return ep, nil }
+	connector.dialOrLaunch = func(context.Context, endpoint.Endpoint, func(context.Context) error) (net.Conn, error) {
+		return pipe(), nil
+	}
+	return connector.open
 }
 
 func runReceipt(t *testing.T, diagnostics string) localipc.RunParams {
@@ -150,7 +154,7 @@ func TestTurnTargetValidationPrecedesCoreConnection(t *testing.T) {
 		{"attach", fixtureTree}, {"attach", "--json", fixtureTree, "legacy"}, {"attach", fixtureTree, fixtureRun, "extra"},
 		{"cancel", "--json", fixtureTree, fixtureRun}, {"cancel", fixtureTree, strings.ToUpper(fixtureRun)},
 	} {
-		if err := runTurnCommand(t.Context(), args[0], args[1:], io.Discard, io.Discard, rejectPersistentDial(t)); err == nil {
+		if err := runTurnCommand(t.Context(), args[0], args[1:], io.Discard, io.Discard, rejectPersistentCoreCalls(t).open); err == nil {
 			t.Errorf("invalid target accepted: %v", args)
 		}
 	}
@@ -212,7 +216,7 @@ func TestCLIContinueUsesLatestRootWithoutSelectionOverrides(t *testing.T) {
 				seedFinishedTurn(t, server)
 			}
 			var out, diagnostics bytes.Buffer
-			err = runTurnCommand(t.Context(), "run", []string{"--continue", "objective"}, &out, &diagnostics, fixtureTurnDial(t, server))
+			err = runTurnCommand(t.Context(), "run", []string{"--continue", "objective"}, &out, &diagnostics, fixtureTurnOpen(t, server))
 			if test.err != "" {
 				assertTurnCode(t, err, string(test.err))
 				if (test.noCap || test.err == "storage_error") && starts.Load() != 0 {
@@ -230,8 +234,15 @@ func TestCLIContinueUsesLatestRootWithoutSelectionOverrides(t *testing.T) {
 
 func TestCLIWriteReceiptRecoveryStaysInTheSameGeneration(t *testing.T) {
 	for _, command := range []string{"run", "cancel"} {
-		for _, same := range []bool{true, false} {
-			t.Run(fmt.Sprintf("%s/same=%t", command, same), func(t *testing.T) {
+		for _, scenario := range []string{"same generation", "changed generation", "missing Core"} {
+			t.Run(command+"/"+scenario, func(t *testing.T) {
+				ctx := fixtureTurnContext(t)
+				home := t.TempDir()
+				t.Setenv("STARSCODE_HOME", home)
+				ep, err := endpoint.Resolve(home)
+				if err != nil {
+					t.Fatal(err)
+				}
 				var executions atomic.Int32
 				host := fixtureTurnHost{
 					start: func(localipc.StartTurnParams) (localipc.StartTurnResult, error) {
@@ -243,55 +254,85 @@ func TestCLIWriteReceiptRecoveryStaysInTheSameGeneration(t *testing.T) {
 				}
 				first := newFixtureTurnServer(t, fixtureInstance, host)
 				seedFinishedTurn(t, first)
-				second := first
-				if !same {
-					second = newFixtureTurnServer(t, fixtureNextCore, fixtureTurnHost{})
-				}
-				var attempts []bool
+				stopFirst := serveReceiptFixture(t, ctx, ep, first, true)
+				var resolves, firstDials, redials int
+				var launches atomic.Int32
 				var requests []localipc.Request
-				dial := func(_ context.Context, _ string, launch bool) (net.Conn, error) {
-					attempts = append(attempts, launch)
-					switch len(attempts) {
-					case 1:
-						return recordTurnRequests{connectFixtureTurnServer(t, first, true), &requests}, nil
-					case 2:
-						return recordTurnRequests{connectFixtureTurnServer(t, second, false), &requests}, nil
-					default:
-						t.Fatal("receipt recovery dialed more than once")
-						return nil, errors.New("unexpected dial")
+				connector := defaultCoreConnector()
+				resolve, dialFirst, dialAgain := connector.resolve, connector.dialOrLaunch, connector.dial
+				connector.resolve = func(dir string) (endpoint.Endpoint, error) {
+					resolves++
+					return resolve(dir)
+				}
+				connector.launch = func(context.Context, string) error {
+					launches.Add(1)
+					return errors.New("receipt recovery attempted to launch Core")
+				}
+				connector.dialOrLaunch = func(ctx context.Context, ep endpoint.Endpoint, launch func(context.Context) error) (net.Conn, error) {
+					firstDials++
+					conn, err := dialFirst(ctx, ep, launch)
+					if err != nil {
+						return nil, err
 					}
+					return recordTurnRequests{conn, &requests}, nil
+				}
+				connector.dial = func(ctx context.Context, resolved endpoint.Endpoint) (net.Conn, error) {
+					redials++
+					if resolved.Key() != ep.Key() {
+						t.Fatalf("redial used endpoint %s, want %s", resolved.Key(), ep.Key())
+					}
+					if scenario != "same generation" {
+						stopFirst()
+						if scenario == "changed generation" {
+							replacement := newFixtureTurnServer(t, fixtureNextCore, host)
+							serveReceiptFixture(t, ctx, ep, replacement, false)
+						}
+					}
+					conn, err := dialAgain(ctx, resolved)
+					if err != nil {
+						return nil, err
+					}
+					return recordTurnRequests{conn, &requests}, nil
 				}
 				args := []string{"--mode", "plan", "--model", "test/model", "--driver", "native", "objective"}
 				method := "start_turn"
 				if command == "cancel" {
 					args, method = []string{fixtureTree, fixtureRun}, "cancel_run"
 				}
-				ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
-				defer stop()
-				err := runTurnCommand(ctx, command, args, io.Discard, io.Discard, dial)
-				if same {
-					if err != nil || len(requests) < 2 || !reflect.DeepEqual(requests[0], requests[1]) {
+				err = runTurnCommand(ctx, command, args, io.Discard, io.Discard, connector.open)
+				if resolves != 1 || firstDials != 1 || redials != 1 || launches.Load() != 0 || executions.Load() != 1 {
+					t.Fatalf("resolve=%d initial=%d redial=%d launch=%d executions=%d, error=%v", resolves, firstDials, redials, launches.Load(), executions.Load(), err)
+				}
+				if scenario == "same generation" {
+					writes := 0
+					for _, request := range requests {
+						if request.Method == method {
+							writes++
+						}
+					}
+					if err != nil || writes != 2 || !reflect.DeepEqual(requests[0], requests[1]) {
 						t.Fatalf("same-generation requests = %+v, error = %v", requests, err)
 					}
 				} else {
 					assertTurnCode(t, err, "run_unresolved")
-					if len(requests) != 1 || !strings.Contains(err.Error(), "instance changed") {
-						t.Fatalf("cross-generation requests = %+v, error = %v", requests, err)
+					reason := "instance changed"
+					if scenario == "missing Core" {
+						reason = endpoint.ErrNotRunning.Error()
+					}
+					if len(requests) != 1 || !strings.Contains(err.Error(), reason) {
+						t.Fatalf("requests = %+v, error = %v, want unknown result with %q", requests, err, reason)
 					}
 				}
-				if executions.Load() != 1 || !reflect.DeepEqual(attempts, []bool{true, false}) || requests[0].Method != method || !validTurnID(requests[0].RequestID) {
-					t.Fatalf("requests = %+v, executions = %d, launch flags = %v", requests, executions.Load(), attempts)
+				if requests[0].Method != method || !validTurnID(requests[0].RequestID) {
+					t.Fatalf("requests = %+v", requests)
 				}
 				if command == "run" {
 					p := requests[0].Params.(localipc.StartTurnParams)
 					if p.Driver == nil || *p.Driver != "native" || p.Mode == nil || *p.Mode != "plan" || p.Model == nil || *p.Model != "test/model" {
 						t.Errorf("explicit selection omitted from request: %+v", p)
 					}
-					if same {
-						dial := func(context.Context, string, bool) (net.Conn, error) {
-							return recordTurnRequests{connectFixtureTurnServer(t, first, false), &requests}, nil
-						}
-						if err := runTurnCommand(ctx, "cancel", []string{fixtureTree, fixtureRun}, io.Discard, io.Discard, dial); err != nil {
+					if scenario == "same generation" {
+						if err := runTurnCommand(ctx, "cancel", []string{fixtureTree, fixtureRun}, io.Discard, io.Discard, connector.open); err != nil {
 							t.Fatal(err)
 						}
 						cancel := requests[len(requests)-1]
@@ -303,6 +344,45 @@ func TestCLIWriteReceiptRecoveryStaysInTheSameGeneration(t *testing.T) {
 			})
 		}
 	}
+}
+
+func serveReceiptFixture(t *testing.T, ctx context.Context, ep endpoint.Endpoint, server *localipc.Server, dropFirst bool) func() {
+	t.Helper()
+	listener, err := endpoint.Listen(ctx, ep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	life, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				if life.Err() == nil {
+					t.Error(err)
+				}
+				return
+			}
+			stop := context.AfterFunc(life, func() { _ = conn.Close() })
+			var wire net.Conn = conn
+			if dropFirst {
+				wire = &lostTurnReply{Conn: conn}
+				dropFirst = false
+			}
+			_ = server.Serve(wire)
+			stop()
+		}
+	}()
+	stop := sync.OnceFunc(func() {
+		cancel()
+		if err := listener.Close(); err != nil {
+			t.Error(err)
+		}
+		<-done
+	})
+	t.Cleanup(stop)
+	return stop
 }
 
 func assertTurnCode(t *testing.T, err error, want string) {

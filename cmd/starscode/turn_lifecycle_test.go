@@ -79,10 +79,12 @@ func TestPersistentTurnDetachesOnSignalEOFOrWriteFailure(t *testing.T) {
 			clientCtx, signal := context.WithCancel(ctx)
 			defer signal()
 			var conn net.Conn
-			dial := func(ctx context.Context, dir string, launch bool) (net.Conn, error) {
-				var err error
-				conn, err = dialTurnCore(ctx, dir, launch)
-				return conn, err
+			open := func(ctx context.Context, dir string, ephemeral bool) (*coreConnection, error) {
+				connection, err := openCoreConnection(ctx, dir, ephemeral)
+				if err == nil {
+					conn = connection.conn
+				}
+				return connection, err
 			}
 			var diagnostics bytes.Buffer
 			first := &notifiedTurnOutput{first: make(chan struct{})}
@@ -92,7 +94,7 @@ func TestPersistentTurnDetachesOnSignalEOFOrWriteFailure(t *testing.T) {
 				out = &failingRunWriter{err: broken}
 			}
 			done := make(chan error, 1)
-			go func() { done <- runTurnCommand(clientCtx, "run", []string{"objective"}, out, &diagnostics, dial) }()
+			go func() { done <- runTurnCommand(clientCtx, "run", []string{"objective"}, out, &diagnostics, open) }()
 			if trigger != "write failure" {
 				waitTurnOutput(t, ctx, first)
 				if trigger == "signal" {
@@ -131,6 +133,47 @@ func TestPersistentTurnDetachesOnSignalEOFOrWriteFailure(t *testing.T) {
 				t.Fatalf("attach = %v, stdout = %q", err, attached.String())
 			}
 		})
+	}
+}
+
+func TestPersistentAttachHandshakeFailureLeavesTurnRunning(t *testing.T) {
+	release := make(chan struct{})
+	home, workspace := configureRunTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		startGatedProviderTurn(w)
+		select {
+		case <-release:
+			writeRunTestStream(w, `{"content":"last"}`, "stop")
+		case <-r.Context().Done():
+		}
+	})
+	server := startPersistentRunTestCore(t, home)
+	started, err := server.StartTurn(localipc.StartTurnParams{Workspace: workspace, Input: "objective"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := fixtureTurnContext(t)
+	target := localipc.RunParams{TreeID: started.TreeID, RunID: started.RunID}
+	handshakeErr := errors.New("attach handshake failed")
+	open := func(ctx context.Context, dir string, ephemeral bool) (*coreConnection, error) {
+		connection, err := openCoreConnection(ctx, dir, ephemeral)
+		if err == nil {
+			connection.conn = failCoreHello{connection.conn, handshakeErr}
+		}
+		return connection, err
+	}
+	if err := runTurnCommand(ctx, "attach", []string{target.TreeID, target.RunID}, io.Discard, io.Discard, open); err != handshakeErr {
+		t.Fatalf("failed attach = %v, want %v", err, handshakeErr)
+	}
+	if state, err := server.Status(target); err != nil || state.State != "running" {
+		t.Fatalf("turn after failed handshake = %+v, %v", state, err)
+	}
+	attached := &notifiedTurnOutput{first: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() { done <- run(ctx, []string{"attach", target.TreeID, target.RunID}, attached, io.Discard) }()
+	waitTurnOutput(t, ctx, attached)
+	close(release)
+	if err := waitForTurnExit(t, done); err != nil || attached.String() != "first last\n" {
+		t.Fatalf("reattached turn = %v, stdout = %q", err, attached.String())
 	}
 }
 
@@ -350,23 +393,24 @@ func TestTurnCancellationWithFullStdoutPipe(t *testing.T) {
 			}
 			var requests []localipc.Request
 			var status func(localipc.RunParams) (localipc.StatusResult, error)
-			dial := dialTurnCore
+			open := openCoreConnection
 			if test.ephemeral {
-				dial = rejectPersistentDial(t)
+				open = rejectPersistentCoreCalls(t).open
 			} else {
 				status = startPersistentRunTestCore(t, home).Status
-				dial = func(ctx context.Context, dir string, launch bool) (net.Conn, error) {
-					conn, err := dialTurnCore(ctx, dir, launch)
+				open = func(ctx context.Context, dir string, ephemeral bool) (*coreConnection, error) {
+					connection, err := openCoreConnection(ctx, dir, ephemeral)
 					if err != nil {
 						return nil, err
 					}
-					return recordTurnRequests{conn, &requests}, nil
+					connection.conn = recordTurnRequests{connection.conn, &requests}
+					return connection, nil
 				}
 			}
 			pipe := newFullTurnPipe(t)
 			var diagnostics bytes.Buffer
 			done := make(chan error, 1)
-			go func() { done <- runTurnCommand(clientCtx, "run", args, pipe, &diagnostics, dial) }()
+			go func() { done <- runTurnCommand(clientCtx, "run", args, pipe, &diagnostics, open) }()
 			pipe.waitForBlockedWrite(t, ctx)
 			stop()
 			if err := waitForTurnExit(t, done); !errors.Is(err, context.Canceled) {
@@ -444,7 +488,7 @@ func TestTurnCancellationWithFullStderrPipe(t *testing.T) {
 	waitTurnOutput(t, ctx, ready)
 	done := make(chan error, 1)
 	go func() {
-		done <- runTurnCommand(clientCtx, "run", []string{"objective"}, io.Discard, pipe, fixtureTurnDial(t, server))
+		done <- runTurnCommand(clientCtx, "run", []string{"objective"}, io.Discard, pipe, fixtureTurnOpen(t, server))
 	}()
 	pipe.waitForBlockedWrite(t, ctx)
 	stop()
@@ -486,13 +530,13 @@ func TestAttachFirstStatusRecovery(t *testing.T) {
 				return localipc.StatusResult{State: "running"}, nil
 			}}
 			server := newFixtureTurnServer(t, fixtureInstance, host)
-			dial := func(context.Context, string, bool) (net.Conn, error) {
-				return connectFixtureTurnServer(t, server, trigger == "EOF"), nil
-			}
+			open := fixturePipeCoreOpen(t, func() net.Conn {
+				return connectFixtureTurnServer(t, server, trigger == "EOF")
+			})
 			var diagnostics bytes.Buffer
 			done := make(chan error, 1)
 			go func() {
-				done <- runTurnCommand(clientCtx, "attach", []string{target.TreeID, target.RunID}, io.Discard, &diagnostics, dial)
+				done <- runTurnCommand(clientCtx, "attach", []string{target.TreeID, target.RunID}, io.Discard, &diagnostics, open)
 			}()
 			select {
 			case <-inStatus:
@@ -630,8 +674,8 @@ func TestEphemeralTurnClosesOnSignalOrOutputFailure(t *testing.T) {
 				diagnostics = &failingRunWriter{err: stop}
 			}
 			done := make(chan error, 1)
-			dial := rejectPersistentDial(t)
-			go func() { done <- runTurnCommand(ctx, "run", args, out, diagnostics, dial) }()
+			open := rejectPersistentCoreCalls(t).open
+			go func() { done <- runTurnCommand(ctx, "run", args, out, diagnostics, open) }()
 			if trigger == "signal" {
 				waitTurnOutput(t, ctx, output)
 				signal()
@@ -684,14 +728,14 @@ func TestEphemeralTurnRejectsOfficialAndIsolatedTaskAndOmitsAskUser(t *testing.T
 	})
 	ctx := fixtureTurnContext(t)
 	for _, driver := range []string{"codex", "claude", "acp"} {
-		err := runTurnCommand(ctx, "run", []string{"--ephemeral", "--driver", driver, "objective"}, io.Discard, io.Discard, rejectPersistentDial(t))
+		err := runTurnCommand(ctx, "run", []string{"--ephemeral", "--driver", driver, "objective"}, io.Discard, io.Discard, rejectPersistentCoreCalls(t).open)
 		assertTurnCode(t, err, "config_error")
 	}
 	if calls.Load() != 0 {
 		t.Fatal("official driver request reached an inference transport")
 	}
 	var out bytes.Buffer
-	if err := runTurnCommand(ctx, "run", []string{"--ephemeral", "objective"}, &out, io.Discard, rejectPersistentDial(t)); err != nil || out.String() != "done\n" || calls.Load() != 2 {
+	if err := runTurnCommand(ctx, "run", []string{"--ephemeral", "objective"}, &out, io.Discard, rejectPersistentCoreCalls(t).open); err != nil || out.String() != "done\n" || calls.Load() != 2 {
 		t.Fatalf("ephemeral isolated task = %v, stdout = %q, provider requests = %d", err, out.String(), calls.Load())
 	}
 	assertEphemeralFiles(t, home, workspace)

@@ -160,7 +160,7 @@ func TestCoreServeSubprocess(t *testing.T) {
 	})
 }
 
-func TestDialCoreDoesNotLaunchOnEndpointRejection(t *testing.T) {
+func TestCoreConnectionDoesNotLaunchOnEndpointRejection(t *testing.T) {
 	dir := coreTestConfig(t)
 	ep, err := endpoint.Resolve(dir)
 	coreTestCheck(t, err)
@@ -168,15 +168,20 @@ func TestDialCoreDoesNotLaunchOnEndpointRejection(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	var launches atomic.Int32
-	conn, err := dialCoreWithLauncher(ctx, dir, func(context.Context, string) error {
+	connector := defaultCoreConnector()
+	connector.launch = func(context.Context, string) error {
 		launches.Add(1)
 		return errors.New("unexpected launch on rejected endpoint")
-	})
-	if conn != nil {
-		_ = conn.Close()
 	}
-	if conn != nil || !errors.Is(err, want) || launches.Load() != 0 {
-		t.Fatalf("dial Core = %v, %v, launches %d, want %v and no launch", conn, err, launches.Load(), want)
+	connection, err := connector.open(ctx, dir, false)
+	if connection != nil {
+		connection.close(&err)
+	}
+	if connection != nil || !errors.Is(err, want) || launches.Load() != 0 {
+		t.Fatalf("open Core = %v, %v, launches %d, want %v and no launch", connection, err, launches.Load(), want)
+	}
+	if runtime.GOOS == "windows" && !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("named pipe rejection lost permission error: %v", err)
 	}
 	if err := runCore(ctx, []string{"serve", "--config-dir", dir}); !errors.Is(err, want) {
 		t.Fatalf("serve rejected endpoint = %v, want %v", err, want)
@@ -228,7 +233,8 @@ func TestCoreDialClientProcess(t *testing.T) {
 	}
 	executable, dir, mode, pidFile := os.Args[3], os.Args[4], os.Args[5], os.Args[6]
 	input := bufio.NewScanner(os.Stdin)
-	conn, err := dialCoreWithLauncher(t.Context(), dir, func(ctx context.Context, canonicalDir string) error {
+	connector := defaultCoreConnector()
+	connector.launch = func(ctx context.Context, canonicalDir string) error {
 		if mode == "dial" {
 			return errors.New("existing Core required for reconnect")
 		}
@@ -247,10 +253,11 @@ func TestCoreDialClientProcess(t *testing.T) {
 			return err
 		}
 		return nil
-	})
+	}
+	connection, err := connector.open(t.Context(), dir, false)
 	coreTestCheck(t, err)
-	client := coreTestHandshake(t, conn)
-	defer client.Close()
+	defer closeTestCoreConnection(t, connection)
+	client := coreTestHandshake(t, connection.conn)
 	fmt.Println(client.Negotiated().InstanceID)
 	if mode == "hold" {
 		if !input.Scan() || input.Text() != "check" {

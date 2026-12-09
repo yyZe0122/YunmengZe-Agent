@@ -98,7 +98,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 	case "tui":
 		return runTUI(ctx, args, out, errOut, isTerminal)
 	case "run", "attach", "cancel":
-		return runTurnCommand(ctx, command, args, out, errOut, dialTurnCore)
+		return runTurnCommand(ctx, command, args, out, errOut, openCoreConnection)
 	}
 	dir, err := homeDir()
 	if err != nil {

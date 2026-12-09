@@ -152,7 +152,7 @@ func queryTurnIPC[T any](c *turnIPC, method string, params any) (T, error) {
 	return requestTurnIPC[T](c, session.NewID(), method, params)
 }
 
-func writeTurnIPC[T any](c *turnIPC, reconnect func() (net.Conn, error), method string, params any) (T, error) {
+func writeTurnIPC[T any](c *turnIPC, connection *coreConnection, method string, params any) (T, error) {
 	id := session.NewID()
 	if err := c.ctx.Err(); err != nil {
 		var zero T
@@ -165,12 +165,12 @@ func writeTurnIPC[T any](c *turnIPC, reconnect func() (net.Conn, error), method 
 	unresolved := func(reason string) error {
 		return localipc.Error{Code: "run_unresolved", Detail: method + " result is unknown: " + reason}
 	}
-	if reconnect == nil || c.ctx.Err() != nil {
+	if connection.dialAgain == nil || c.ctx.Err() != nil {
 		return value, unresolved(err.Error())
 	}
 	instance := c.wire.Negotiated().InstanceID
 	c.close()
-	conn, err := reconnect()
+	conn, err := connection.redial(c.ctx)
 	if err != nil {
 		return value, unresolved(err.Error())
 	}

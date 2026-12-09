@@ -283,11 +283,13 @@ func TestWithTUILoggingTeaDiagnosticsLifetime(t *testing.T) {
 }
 
 func TestRunRequiresExistingConfig(t *testing.T) {
-	for _, options := range [][]string{nil, {"--ephemeral"}} {
-		t.Run(fmt.Sprint(options), func(t *testing.T) {
+	for _, args := range [][]string{
+		{"run", "objective"}, {"run", "--ephemeral", "objective"},
+		{"attach", fixtureTree, fixtureRun}, {"cancel", fixtureTree, fixtureRun},
+	} {
+		t.Run(fmt.Sprint(args), func(t *testing.T) {
 			home := filepath.Join(t.TempDir(), "uninitialized")
 			t.Setenv("STARSCODE_HOME", home)
-			args := append(append([]string{"run"}, options...), "objective")
 			err := run(t.Context(), args, io.Discard, io.Discard)
 			if err == nil || !strings.Contains(err.Error(), "starscode config validate") ||
 				(!strings.Contains(err.Error(), home) && !strings.Contains(err.Error(), fmt.Sprintf("%q", home))) {
@@ -324,7 +326,7 @@ data: [DONE]
 	}
 	persistent := startPersistentRunTestCore(t, home)
 	var out, errOut bytes.Buffer
-	if err := runTurnCommand(t.Context(), "run", []string{"--ephemeral", "--mode", "plan", "objective"}, &out, &errOut, rejectPersistentDial(t)); err != nil {
+	if err := runTurnCommand(t.Context(), "run", []string{"--ephemeral", "--mode", "plan", "objective"}, &out, &errOut, rejectPersistentCoreCalls(t).open); err != nil {
 		t.Fatalf("run = %v, stderr = %q", err, errOut.String())
 	}
 	if out.String() != "temporary answer\n" {

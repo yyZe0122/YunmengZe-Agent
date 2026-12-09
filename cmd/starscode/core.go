@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -59,23 +58,6 @@ func runCore(ctx context.Context, args []string) error {
 	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
 	defer stop()
 	return c.Wait()
-}
-
-func dialCore(ctx context.Context, configDir string) (net.Conn, error) {
-	return dialCoreWithLauncher(ctx, configDir, func(ctx context.Context, canonicalDir string) error {
-		_, err := launchCore(ctx, canonicalDir, os.Executable)
-		return err
-	})
-}
-
-func dialCoreWithLauncher(ctx context.Context, configDir string, launch func(context.Context, string) error) (net.Conn, error) {
-	ep, err := resolveCoreEndpoint(configDir)
-	if err != nil {
-		return nil, err
-	}
-	return endpoint.DialOrLaunch(ctx, ep, func(ctx context.Context) error {
-		return launch(ctx, ep.ConfigDir())
-	})
 }
 
 func launchCore(ctx context.Context, configDir string, executable func() (string, error)) (*os.Process, error) {
