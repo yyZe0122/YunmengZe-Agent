@@ -93,6 +93,14 @@ Native 可为目标独立且修改文件不重叠的任务设置 `independent=tr
 
 源码见[装配入口](../../internal/agent/features.go)、[技能](../../internal/agent/feature_skills.go)和[子会话](../../internal/agent/feature_task.go)。
 
+## ACP 工具与审批
+
+`kimi-code@2.9.1` 在 `default` 权限模式下使用官方工具。默认策略可直接放行部分只读 Shell 命令、满足条件的 POSIX Git 工作区内 `Write` 和 `Edit` 调用及内建 `Agent` 工具。StarsCode 的人工审批只覆盖实际发出且经核验归属本轮的 `session/request_permission`，无额外的操作系统级沙箱或对直接放行路径的强制拦截。[ACP 原生审批](architecture.md#acp-原生审批)
+
+权限审批核对活动会话和工具调用证据。Kimi Code 的 `Read`、`Glob` 和 `Grep` 对应只读审批，`Write`、`Edit` 对应 `FileWrite`，`Bash` 对应 `Shell`。客户端通过 Core 的 `answer_approval` 作单次批准或拒绝。`tool_start` 和 `tool_end` 仅投影工具类别，审批摘要使用工具名与目标路径或工作目录，原始命令及文件差异不作为账本正文。ACP 没有宿主 `ask_user` 入口。[审批分类](../../internal/driver/acp/permission.go) · [摘要与归属](../../internal/driver/acp/approval.go) · [事件投影](../../internal/driver/acp/projection.go) · [Core 人工交互](architecture.md#core-人工交互)
+
+ACP 根轮须具备 `FileWrite | Shell | MCP`，启动请求发送 `mcpServers: []`。StarsCode 的 `mcp.servers` 和宿主 `task` 工具均不注入 ACP，实例认证根的 `mcp.json` 会阻止启动。内建 `Agent` 的调用属于 Kimi Code 自身。Core 只接收 ACP 根轮，宿主 `task` 若选择 ACP 子节点会返回 `permission_unsupported`。[Kimi Code 实例配置](configuration.md#kimi-code-acp-实例) · [Core 任务树准入](architecture.md#core-任务树准入)
+
 ## MCP
 
 | 工具 | 参数 | 模式 / 注册条件 | 用途 |

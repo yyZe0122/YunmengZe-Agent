@@ -4,7 +4,7 @@
 
 ## 本机平台演进
 
-M3.1–M4.2 已交付。生产 Driver 为 `native`（默认）、`codex` 和 `claude`。
+M3.1–M4.2 已交付，M4.3 根轮接入已实现。生产 Driver 为 `native`（默认）、`codex`、`claude` 和 `acp`。
 
 M3.1 增加官方实例声明、认证目录和最小子进程环境装配。M3.2 增加交互式 stdio 托管和 Core 自有 Git 命令的整树回收。M3.3 支持 Codex app-server 生命周期、版本与策略核验、官方线程绑定、规则投递和事件投影。[官方实例环境与认证隔离](../wiki/architecture.md#官方实例环境与认证隔离) · [受管子进程启动与回收](../wiki/architecture.md#受管子进程启动与回收) · [Codex app-server 驱动](../wiki/architecture.md#codex-app-server-驱动)
 
@@ -16,10 +16,13 @@ M4.1 通过本机 IPC 1.5 支持在空闲根轮边界确认交接摘要并切换
 
 M4.2 接入 Claude Code 官方本机 CLI，支持隔离启动、会话续接、规则投递、根轮交接、原生审批和提问。SDK MCP 宿主任务支持原节点续接、单槽混合任务树及 Native 子节点的同级 worktree。[Claude Code 官方 CLI 驱动](../wiki/architecture.md#claude-code-官方-cli-驱动) · [Claude 原生审批与提问](../wiki/architecture.md#claude-原生审批与提问) · [Claude 宿主子任务](../wiki/architecture.md#claude-宿主子任务)
 
+M4.3 接入本机 ACP v1 根轮，支持 Kimi Code CLI `2.9.1` 的隔离启动、模型与权限模式核验、空规则会话续接、单次审批和冷重放。[ACP 官方本机实例驱动](../wiki/architecture.md#acp-官方本机实例驱动) · [Kimi Code 实例配置](../wiki/configuration.md#kimi-code-acp-实例)
+
 | 范围 | 待实现 |
 | --- | --- |
 | Core 客户端接入 | 将 CLI、TUI 与桌面端接入本机线协议，支持按需启动 Core、订阅并接管活动轮次，通过已实现的 [IPC 1.4 人工交互能力](../wiki/architecture.md#本机-ipc-线协议) 查看和应答待项。 |
-| ACP Driver（M4.3） | 接入 ACP 官方运行时并核验具体实现的认证目录映射、规则入口及权限能力。 |
+| ACP 交接（M4.3H） | 接入 ACP 根轮双向交接，包括转出、转入、同实例换模与跨实例切换。 |
+| ACP 宿主子任务 MCP（M4.3T） | 接入 ACP 宿主子任务 MCP，核验任务派发及 ACP 子节点准入。 |
 | Windows 桌面端 | 用 Tauri 2 提供桌面薄壳，通过本机 IPC 查看活动轮次并应答人工待项。桌面端与 TUI 可接管同一轮次。 |
 
 迁移到 Core 时沿用现有 CLI 输出与会话交互契约。CLI 拆分、超时与退出码及 TUI 会话分页可独立评估，暂缓项的行为变更仍需逐项确认。

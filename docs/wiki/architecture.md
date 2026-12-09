@@ -11,6 +11,7 @@
 | [internal/driver/native](../../internal/driver/native/turn.go) | 将 CLI 单轮请求和 Core 的轮次句柄接入 Engine |
 | [internal/driver/codex](../../internal/driver/codex/driver.go) | 装配本机 app-server、绑定官方线程、投影轮次事件，桥接原生人工交互与宿主任务 |
 | [internal/driver/claude](../../internal/driver/claude/driver.go) | 装配本机 Claude Code CLI、绑定官方会话、投影流式事件，桥接原生人工交互与 SDK MCP 宿主任务 |
+| [internal/driver/acp](../../internal/driver/acp/driver.go) | 托管本机 ACP Agent、核验会话与模型、投影流式事件并桥接单次权限审批 |
 | [internal/core](../../internal/core/core.go) | 按需装配工作区 Engine、管理运行租约、发布已提交树事件和关闭本机端点 |
 | [internal/localipc](../../internal/localipc/protocol.go) | 已连接流上的线协议、命令回执与树订阅 |
 | [internal/localipc/endpoint](../../internal/localipc/endpoint/endpoint.go) | Windows 命名管道与 Linux、macOS Unix 域套接字的单实例监听、双方身份校验与拨号启动协调 |
@@ -69,13 +70,13 @@ providers 不依赖 tools，tools 不依赖 providerconfig。session 负责会�
 
 每棵树同一时间持有一份运行租约。`start_turn` 提交并发布 `run.started` 后返回树 ID 和运行 ID。Driver 事件和 `run.finished` 按树序号追加，IPC 使用实际落盘事件的时间戳、序号和对应快照。快照按任务投影状态及截短正文。`status` 可装载冷树并建立订阅边界。新一代看到旧轮次尚无终态时返回 `run_unresolved`，后续查询重新读取日志。取消整轮须匹配树 ID 和运行 ID，轮次在 Driver 退出且终态发布后归还租约。[运行租约](../../internal/core/turn.go) · [树发布与重放](../../internal/core/tree.go)
 
-连续 60 秒没有连接、待处理写请求、工作区装配或活动轮次时，Core 停止接入并撤下监听端点。握手、空闲订阅和客户端断连后的待处理写请求都算活动。断连只结束连接。空闲退出和宿主调用 `Close` 共用一次关停，从首次触发起给全部 Engine、Codex 与 Claude 受管进程回收、终态补写和传输清理同一个 3 秒截止时间。超时返回可识别的截止错误，正在使用的存储由写者保留。[Core 关停](../../internal/core/core.go) · [轮次收尾](../../internal/core/scheduler_turn.go)
+连续 60 秒没有连接、待处理写请求、工作区装配或活动轮次时，Core 停止接入并撤下监听端点。握手、空闲订阅和客户端断连后的待处理写请求都算活动。断连只结束连接。空闲退出和宿主调用 `Close` 共用一次关停，从首次触发起给全部 Engine、官方 Driver 受管进程回收、终态补写和传输清理同一个 3 秒截止时间。超时返回可识别的截止错误，正在使用的存储由写者保留。[Core 关停](../../internal/core/core.go) · [轮次收尾](../../internal/core/scheduler_turn.go)
 
 ### Driver 生命周期与轮次准入
 
 `internal/driver` 统一后端会话的生命周期。`Describe` 声明支持的模式、可强制的工具权限、`StrictPlan`、审批桥需求、宿主任务、原生续接与交接能力。`Open` 新建后端会话，`Resume` 使用句柄 `Ref()` 提供的非敏感标识续接。两者返回绑定本轮选择的句柄。Core 确认起始事件已提交并发布、根节点获槽后调用 `RunTurn`，每个成功取得的句柄都由 Core 调用 `Close`。[Driver 接口](../../internal/driver/turn.go) · [轮次调度](../../internal/core/scheduler_turn.go)
 
-生产注册表包含 `native`（默认）、`codex` 和 `claude`，均支持原生续接并声明 `HostTasks=true`。`native` 支持 `agent` 和严格 `plan`，工具调用经过 `Registry.Execute`。在 Core 路径中，三种 Driver 都通过该次调用的 `TaskHooks` 交给宿主派发和等待子任务。[Native 适配器](../../internal/driver/native/turn.go) · [Codex 宿主子任务](#codex-宿主子任务) · [Claude 宿主子任务](#claude-宿主子任务)
+生产注册表包含 `native`（默认）、`codex`、`claude` 和 `acp`，四种 Driver 均支持原生续接。`native` 支持 `agent` 和严格 `plan`，工具调用经过 `Registry.Execute`。Native、Codex 与 Claude 声明 `HostTasks=true`，在 Core 中通过该次调用的 `TaskHooks` 交给宿主派发和等待子任务。ACP 只运行持久化 `agent` 根轮。[生产注册表](../../internal/core/selection.go) · [Native 适配器](../../internal/driver/native/turn.go) · [Codex 宿主子任务](#codex-宿主子任务) · [Claude 宿主子任务](#claude-宿主子任务) · [ACP 驱动](#acp-官方本机实例驱动)
 
 新根默认使用 `native`、配置的主模型、`agent` 和 `general`。`model` 使用完整 `provider/model` 引用，`provider` 校验引用的实例前缀。普通续轮沿用生效绑定的 Driver、后端会话和角色，省略的选择字段从生效绑定继承。普通续轮改 Driver 或根角色均返回 `binding_mismatch`。Native 根可在空闲轮界更换完整模型引用，包括切到另一已配置的 HTTP Provider。根角色为 `general` 或自定义角色时，也可在空闲轮界显式切换 `plan` ↔ `agent`。变更须通过本轮准入。[轮次选择](../../internal/core/selection.go)
 
@@ -83,11 +84,11 @@ providers 不依赖 tools，tools 不依赖 providerconfig。session 负责会�
 
 严格只读轮次在 `Open` 或 `Resume` 前要求 Driver 支持 `plan` 且声明 `StrictPlan`，否则返回 `strict_plan_unsupported`。其他无法落实的权限组合、所需审批桥缺席和不支持原生续接分别返回 `permission_unsupported`、`approval_unavailable` 和 `resume_unsupported`。[准入错误](../../internal/driver/selection.go)
 
-根轮和子任务都按发起节点的实际工作区、模型与角色解析规则。Core 在打开或续接 Codex 线程及 Claude 会话前将不可变的 `RuleBundle` 随 `TurnSpec` 交给 Driver。Native 子任务在打开私有会话前准备自己的规则包。直连 CLI 和 TUI 由 Engine 在未收到规则包时读取规则。显式传入的空包也是本轮结果。[规则读取顺序](skills.md#运行规则) · [规则包](../../internal/driver/rules.go)
+根轮和子任务都按发起节点的实际工作区、模型与角色解析规则。Core 在打开或续接官方后端会话前将不可变的 `RuleBundle` 随 `TurnSpec` 交给 Driver，由 Driver 核验其投递能力。Native 子任务在打开私有会话前准备自己的规则包。直连 CLI 和 TUI 由 Engine 在未收到规则包时读取规则。显式传入的空包也是本轮结果。[规则读取顺序](skills.md#运行规则) · [规则包](../../internal/driver/rules.go) · [ACP 模型与规则](#acp-模型与规则)
 
 ### 根轮交接与后端切换
 
-交接限于已有生效根绑定和冻结树上限的空闲根轮边界。上一轮须已提交终态并释放运行租约。源和目标 Driver 都须声明 `SupportsHandoff` 与 `NativeResume`。当前支持 `native`、`codex`、`claude` 之间切换，也支持在同一官方 Driver 下改用不同的完整 `provider/model` 引用。Native 内的模型与 Provider 变更走普通续轮。目标沿用根角色，仍须通过本轮模式、权限和预算准入。[交接选择](../../internal/core/handoff.go) · [IPC 交接请求](#轮次交接请求)
+交接限于已有生效根绑定和冻结树上限的空闲根轮边界。上一轮须已提交终态并释放运行租约。源和目标 Driver 都须声明 `SupportsHandoff` 与 `NativeResume`。当前支持 `native`、`codex`、`claude` 之间切换，也支持 Codex 或 Claude 改用同一 Driver 的不同完整 `provider/model` 引用。Native 内的模型与 Provider 变更走普通续轮。ACP 作为交接源或目标均返回 `handoff_unsupported`，包括同实例换模和跨实例切换。目标沿用根角色，仍须通过本轮模式、权限和预算准入。[交接选择](../../internal/core/handoff.go) · [IPC 交接请求](#轮次交接请求)
 
 Core 保持同一 `tree_id`，为确认后的交接分配新 `run_id`，并通过 `Open` 创建独立的后端会话。源会话和目标会话各自保存历史，交接只向目标传递用户确认的正文。`run.started` 保存候选绑定，`handoff.applied` 确认并发布后才更新生效绑定。Core 在回执之后受理 Driver 输出、人工交互和子任务准入。回执前结束的轮次保留源绑定，回执后的普通续轮使用目标绑定，包括交接轮后来失败或取消的情形。[轮次启动](../../internal/core/turn.go) · [交接记录](database.md#轮次交接记录)
 
@@ -107,7 +108,7 @@ Claude 目标以 `--session-id=<UUID>` 新建官方会话。必要的规则回�
 
 装配按需创建 `<config>/platform/v2/auth/<driver>/<id>/` 并核验认证子树的目录和已知凭据文件元数据，保留已有登录资料。Linux 和 macOS 要求认证子树目录归当前有效 UID 所有且权限为 `0700`，凭据文件须同属该 UID 且无组或其他权限。Linux 的 POSIX ACL 有效掩码体现于组权限位，macOS 额外检查扩展 ACL 并拒绝授予访问的条目。Windows 核验当前用户 SID 所有权。目录的受保护 DACL 只含授予该 SID 完全访问的一条规则，由子文件和子目录继承。凭据文件的 DACL 也只允许该 SID 获权。[Unix 权限](../../internal/platform/agentenv/platform_unix.go) · [macOS 扩展 ACL](../../internal/platform/agentenv/acl_darwin.go) · [Windows DACL](../../internal/platform/agentenv/platform_windows.go)
 
-装配为 Codex 设置 `CODEX_HOME`，为 Claude Code 设置 `CLAUDE_CONFIG_DIR`，两者各自指向实例认证根。Codex 的固定 `-c` 参数请求 `cli_auth_credentials_store="file"`。ACP 的装配入口要求有已验证的认证目录映射，当前因缺少映射而返回 `config_error`。临时模式在任何目录访问前拒绝官方实例装配。[认证入口](../../internal/platform/agentenv/prepare.go) · [实例配置](configuration.md#官方-agent-实例)
+装配为 Codex 设置 `CODEX_HOME`，为 Claude Code 设置 `CLAUDE_CONFIG_DIR`，为 ACP 的 `kimi-code` 实例设置 `KIMI_CODE_HOME`，各自指向实例认证根。Codex 的固定 `-c` 参数请求 `cli_auth_credentials_store="file"`。Kimi Code 的固定子命令为 `acp`，环境另设置 `KIMI_CODE_NO_AUTO_UPDATE=1`。ACP 缺少已验证映射时在启动前返回 `config_error`。临时模式在任何目录访问前拒绝官方实例装配。[认证入口](../../internal/platform/agentenv/prepare.go) · [Kimi Code 实例配置](configuration.md#kimi-code-acp-实例)
 
 ### 受管子进程启动与回收
 
@@ -220,11 +221,33 @@ Driver 通过 `mcp_message` 接收服务发现与 `tools/call`。实际派发须
 
 Claude 父节点可委派 Native、Codex 或 Claude 子节点。可在持久化 Core 中用 `worktree: true` 为具备文件修改权限的 Native 子节点申请同级 worktree，仍须满足 Git 根目录和禁止嵌套的要求。分配成功后，结果携带 `worktree_key` 和 `base_commit`。Claude 或 Codex 子节点申请独立 worktree 或继承受管 worktree 时，准入返回 `permission_unsupported`。[工具结果](../../internal/driver/claude/tasks.go) · [Core 任务树准入](#core-任务树准入) · [Core 同级 worktree](#core-同级-worktree)
 
+### ACP 官方本机实例驱动
+
+Core 的 `acp` Driver 只接收持久化 `agent` 根轮。能力为 `StrictPlan=false`、`NeedsApprovalBridge=true`、`NativeResume=true`、`SupportsHandoff=false` 和 `HostTasks=false`。有效权限须恰为 `FileWrite | Shell | MCP`。`plan` 和 `explore` 返回 `strict_plan_unsupported`，权限掩码不符返回 `permission_unsupported`，缺少审批桥返回 `approval_unavailable`，`chat.max_iterations > 0` 返回 `step_limit_unsupported`。创建与续接请求均发送 `mcpServers: []`。[Driver 能力](../../internal/driver/acp/driver.go) · [根轮准入](../../internal/core/selection.go)
+
+协议基线为稳定 ACP v1（`schema-v1.30.0`）。Driver 经受管 stdio 交换双向 JSON-RPC 2.0 消息，`initialize` 核验 `protocolVersion=1` 并要求原生续接能力。`session/new` 及续接绑定只传工作区与会话参数，用户输入在根轮获槽并通过核验后才用 `session/prompt` 发送。续接优先使用 `session/resume`，后端只提供 `session/load` 时排空历史重放，历史更新不投影为本轮输出。`BackendRef` 是 Agent 给出的 opaque 会话 ID，按原样保存，要求 1–4096 字节、有效 UTF-8 且无控制字符。普通续轮沿用同一实例、模型和会话。[协议协商](../../internal/driver/acp/protocol.go) · [绑定与标识校验](../../internal/driver/acp/driver.go) · [会话记录](database.md#v2-树事件日志)
+
+轮内将助手正文、思考和当轮工具状态投影为通用事件。`usage_update` 只提供上下文窗口快照，ACP 不产生逐轮计费 `usage` 事件。后端独立返回 `stopReason: "cancelled"` 时，Core 将轮次记为 `cancelled` 并写入 `backend_interrupted=true`。Core 在 `Close` 后将实际 `ReclaimScope` 写入 `run.finished.reclaim_scope`。[事件投影](../../internal/driver/acp/projection.go) · [轮次终态](../../internal/driver/acp/turn.go) · [Core 收尾](../../internal/core/scheduler_turn.go)
+
+#### ACP 模型与规则
+
+Driver 从稳定的 `configOptions` 识别唯一的模型选择项并验证目标值。当前模型不同则调用 `session/set_config_option`，并核验返回的同一选择项和目标值。实时更新若显示模型漂移，本轮终止。`kimi-code` 还须在发送提示词前确认 `default` 权限模式，模式不符或后续漂移均会阻止轮次继续。[模型与模式核验](../../internal/driver/acp/model.go) · [提示词准入](../../internal/driver/acp/turn.go)
+
+通用 ACP 的会话规则入口是 `systemPrompt`，使用 `mode: "append"`。Driver 同时核验 Agent 的能力声明和启动路径的系统级投递能力。续接如需替换或清除已有规则，还须核验相应路径。缺少所需证据时以 `rules_error` 在 `session/prompt` 前结束，已提交的非空规则摘要保持 `driver_input/prepared`。[规则投递](../../internal/driver/acp/rules.go) · [回执校验](../../internal/core/tree_rules.go)
+
+`kimi-code@2.9.1` 固定拒绝非空 StarsCode 规则。空规则新建时记录 `driver_input/empty`，续接须证明同一实例和工作区中的会话自建立以来都使用空规则。Core 从已提交的 `acp_profile` 和规则摘要恢复此证明，支持跨 Core 重启续接。[具名实例能力](../../internal/platform/agentenv/acp.go) · [续接核验](../../internal/core/turn.go) · [冷重放规则](database.md#v2-树事件日志)
+
+#### ACP 原生审批
+
+Driver 核对 `session/request_permission` 的会话、当前 `session/prompt` 与工具调用证据，再把可归属的请求提交给 M2.6 账本。选项须有唯一的 `allow_once` 和唯一的 `reject_once`。宿主 `allow` 或 `deny` 只映射到相应的单次选项，持久授权选项永不选用。审批等待期间调用让槽并暂停自身的 `max_duration`，重获槽且复核后才回包。宿主取消仍在执行的提示词时尝试发送 `session/cancel`。在传输可写且仍有收尾时间时，对待项用原 JSON-RPC ID 回包，`result.outcome` 为 `{"outcome":"cancelled"}`。[权限请求与选项](../../internal/driver/acp/permission.go) · [归属和应答](../../internal/driver/acp/approval.go) · [取消回包](../../internal/driver/acp/turn.go) · [Core 人工交互](#core-人工交互)
+
+StarsCode 对 Kimi Code 实际发出的、能核验归属的权限请求逐项人工确认。`kimi-code@2.9.1` 沿用官方 `default` 策略，部分只读 Shell、满足条件的 POSIX Git 工作区内 `Write` 和 `Edit` 以及内建 `Agent` 工具可能由官方直接放行。StarsCode 无额外的操作系统级沙箱，也不强制拦截官方直接放行的操作。[权限模式](../../internal/driver/acp/model.go) · [ACP 工具边界](tools.md#acp-工具与审批)
+
 ### Core 任务树准入
 
 Core 在树锁内核验活动运行租约和父节点当次调用，校验归属、深度、节点数、权限和预算，再提交一条 `task.admitted`。直接父节点须处于 `running`，更上层的祖先可以处于 `waiting`。确认提交后才发布节点和推进 IPC 游标。根深度为 0，子深度为父深度加 1，父边在首次准入时固定。`max_tree_nodes` 按整棵树跨轮的不同节点计数，包含根节点。同一节点的活动调用独占准入，释放后原父节点可用新的准入序号续接，节点数保持原值。[子节点准入](../../internal/core/tree_tasks.go)
 
-Native、Codex 和 Claude 父节点共用宿主任务参数。新子节点的 `model` 按第一个 `/` 切分，Core 按前缀对应的 Provider 声明选择 Driver。HTTP 实例由 Native 解析，官方实例收到其余的模型名，如 `work/vendor/model` 将 `vendor/model` 交给官方实例 `work`。省略 `model` 时，按 `web` 角色覆盖、`models.subagent`、父模型的顺序选择。续接沿用已绑定的模型和角色。[子节点模型选择](../../internal/core/tree_tasks.go) · [工具参数](tools.md)
+Native、Codex 和 Claude 父节点共用宿主任务参数。新子节点的 `model` 按第一个 `/` 切分，Core 按前缀对应的 Provider 声明选择 Driver。HTTP 实例由 Native 解析，Codex 和 Claude 实例收到其余的模型名，如 `work/vendor/model` 将 `vendor/model` 交给官方实例 `work`。指向 ACP 实例的子节点选择返回 `permission_unsupported`。省略 `model` 时，按 `web` 角色覆盖、`models.subagent`、父模型的顺序选择。续接沿用已绑定的模型和角色。[子节点模型选择](../../internal/core/tree_tasks.go) · [工具参数](tools.md)
 
 父节点须具有 `Task` 权限，子节点的权限沿父链收窄，续接时还受首次获准权限约束。有 `Task` 权限的只读父节点可派生只读 Native 子节点。节点达到 `max_depth` 时清除 `Task` 位，`max_depth=0` 时根也适用。有效权限含 `Task` 且已绑定宿主派发回调的 Native、Codex 和 Claude 节点均可继续委派。[根轮选择](../../internal/core/selection.go) · [子节点准入](../../internal/core/tree_tasks.go)
 
@@ -238,7 +261,7 @@ Native、Codex 和 Claude 父节点共用宿主任务参数。新子节点的 `m
 
 ### Core 人工交互
 
-Core 为每次根或已准入的子调用绑定同步 `Approve` 和 `Ask` 回调。M2.6 账本统一记录 `approval` 和 `question`，Codex 与 Claude 原生审批和提问、Native `ask_user` 均可通过 IPC 1.4 查询和应答。审批所需效果位必须在该次调用经祖先、模式、Driver 和 worktree 限制后的有效权限内。审批摘要、题面、选项与答案通过内存中的交互详情或应答通道传递，树账本仅记录归属和状态元数据。[Driver 回调](../../internal/driver/turn.go) · [交互入口](../../internal/core/interaction.go) · [IPC 1.4](#本机-ipc-线协议)
+Core 为每次根或已准入的子调用绑定同步 `Approve` 和 `Ask` 回调。M2.6 账本统一记录 `approval` 和 `question`，Codex 与 Claude 原生审批和提问、ACP 权限审批、Native `ask_user` 均可通过 IPC 1.4 查询和应答。审批所需效果位必须在该次调用经祖先、模式、Driver 和 worktree 限制后的有效权限内。审批摘要、题面、选项与答案通过内存中的交互详情或应答通道传递，树账本仅记录归属和状态元数据。[Driver 回调](../../internal/driver/turn.go) · [交互入口](../../internal/core/interaction.go) · [IPC 1.4](#本机-ipc-线协议)
 
 Core 从已提交父边及调用序号生成从根到发起任务的完整 `lineage`。每项为 `(task_id, admission_seq)`，其中序号以十进制字符串编码。根使用 `run.started` 的序号，子任务使用当次 `task.admitted` 的序号。混合树中的孙节点发起 Native `ask_user` 或官方审批与提问时，客户端得到根、子、孙三段 `lineage`。交互 ID 是 `interaction.requested` 提交序号的十进制字符串，在同一棵树跨轮唯一。[归属校验](../../internal/core/tree_interaction.go)
 
@@ -246,7 +269,7 @@ Core 从已提交父边及调用序号生成从根到发起任务的完整 `line
 
 从请求确认并让槽到重新获槽，只暂停发起调用的 `max_duration` 计时，包含应答后在 FIFO 中排队的时间。Native 以完整 `driver.ParentRef` 定位根时钟或当次子调用配额。对无 Driver 计量的调用，Core 用相同的余量口径采样和判断到期。仍在运行的兄弟及等待子批次的祖先继续计时，祖先到期可级联取消。`timeout_ms` 固化的 `budget.deadline`、继承的祖先截止及工具绝对截止继续按墙钟推进。[按调用计量](../../internal/agent/budget.go) · [Core 调度时钟](../../internal/core/scheduler.go)
 
-Codex 和 Claude 调用让槽时，其受管进程继续运行。受审操作和原生审批回包要等到用户应答、调用重新获槽且复核通过后才放行。Codex 同轮已经并发派发的其他免审批工具可以继续运行。[Codex 原生审批与提问](#codex-原生审批与提问) · [Claude 原生审批与提问](#claude-原生审批与提问)
+Codex、Claude 和 ACP 调用让槽时，其受管进程继续运行。原生审批回包要等到用户应答、调用重新获槽且复核通过后才交付。Codex 同轮已经并发派发的其他免审批工具可以继续运行。[Codex 原生审批与提问](#codex-原生审批与提问) · [Claude 原生审批与提问](#claude-原生审批与提问) · [ACP 原生审批](#acp-原生审批)
 
 ### Core 同级 worktree
 

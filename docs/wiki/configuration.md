@@ -62,21 +62,22 @@ HTTP 条目必填 `options` 对象并在其中提供 `baseURL`。`type: "claude"
 
 ### 官方 Agent 实例
 
-官方条目只接受 `driver`、`executable` 和可选的 `env`，与 HTTP 条目的 `type`、`protocol`、`options` 和 `models` 互斥。在 `provider` 内可写 `"codex-work": {"driver": "codex", "executable": "codex", "env": {"LANG": "C"}}`。官方实例 ID 须匹配 `^[a-z][a-z0-9_-]{0,63}$`，并排除 `con`、`prn`、`aux`、`nul`、`com1`–`com9` 和 `lpt1`–`lpt9`。ID 对应模型引用首段和运行规则的 Provider 键。重复 ID、混用形状、未知字段、缺少必填字段及官方字段的显式 `null` 均会导致 `config_error`。[实例校验](../../internal/providerconfig/official.go) · [配置示例](../../configs/agent.json.example)
+官方条目接受 `driver`、`executable` 和可选的 `env`，ACP 另接受 `acp_profile`。这些字段与 HTTP 条目的 `type`、`protocol`、`options` 和 `models` 互斥。官方实例 ID 须匹配 `^[a-z][a-z0-9_-]{0,63}$`，并排除 `con`、`prn`、`aux`、`nul`、`com1`–`com9` 和 `lpt1`–`lpt9`。ID 对应模型引用首段和运行规则的 Provider 键。重复 ID、混用形状、未知字段（包括 `args` 和 `auth_dir`）、缺少必填字段及官方字段的显式 `null` 均会导致 `config_error`。[实例校验](../../internal/providerconfig/official.go) · [配置示例](../../configs/agent.json.example)
 
 | 字段 | 约束 |
 | --- | --- |
 | `driver` | 必填，取 `codex`、`claude` 或 `acp` |
 | `executable` | 必填，本机安装的绝对路径且无 `..` 路径段。Codex 和 Claude 也分别接受固定裸名 `codex`、`claude`。ACP 必须使用绝对路径 |
+| `acp_profile` | 仅 `driver: "acp"` 可填，目前唯一支持 `"kimi-code"`。省略可通过配置校验，启动 ACP 轮次前会因缺少已验证的认证目录映射返回 `config_error` |
 | `env` | 可选对象，键仅为 `LANG`、`LC_ALL`。值可用字面量或完整的同名引用 `{env:LANG}`、`{env:LC_ALL}`。同名引用只读宿主启动时捕获的变量，缺少该变量时装配报错。跨名引用、文件引用和其他环境变量均被拒绝 |
 
 裸名只在宿主启动时捕获并清洗的绝对 `PATH` 目录中查找。装配检查候选路径及链接最终目标，排除工作区、Git 工作树与管理目录、认证子树、系统桌面和临时目录。Windows 要求可直接启动的 `.exe`。Linux 和 macOS 要求可执行普通文件，脚本须使用通过核验的非 shell 解释器。装配交付解析后的绝对程序路径。[程序定位](../../internal/platform/agentenv/executable.go)
 
 认证目录由宿主固定推导为 `<config>/platform/v2/auth/<driver>/<id>/`。`auth` 子树与工作区不得相互包含，实例目录须位于 Git 工作树、Git 管理目录、系统桌面和临时目录之外。首次装配时按需创建，复用前逐段校验目录并检查已知认证入口，拒绝链接、重定向和权限不符的条目。`--ephemeral` 模式在访问目录和探测程序之前拒绝官方实例，包括已存在登录资料的实例。[装配与认证隔离](architecture.md#官方实例环境与认证隔离)
 
-`starscode config validate` 可接受仅声明官方实例的合法配置。程序定位和认证目录检查在装配时执行。生产 Driver 为 `native`（默认）、`codex` 和 `claude`，Native 模型由 HTTP Provider 解析。
+`starscode config validate` 可接受仅声明官方实例的合法配置。程序定位和认证目录检查在装配时执行。生产 Driver 为 `native`（默认）、`codex`、`claude` 和 `acp`，Native 模型由 HTTP Provider 解析。
 
-使用 Codex 时，在协商 `turn_selection` 的本机 IPC 连接上将 `start_turn.driver` 设为 `codex`，并通过 `model` 提供完整模型引用。若引用为 `codex-work/vendor/model`，Core 选择 `provider.codex-work`，将 `vendor/model` 交给 app-server。Codex 要求本机官方 `codex-cli 0.171.0`、持久化运行、`agent` 模式、`mcp.enabled=true` 和 `chat.max_iterations=0`。登录凭据和 MCP OAuth 凭据使用实例目录内的文件存储。[Codex app-server 驱动](architecture.md#codex-app-server-驱动)
+在 `provider` 内可声明 `"codex-work": {"driver": "codex", "executable": "codex", "env": {"LANG": "C"}}`。使用 Codex 时，在协商 `turn_selection` 的本机 IPC 连接上将 `start_turn.driver` 设为 `codex`，并通过 `model` 提供完整模型引用。若引用为 `codex-work/vendor/model`，Core 选择 `provider.codex-work`，将 `vendor/model` 交给 app-server。Codex 要求本机官方 `codex-cli 0.171.0`、持久化运行、`agent` 模式、`mcp.enabled=true` 和 `chat.max_iterations=0`。登录凭据和 MCP OAuth 凭据使用实例目录内的文件存储。[Codex app-server 驱动](architecture.md#codex-app-server-驱动)
 
 #### Claude Code 实例
 
@@ -85,6 +86,28 @@ HTTP 条目必填 `options` 对象并在其中提供 `baseURL`。`type: "claude"
 在协商 `turn_selection` 的本机 IPC 连接上设置 `start_turn.driver = "claude"`，并在 `start_turn.model` 填写 `claude-work/<模型名>`。完整引用按第一个 `/` 拆分，前缀须匹配声明为 `claude` 的实例，填写 `start_turn.provider` 时也须与前缀一致。引用两段均须为非空 UTF-8，且无首尾空白。模型段不得以 `-` 开头或含控制字符，余下内容原样传给 `--model`。非法引用返回 `invalid_selection`，实例缺失或 Driver 不匹配返回 `config_error`。普通续轮用树 ID 作为 `session_id` 并沿用绑定的实例和模型，变更官方实例或模型走根轮交接。[引用校验](../../internal/driver/selection.go) · [Claude 模型名校验](../../internal/driver/claude/driver.go) · [根轮选择](../../internal/core/selection.go) · [根轮交接](architecture.md#根轮交接与后端切换)
 
 轮次要求 `agent` 模式、Core 人工交互桥、`chat.max_iterations=0`，以及包含 `FileWrite | Shell | MCP` 的有效权限，因此须启用 `mcp.enabled`。Claude 进程的 MCP 服务限于有 `Task` 权限时注册的宿主工具。关闭 `chat.task.enabled` 或将新树的 `chat.task.max_depth` 设为 `0` 时，Claude 根轮只注册内置工具。续接时保留原工具注册权限。`chat.max_duration` 约束根轮及子任务的有效耗时，等待人工应答仅暂停发起调用的计时，`start_turn.timeout_ms` 及继承的绝对截止继续按墙钟推进。当前 `starscode run` 和 TUI 使用进程内 Native。[Claude 原生审批与提问](architecture.md#claude-原生审批与提问) · [Core 人工交互](architecture.md#core-人工交互) · [本机 IPC 线协议](architecture.md#本机-ipc-线协议)
+
+#### Kimi Code ACP 实例
+
+在 `provider` 中加入下例的 `kimi-work` 条目，并将 `executable` 替换为本机安装的原生程序绝对路径。下例使用 Windows 路径，Linux 和 macOS 上可写成 `/opt/kimi-code/kimi-code` 这样的绝对路径。装配锁定官方 Kimi Code CLI `2.9.1`，核验 Windows、Linux 和 macOS 各自的 `amd64`、`arm64` 原生二进制 SHA-256。[配置 Schema](../../configs/agent.schema.json) · [版本与平台哈希](../../internal/platform/agentenv/acp.go)
+
+```json
+{
+  "kimi-work": {
+    "driver": "acp",
+    "acp_profile": "kimi-code",
+    "executable": "C:/Tools/kimi-code/kimi-code.exe"
+  }
+}
+```
+
+认证根为 `<config>/platform/v2/auth/acp/<id>/`。宿主用固定的 `acp` 子命令启动程序，将 `KIMI_CODE_HOME` 指向该目录，设置 `KIMI_CODE_NO_AUTO_UPDATE=1`，并应用最小白名单环境。装配拒绝 Kimi 可读取的机器策略和外部项目配置，包括项目 MCP、指令、Agent 与技能入口。关联的主检出及工作区相关目录也纳入检查。实例认证根内出现 `mcp.json` 也会阻止启动。[认证隔离](architecture.md#官方实例环境与认证隔离) · [启动装配](../../internal/platform/agentenv/prepare.go) · [外部配置校验](../../internal/platform/agentenv/kimi_policy.go) · [实例认证入口](../../internal/platform/agentenv/kimi_credentials.go)
+
+用户在工作区外的中立目录复用该实例的隔离环境，独立执行 `<exe> acp --login` 完成登录。会话绑定收到 JSON-RPC `-32000` 时，Driver 返回脱敏的 `auth_required`，以实例 ID、profile、锁定版本和固定登录指引生成诊断。[登录诊断](../../internal/platform/agentenv/acp.go) · [错误映射](../../internal/driver/acp/process.go) · [绑定诊断](../../internal/driver/acp/driver.go)
+
+在协商 `turn_selection` 的本机 IPC 连接上，将 `start_turn.driver` 设为 `acp`，`start_turn.model` 填写 `kimi-work/<模型 ID>`。模型引用只按第一个 `/` 拆分。若填写 `start_turn.provider`，须与引用的实例前缀一致。续轮以树 ID 作为 `session_id`，沿用同一实例和完整模型引用，改动任一绑定返回 `binding_mismatch`。当前入口为持久化 Core，`starscode run` 和 TUI 仍使用进程内 Native。[根轮选择](../../internal/core/selection.go) · [本机 IPC 线协议](architecture.md#本机-ipc-线协议)
+
+轮次要求 `agent` 模式、Core 审批桥、`chat.max_iterations=0` 和恰为 `FileWrite | Shell | MCP` 的有效权限。`mcp.enabled` 须为 `true`，ACP 发送空的 `mcpServers`，无宿主任务 MCP 注册。当前 profile 要求本轮解析出的 StarsCode 规则为空，续接时还须有已提交的空规则证据。[ACP 模型与规则](architecture.md#acp-模型与规则) · [ACP 工具与审批](tools.md#acp-工具与审批)
 
 ## 模型角色
 
@@ -112,7 +135,7 @@ HTTP 条目必填 `options` 对象并在其中提供 `baseURL`。`type: "claude"
 
 | 字段 | 默认值 | 约束 |
 | --- | --- | --- |
-| `max_iterations` | `0` | 整数 0–256。省略或设为 0 时不限步数。正数限制 Native 本次提交共享的逻辑模型请求数，Core 对 Codex 和 Claude 调用拒绝有限步数 |
+| `max_iterations` | `0` | 整数 0–256。省略或设为 0 时不限步数。正数限制 Native 本次提交共享的逻辑模型请求数，Core 对 Codex、Claude 和 ACP 调用拒绝有限步数 |
 | `max_duration` | `"30m"` | Go duration 字符串，范围 1 秒至 24 小时（含边界），如 `"1.5s"`、`"1m30s"`。TUI 问答等待时间从有效耗时中扣除 |
 | `repeat_limit` | `3` | 整数 2–8。相同工具批次连续达到此次数，或两个不同批次交替达到此对数，结束当前 Native 会话运行 |
 | `compaction.enabled` | `true` | 自动压缩和超限重试；不关闭基础打包与手动压缩 |
@@ -128,7 +151,7 @@ HTTP 条目必填 `options` 对象并在其中提供 `baseURL`。`type: "claude"
 | `web.searxng_url` | 空 | searxng 必填 HTTP(S) 基址，无 userinfo；末尾追加 `/search`，勿带尾斜杠或查询参数 |
 | `web.tavily_key` | 空 | tavily 必填密钥 |
 
-省略 `chat`、使用 `chat: null` 或省略单项时使用默认值。三个运行上限字段的显式 `null` 和错型值都会报错。Native 每次用户提交新建预算，父会话、子任务和自动压缩共享。手动 `/compact` 独立运行。Codex 与 Claude 根轮受 `max_duration` 和已设置的 IPC 墙钟截止约束，子任务受祖先余量及更早的截止约束。[执行流程](architecture.md#执行流程) · [Core 任务树准入](architecture.md#core-任务树准入) · [本机 IPC 线协议](architecture.md#本机-ipc-线协议)
+省略 `chat`、使用 `chat: null` 或省略单项时使用默认值。三个运行上限字段的显式 `null` 和错型值都会报错。Native 每次用户提交新建预算，父会话、子任务和自动压缩共享。手动 `/compact` 独立运行。Codex、Claude 和 ACP 根轮受 `max_duration` 和已设置的 IPC 墙钟截止约束，子任务受祖先余量及更早的截止约束。[执行流程](architecture.md#执行流程) · [Core 任务树准入](architecture.md#core-任务树准入) · [本机 IPC 线协议](architecture.md#本机-ipc-线协议)
 
 启动快照会校验 `chat.task.max_concurrency`、`chat.task.max_depth` 和 `chat.task.max_tree_nodes`，包括 `chat.task.enabled` 为 `false` 时。显式 `null`、非整数或越界值会导致配置加载失败，Core 返回 `config_error`。深度和节点数在树的首个新格式根轮冻结。执行槽数量取自本代 Core 的配置快照，重启后按新快照调度已有树的新轮次。[Core 任务树准入](architecture.md#core-任务树准入) · [执行槽调度](architecture.md#core-执行槽调度)
 
