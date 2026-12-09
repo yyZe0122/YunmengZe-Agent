@@ -7,7 +7,7 @@
 - `STARSCODE_HOME` 指定配置目录，默认使用 `~/.starscode`。相对路径基于启动目录。provider 配置只从配置目录加载。
 - 优先 `agent.local.json`，其次 `agent.json`，两者不合并。JSON 解码最多读取 1 MiB，拒绝未知字段和多个顶层值。
 - 可选 `<config>/env` 使用 `KEY=value`，支持行首注释、`export ` 和一层引号，不执行 shell 展开。文件内容解析为本次加载的私有查找表，宿主进程环境保持原样。解析 Native 的 Provider、MCP 和 Web 配置中的 `{env:NAME}` 时，优先采用非空进程环境值，其次查表。[env 文件加载](../../internal/providerconfig/envfile.go) · [引用解析](../../internal/providerconfig/resolve.go)
-- 常规启动与 `starscode config validate` 补齐缺失的配置模板，并复用探测到的配置路径和已加载的 `env`。`--ephemeral` 只读加载已有配置和 `env`，缺少 `agent.local.json` 和 `agent.json` 时启动报错。
+- 普通 TUI 与 `starscode config validate` 补齐缺失的配置模板，并复用探测到的配置路径和已加载的 `env`。`starscode run`（含 `--ephemeral`）只读加载已有配置和 `env`。首次从 CLI 启动时，配置缺失可先执行 `starscode config validate`。
 - provider 的 `apiKey` / `headers`、MCP 的 `env` / `headers`、当前搜索后端的 `searxng_url` / `tavily_key` 支持整个值为 `{env:NAME}` 或 `{file:path}`。相对文件基于配置目录，主模型或已启用功能的引用值缺失或为空时阻止启动；其他模型记录为不可用，选择时明确报错。不支持嵌入字符串。认证头的引用值应包含完整 `Bearer ...`。
 - 修改 JSON 或密钥后重启。启动一次读取 JSON、环境和密钥引用，固定为 Engine 快照；以后首次使用其他模型也不重读文件，启动时记录的解析失败也不会重试读取。禁用的 web / MCP 不解析专用密钥引用；未知 JSON 字段仍拒绝。适配器按模型引用惰性创建。已启用的技能在每次运行开始发现，正文按需读取。[文件技能](skills.md#文件技能)
 
@@ -85,7 +85,7 @@ HTTP 条目必填 `options` 对象并在其中提供 `baseURL`。`type: "claude"
 
 在协商 `turn_selection` 的本机 IPC 连接上设置 `start_turn.driver = "claude"`，并在 `start_turn.model` 填写 `claude-work/<模型名>`。完整引用按第一个 `/` 拆分，前缀须匹配声明为 `claude` 的实例，填写 `start_turn.provider` 时也须与前缀一致。引用两段均须为非空 UTF-8，且无首尾空白。模型段不得以 `-` 开头或含控制字符，余下内容原样传给 `--model`。非法引用返回 `invalid_selection`，实例缺失或 Driver 不匹配返回 `config_error`。普通续轮用树 ID 作为 `session_id` 并沿用绑定的实例和模型，变更官方实例或模型走根轮交接。[引用校验](../../internal/driver/selection.go) · [Claude 模型名校验](../../internal/driver/claude/driver.go) · [根轮选择](../../internal/core/selection.go) · [根轮交接](architecture.md#根轮交接与后端切换)
 
-轮次要求 `agent` 模式、Core 人工交互桥、`chat.max_iterations=0`，以及包含 `FileWrite | Shell | MCP` 的有效权限，因此须启用 `mcp.enabled`。Claude 进程的 MCP 服务限于有 `Task` 权限时注册的宿主工具。关闭 `chat.task.enabled` 或将新树的 `chat.task.max_depth` 设为 `0` 时，Claude 根轮只注册内置工具。续接时保留原工具注册权限。`chat.max_duration` 约束根轮及子任务的有效耗时，等待人工应答仅暂停发起调用的计时，`start_turn.timeout_ms` 及继承的绝对截止继续按墙钟推进。当前 `starscode run` 和 TUI 使用进程内 Native。[Claude 原生审批与提问](architecture.md#claude-原生审批与提问) · [Core 人工交互](architecture.md#core-人工交互) · [本机 IPC 线协议](architecture.md#本机-ipc-线协议)
+轮次要求 `agent` 模式、Core 人工交互桥、`chat.max_iterations=0`，以及包含 `FileWrite | Shell | MCP` 的有效权限，因此须启用 `mcp.enabled`。Claude 进程的 MCP 服务限于有 `Task` 权限时注册的宿主工具。关闭 `chat.task.enabled` 或将新树的 `chat.task.max_depth` 设为 `0` 时，Claude 根轮只注册内置工具。续接时保留原工具注册权限。`chat.max_duration` 约束根轮及子任务的有效耗时，等待人工应答仅暂停发起调用的计时，`start_turn.timeout_ms` 及继承的绝对截止继续按墙钟推进。持久 `starscode run` 通过本机 Core 支持 `--driver native|codex|claude|acp`。TUI 目前在进程内直连 Native。[Claude 原生审批与提问](architecture.md#claude-原生审批与提问) · [Core 人工交互](architecture.md#core-人工交互) · [本机 IPC 线协议](architecture.md#本机-ipc-线协议)
 
 #### Kimi Code ACP 实例
 
@@ -105,7 +105,7 @@ HTTP 条目必填 `options` 对象并在其中提供 `baseURL`。`type: "claude"
 
 用户在工作区外的中立目录复用该实例的隔离环境，独立执行 `<exe> acp --login` 完成登录。会话绑定收到 JSON-RPC `-32000` 时，Driver 返回脱敏的 `auth_required`，以实例 ID、profile、锁定版本和固定登录指引生成诊断。[登录诊断](../../internal/platform/agentenv/acp.go) · [错误映射](../../internal/driver/acp/process.go) · [绑定诊断](../../internal/driver/acp/driver.go)
 
-在协商 `turn_selection` 的本机 IPC 连接上，将 `start_turn.driver` 设为 `acp`，`start_turn.model` 填写 `kimi-work/<模型 ID>`。模型引用只按第一个 `/` 拆分。若填写 `start_turn.provider`，须与引用的实例前缀一致。续轮以树 ID 作为 `session_id`，沿用同一实例和完整模型引用，改动任一绑定返回 `binding_mismatch`。当前入口为持久化 Core，`starscode run` 和 TUI 仍使用进程内 Native。[根轮选择](../../internal/core/selection.go) · [本机 IPC 线协议](architecture.md#本机-ipc-线协议)
+在协商 `turn_selection` 的本机 IPC 连接上，将 `start_turn.driver` 设为 `acp`，`start_turn.model` 填写 `kimi-work/<模型 ID>`。模型引用只按第一个 `/` 拆分。若填写 `start_turn.provider`，须与引用的实例前缀一致。续轮以树 ID 作为 `session_id`，沿用同一实例和完整模型引用，改动任一绑定返回 `binding_mismatch`。CLI 使用 `starscode run --driver acp --model "kimi-work/<模型 ID>" "任务"` 通过本机 Core 发起 ACP 根轮。[根轮选择](../../internal/core/selection.go) · [本机 IPC 线协议](architecture.md#本机-ipc-线协议)
 
 轮次要求 `agent` 模式、Core 审批桥、`chat.max_iterations=0` 和恰为 `FileWrite | Shell | MCP` 的有效权限。`mcp.enabled` 须为 `true`，ACP 发送空的 `mcpServers`，无宿主任务 MCP 注册。当前 profile 要求本轮解析出的 StarsCode 规则为空，续接时还须有已提交的空规则证据。[ACP 模型与规则](architecture.md#acp-模型与规则) · [ACP 工具与审批](tools.md#acp-工具与审批)
 

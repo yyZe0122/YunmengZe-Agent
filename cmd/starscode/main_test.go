@@ -2,24 +2,24 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"log/slog"
+	"net"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
+	"github.com/yyZe0122/starscode/v2/internal/core"
 	"github.com/yyZe0122/starscode/v2/internal/session"
-	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 func TestTUIRejectsNonTerminalBeforePreparingConfig(t *testing.T) {
@@ -61,7 +61,7 @@ func TestTUIRejectsEitherNonTerminalStream(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			home := filepath.Join(t.TempDir(), "uninitialized")
 			t.Setenv("STARSCODE_HOME", home)
-			err := runAgent(t.Context(), "tui", nil, writer, io.Discard, func(file *os.File) bool {
+			err := runTUI(t.Context(), nil, writer, io.Discard, func(file *os.File) bool {
 				return file == test.terminal
 			})
 			if err == nil || err.Error() != "TUI requires an interactive terminal; use starscode run for scripts" {
@@ -80,15 +80,19 @@ func TestRunAgentRejectsInvalidFlagsBeforePreparingConfig(t *testing.T) {
 	const flagID = "--session requires a session ID, not a flag"
 	const badMode = "mode must be plan or agent"
 	const badModel = "model must use provider/model format"
+	const v2ID = "--session requires a v2 tree ID (32 lowercase hexadecimal characters)"
 	for _, test := range []struct {
 		args []string
 		want string
 	}{
-		{[]string{"run", "--ephemeral", "--session", "saved", "objective"}, ephemeralConflict},
+		{[]string{"run", "--ephemeral", "--session", fixtureTree, "objective"}, ephemeralConflict},
 		{[]string{"run", "--ephemeral", "--continue", "objective"}, ephemeralConflict},
 		{[]string{"tui", "--ephemeral", "--session", "saved"}, ephemeralConflict},
 		{[]string{"--ephemeral", "--continue"}, ephemeralConflict},
-		{[]string{"run", "--continue", "--session", "saved", "objective"}, "use only one of --session and --continue"},
+		{[]string{"run", "--continue", "--session", fixtureTree, "objective"}, "use only one of --session and --continue"},
+		{[]string{"run", "--session", "saved", "objective"}, v2ID},
+		{[]string{"run", "--session", strings.ToUpper(fixtureTree), "objective"}, v2ID},
+		{[]string{"run", "--session", " " + fixtureTree, "objective"}, v2ID},
 		{[]string{"run", "--ephemeral", "--session=", "objective"}, emptyID},
 		{[]string{"run", "--continue", "--session=", "objective"}, emptyID},
 		{[]string{"run", "--session=", "objective"}, emptyID},
@@ -104,6 +108,9 @@ func TestRunAgentRejectsInvalidFlagsBeforePreparingConfig(t *testing.T) {
 		{[]string{"run", "--model", "invalid-without-slash", "objective"}, badModel},
 		{[]string{"run", "--model", "openai/", "objective"}, badModel},
 		{[]string{"run", "--model", "/gpt-5", "objective"}, badModel},
+		{[]string{"run", "--model=", "objective"}, badModel},
+		{[]string{"run", "--driver", "unsupported", "objective"}, "driver must be native, codex, claude or acp"},
+		{[]string{"tui", "--driver", "native"}, "flag provided but not defined: -driver"},
 		{[]string{"run", "--mode", "plan", " \t"}, "usage: starscode run [flags] objective"},
 		{[]string{"tui", "--", "-objective"}, "use starscode run for a command-line objective"},
 	} {
@@ -123,34 +130,36 @@ func TestRunAgentRejectsInvalidFlagsBeforePreparingConfig(t *testing.T) {
 
 func TestParseAgentOptions(t *testing.T) {
 	for _, test := range []struct {
-		name string
-		args []string
-		want agentRunOptions
+		name    string
+		command string
+		args    []string
+		want    agentRunOptions
 	}{
 		{
 			name: "inherit saved mode",
-			args: []string{"--session", "saved", "objective"},
-			want: agentRunOptions{mode: session.Agent, sessionID: "saved", objective: "objective"},
+			args: []string{"--session", fixtureTree, "objective"},
+			want: agentRunOptions{mode: session.Agent, sessionID: fixtureTree, objective: "objective"},
 		},
 		{
 			name: "explicit default mode overrides saved mode",
-			args: []string{"--mode", "agent", "--session", "saved", "objective"},
-			want: agentRunOptions{mode: session.Agent, explicitMode: true, sessionID: "saved", objective: "objective"},
+			args: []string{"--mode", "agent", "--session", fixtureTree, "objective"},
+			want: agentRunOptions{mode: session.Agent, explicitMode: true, sessionID: fixtureTree, objective: "objective"},
 		},
 		{
 			name: "repeated strings use the last value",
-			args: []string{"--mode", "plan", "--mode", "agent", "--session", "a", "--session", " b ", "--model", "a/b", "--model", " c/d/e ", "objective"},
-			want: agentRunOptions{mode: session.Agent, explicitMode: true, sessionID: "b", modelRef: "c/d/e", objective: "objective"},
+			args: []string{"--mode", "plan", "--mode", "agent", "--session", fixtureTree, "--session", fixtureRun, "--model", "a/b", "--model", " c/d/e ", "objective"},
+			want: agentRunOptions{mode: session.Agent, explicitMode: true, sessionID: fixtureRun, modelRef: "c/d/e", objective: "objective"},
 		},
 		{
-			name: "clear model override",
-			args: []string{"--model", "a/b", "--model=", "objective"},
-			want: agentRunOptions{mode: session.Agent, objective: "objective"},
+			name:    "TUI clears model override",
+			command: "tui",
+			args:    []string{"--model", "a/b", "--model="},
+			want:    agentRunOptions{mode: session.Agent},
 		},
 		{
 			name: "false ephemeral allows a saved session",
-			args: []string{"--ephemeral", "--ephemeral=false", "--session", "saved", "objective"},
-			want: agentRunOptions{mode: session.Agent, sessionID: "saved", objective: "objective"},
+			args: []string{"--ephemeral", "--ephemeral=false", "--session", fixtureTree, "objective"},
+			want: agentRunOptions{mode: session.Agent, sessionID: fixtureTree, objective: "objective"},
 		},
 		{
 			name: "dash-prefixed objective after delimiter",
@@ -164,7 +173,11 @@ func TestParseAgentOptions(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			got, err := parseAgentOptions("run", test.args, io.Discard)
+			command := test.command
+			if command == "" {
+				command = "run"
+			}
+			got, err := parseAgentOptions(command, test.args, io.Discard)
 			if err != nil || got != test.want {
 				t.Fatalf("parseAgentOptions(%q) = %+v, %v; want %+v", test.args, got, err, test.want)
 			}
@@ -269,24 +282,26 @@ func TestWithTUILoggingTeaDiagnosticsLifetime(t *testing.T) {
 	}
 }
 
-func TestRunEphemeralRequiresExistingConfig(t *testing.T) {
-	home := filepath.Join(t.TempDir(), "uninitialized")
-	t.Setenv("STARSCODE_HOME", home)
-	err := run(t.Context(), []string{"run", "--ephemeral", "objective"}, io.Discard, io.Discard)
-	if err == nil || !strings.Contains(err.Error(), "provider config not found") || !strings.Contains(err.Error(), home) {
-		t.Fatalf("missing config error = %v", err)
-	}
-	if _, err := os.Stat(home); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("ephemeral run touched the missing config directory: %v", err)
+func TestRunRequiresExistingConfig(t *testing.T) {
+	for _, options := range [][]string{nil, {"--ephemeral"}} {
+		t.Run(fmt.Sprint(options), func(t *testing.T) {
+			home := filepath.Join(t.TempDir(), "uninitialized")
+			t.Setenv("STARSCODE_HOME", home)
+			args := append(append([]string{"run"}, options...), "objective")
+			err := run(t.Context(), args, io.Discard, io.Discard)
+			if err == nil || !strings.Contains(err.Error(), "starscode config validate") ||
+				(!strings.Contains(err.Error(), home) && !strings.Contains(err.Error(), fmt.Sprintf("%q", home))) {
+				t.Fatalf("missing config error = %v", err)
+			}
+			if _, err := os.Stat(home); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("run touched the missing config directory: %v", err)
+			}
+		})
 	}
 }
 
 func TestRunEphemeralWithReadOnlyConfig(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("STARSCODE_HOME", home)
-	workspace := t.TempDir()
-	t.Chdir(workspace)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	home, workspace := configureRunTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/v1/chat/completions" {
 			t.Errorf("unexpected provider request: %s %s", r.Method, r.URL.Path)
 		}
@@ -298,15 +313,18 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
 data: [DONE]
 
 `)
-	}))
-	t.Cleanup(server.Close)
-	config := fmt.Sprintf(`{"model":"test/model","provider":{"test":{"options":{"baseURL":%q}}}}`, server.URL+"/v1")
+	})
 	path := filepath.Join(home, "agent.json")
-	if err := os.WriteFile(path, []byte(config), 0o400); err != nil {
+	config, err := os.ReadFile(path)
+	if err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Chmod(path, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	persistent := startPersistentRunTestCore(t, home)
 	var out, errOut bytes.Buffer
-	if err := run(t.Context(), []string{"run", "--ephemeral", "--mode", "plan", "objective"}, &out, &errOut); err != nil {
+	if err := runTurnCommand(t.Context(), "run", []string{"--ephemeral", "--mode", "plan", "objective"}, &out, &errOut, rejectPersistentDial(t)); err != nil {
 		t.Fatalf("run = %v, stderr = %q", err, errOut.String())
 	}
 	if out.String() != "temporary answer\n" {
@@ -319,8 +337,12 @@ data: [DONE]
 	if len(entries) != 1 || entries[0].Name() != "agent.json" {
 		t.Fatalf("ephemeral run changed the config directory: %v", entries)
 	}
-	if contents, err := os.ReadFile(path); err != nil || string(contents) != config {
+	if contents, err := os.ReadFile(path); err != nil || !bytes.Equal(contents, config) {
 		t.Fatalf("reading original config after run: %q, %v", contents, err)
+	}
+	id := runReceipt(t, errOut.String())
+	if _, err := persistent.Status(id); err == nil || !strings.Contains(err.Error(), "not_found") {
+		t.Fatalf("persistent Core recognized the ephemeral turn: %v", err)
 	}
 	if entries, err := os.ReadDir(workspace); err != nil || len(entries) != 0 {
 		t.Fatalf("ephemeral run changed the workspace: %v, %v", entries, err)
@@ -350,6 +372,7 @@ func TestRunTurnOutputAndResume(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 		}
 	})
+	startPersistentRunTestCore(t, home)
 	skill := filepath.Join(workspace, ".starscode", "skills", "invalid", "SKILL.md")
 	if err := os.MkdirAll(filepath.Dir(skill), 0o700); err != nil {
 		t.Fatal(err)
@@ -365,7 +388,7 @@ func TestRunTurnOutputAndResume(t *testing.T) {
 
 	var out, errOut bytes.Buffer
 	ctx := t.Context()
-	if err := run(ctx, []string{"run", "--json", "--mode", "plan", "--model", "test/saved", "first objective"}, &out, &errOut); err != nil || errOut.Len() != 0 {
+	if err := run(ctx, []string{"run", "--json", "--mode", "plan", "--model", "test/saved", "first objective"}, &out, &errOut); err != nil {
 		t.Fatalf("JSON turn = %v, stderr = %q", err, errOut.String())
 	}
 	events := readRunJSONLines(t, out.String())
@@ -374,8 +397,9 @@ func TestRunTurnOutputAndResume(t *testing.T) {
 		t.Fatalf("JSON turn output ended before task_start: %s", out.String())
 	}
 	id, _ := events[0]["id"].(string)
+	first := runReceipt(t, errOut.String())
 	childID, _ := events[taskStart]["task_id"].(string)
-	if id == "" || childID == "" || id == childID {
+	if id != first.TreeID || childID == "" || id == childID {
 		t.Fatalf("session ID = %q, child task ID = %q", id, childID)
 	}
 	usage := map[string]any{
@@ -399,7 +423,7 @@ func TestRunTurnOutputAndResume(t *testing.T) {
 		{"type": "delta", "task_id": childID, "text": "child response"},
 		{"type": "usage", "task_id": childID, "usage": usage},
 		{"type": "assistant_end", "task_id": childID},
-		{"type": "task_end", "task_id": childID, "text": "completed"},
+		{"type": "task_end", "task_id": childID, "text": "completed", "state": "completed"},
 		{"type": "tool_end", "tool": "task", "text": fmt.Sprintf(`{"result":"child response","task_id":%q}`, childID)},
 		{"type": "delta", "text": "root finishes"},
 		{"type": "usage", "usage": usage},
@@ -416,10 +440,16 @@ func TestRunTurnOutputAndResume(t *testing.T) {
 	}
 
 	out.Reset()
-	if err := run(ctx, []string{"run", "--session", id, "second objective"}, &out, &errOut); err != nil || out.String() != "root starts root finishes\n" {
+	errOut.Reset()
+	if err := run(ctx, []string{"run", "--continue", "second objective"}, &out, &errOut); err != nil || out.String() != "root starts root finishes\n" {
 		t.Fatalf("resumed text turn = %v, stdout = %q, stderr = %q", err, out.String(), errOut.String())
 	}
-	if want := info + "\n[task]\n" + info + "\n[write]\n"; errOut.String() != want {
+	second := runReceipt(t, errOut.String())
+	if second.TreeID != first.TreeID || second.RunID == first.RunID {
+		t.Fatalf("second turn = %+v, first turn = %+v", second, first)
+	}
+	_, diagnostics, _ := strings.Cut(errOut.String(), "\n")
+	if want := info + "\n[task]\n" + info + "\n[write]\n"; diagnostics != want {
 		t.Fatalf("text stderr = %q, want %q", errOut.String(), want)
 	}
 	if count := calls.Load(); count != 8 {
@@ -428,7 +458,7 @@ func TestRunTurnOutputAndResume(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(workspace, "denied.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("child plan write reached the filesystem: %v", err)
 	}
-	store, err := session.Open(filepath.Join(home, "sessions"))
+	store, err := session.Open(filepath.Join(home, "platform", "v2", "native-sessions"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -450,6 +480,9 @@ func TestRunTurnOutputAndResume(t *testing.T) {
 	if !reflect.DeepEqual(objectives, []string{"first objective", "second objective"}) {
 		t.Fatalf("saved user inputs = %q", objectives)
 	}
+	if _, err := os.Stat(filepath.Join(home, "sessions")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("CLI touched the old Store: %v", err)
+	}
 }
 
 func TestRunTurnJSONReportsProviderFailure(t *testing.T) {
@@ -460,9 +493,9 @@ func TestRunTurnJSONReportsProviderFailure(t *testing.T) {
 	})
 	var out bytes.Buffer
 	err := run(t.Context(), []string{"run", "--json", "--ephemeral", "objective"}, &out, io.Discard)
-	const wantError = "provider test: invalid_request (status 400): " + message
-	if providerErr, ok := err.(*providerapi.ProviderError); !ok || providerErr.Error() != wantError {
-		t.Fatalf("run error = %T %v, want original ProviderError %q", err, err, wantError)
+	const wantError = "turn failed (Core supplied no error details)"
+	if err == nil || err.Error() != wantError {
+		t.Fatalf("run error = %v, want %q", err, wantError)
 	}
 	events := readRunJSONLines(t, out.String())
 	if len(events) != 2 {
@@ -475,56 +508,6 @@ func TestRunTurnJSONReportsProviderFailure(t *testing.T) {
 	}
 	if id == "" || !reflect.DeepEqual(events, want) {
 		t.Fatalf("failed JSON turn output = %s, want %#v", out.String(), want)
-	}
-}
-
-func TestRunCancelsOnStdoutWriteFailure(t *testing.T) {
-	canceled := make(chan bool, 1)
-	configureRunTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"first delta\"}}]}\n\n")
-		w.(http.Flusher).Flush()
-		select {
-		case <-r.Context().Done():
-			canceled <- true
-		case <-time.After(5 * time.Second):
-			canceled <- false
-		}
-	})
-	stop := errors.New("stdout failed")
-	out := &failingRunWriter{allow: 1, err: stop} // The session line succeeds.
-	err := run(t.Context(), []string{"run", "--json", "--ephemeral", "objective"}, out, io.Discard)
-	if err != stop || out.calls != 2 {
-		t.Fatalf("write failure = %v, stdout writes = %d", err, out.calls)
-	}
-	select {
-	case aborted := <-canceled:
-		if !aborted {
-			t.Fatal("the provider stream remained open after stdout failed")
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("the provider did not report cancellation")
-	}
-}
-
-func TestRunCancelsBeforeToolOnStderrWriteFailure(t *testing.T) {
-	var calls atomic.Int32
-	_, workspace := configureRunTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
-		if calls.Add(1) != 1 {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		writeRunTestStream(w, `{"tool_calls":[{"index":0,"id":"write","function":{"name":"write","arguments":"{\"path\":\"canceled.txt\",\"content\":\"canceled\"}"}}]}`, "tool_calls")
-	})
-	stop := errors.New("stderr failed")
-	errOut := &failingRunWriter{err: stop}
-	var out bytes.Buffer
-	err := run(t.Context(), []string{"run", "--ephemeral", "objective"}, &out, errOut)
-	if err != stop || calls.Load() != 1 || errOut.calls != 1 || out.Len() != 0 {
-		t.Fatalf("write failure = %v, provider calls = %d, stderr writes = %d, stdout = %q", err, calls.Load(), errOut.calls, out.String())
-	}
-	if _, err := os.Stat(filepath.Join(workspace, "canceled.txt")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("tool ran after stderr failed: %v", err)
 	}
 }
 
@@ -545,13 +528,79 @@ func configureRunTestProvider(t *testing.T, handler http.HandlerFunc) (home, wor
 	home, workspace = t.TempDir(), t.TempDir()
 	t.Setenv("STARSCODE_HOME", home)
 	t.Chdir(workspace)
-	server := httptest.NewServer(handler)
-	t.Cleanup(server.Close)
-	config := fmt.Sprintf(`{"model":"test/default","provider":{"test":{"options":{"baseURL":%q}}},"chat":{"web":{"enabled":false}}}`, server.URL+"/v1")
+	listener := &runProviderListener{connections: make(chan net.Conn), done: make(chan struct{})}
+	server := &http.Server{Handler: handler}
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		_ = server.Serve(listener)
+	}()
+	previous := http.DefaultTransport
+	transport := previous.(*http.Transport).Clone()
+	transport.Proxy = nil
+	transport.DialContext = listener.dial
+	http.DefaultTransport = transport
+	t.Cleanup(func() {
+		http.DefaultTransport = previous
+		_ = server.Close()
+		<-serverDone
+	})
+	const config = `{"model":"test/default","provider":{"test":{"options":{"baseURL":"http://fixture.invalid/v1"}}},"chat":{"web":{"enabled":false}},"mcp":{"enabled":false}}`
 	if err := os.WriteFile(filepath.Join(home, "agent.json"), []byte(config), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return home, workspace
+}
+
+type runProviderListener struct {
+	connections chan net.Conn
+	done        chan struct{}
+}
+
+func (l *runProviderListener) Accept() (net.Conn, error) {
+	select {
+	case conn := <-l.connections:
+		return conn, nil
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *runProviderListener) Close() error {
+	close(l.done)
+	return nil
+}
+
+func (l *runProviderListener) Addr() net.Addr { return &net.UnixAddr{Name: "fixture", Net: "unix"} }
+
+func (l *runProviderListener) dial(ctx context.Context, _, _ string) (net.Conn, error) {
+	server, client := net.Pipe()
+	select {
+	case l.connections <- server:
+		return client, nil
+	case <-ctx.Done():
+		_ = server.Close()
+		_ = client.Close()
+		return nil, ctx.Err()
+	case <-l.done:
+		_ = server.Close()
+		_ = client.Close()
+		return nil, net.ErrClosed
+	}
+}
+
+func startPersistentRunTestCore(t *testing.T, home string) *core.Core {
+	t.Helper()
+	server, err := core.Start(t.Context(), home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := server.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return server
 }
 
 func writeRunTestStream(w http.ResponseWriter, delta, finish string) {

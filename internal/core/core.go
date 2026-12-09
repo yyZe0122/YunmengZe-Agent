@@ -24,10 +24,12 @@ const (
 
 const errClosing = localipc.CommandError("core_closing")
 
-// Core owns one listening generation. The caller closes it on process shutdown.
+// Core owns one IPC generation. The caller closes it on process shutdown.
 type Core struct {
 	endpoint         endpoint.Endpoint
 	listener         net.Listener
+	configDir        string
+	ephemeral        bool
 	instance         string
 	server           *localipc.Server
 	log              treeLog
@@ -119,9 +121,6 @@ func start(ctx context.Context, configDir string, options startOptions) (*Core, 
 			return nil, err
 		}
 	}
-	if options.factory == nil {
-		options.factory = openNative
-	}
 	if options.listen == nil {
 		options.listen = endpoint.Listen
 	}
@@ -132,30 +131,45 @@ func start(ctx context.Context, configDir string, options startOptions) (*Core, 
 	if err != nil {
 		return nil, err
 	}
-	c := &Core{
-		endpoint: ep, listener: listener, instance: session.NewID(), log: options.log,
-		factory: options.factory, drivers: drivers, idleFor: options.idleFor, done: make(chan struct{}),
-		conns: make(map[net.Conn]struct{}), trees: make(map[string]*turnTree),
-		turns:         make(map[*turn]struct{}),
-		worktreeTests: options.worktreeTests, codexPolicy: options.codexPolicy,
-	}
-	c.bindInteractions = c.interactionOptions
-	c.server, err = localipc.NewServer(c.instance, []string{
-		"tree", localipc.TurnSelection, localipc.TurnRules, localipc.TurnDeadline, localipc.HumanInteractions, localipc.TurnHandoff,
-		localipc.LatestRoot,
-	}, c)
+	c, err := assembleCore(ep.ConfigDir(), drivers, options, false)
 	if err != nil {
 		_ = listener.Close()
 		return nil, err
 	}
-	c.cutoff = &shutdownCutoff{core: c, done: make(chan struct{})}
-	life := proctree.WithTeardownContextSource(context.Background(), func() context.Context { return c.cutoff })
-	c.life, c.cancel = context.WithCancel(life)
+	c.endpoint, c.listener = ep, listener
 	c.workers.Add(1)
 	c.mu.Lock()
 	c.armIdleLocked()
 	c.mu.Unlock()
 	go c.accept()
+	return c, nil
+}
+
+func assembleCore(configDir string, drivers map[string]registeredDriver, options startOptions, ephemeral bool) (*Core, error) {
+	if options.factory == nil {
+		options.factory = openNative
+	}
+	c := &Core{
+		configDir: configDir, ephemeral: ephemeral, instance: session.NewID(), log: options.log,
+		factory: options.factory, drivers: drivers, idleFor: options.idleFor, done: make(chan struct{}),
+		conns: make(map[net.Conn]struct{}), trees: make(map[string]*turnTree),
+		turns:         make(map[*turn]struct{}),
+		worktreeTests: options.worktreeTests, codexPolicy: options.codexPolicy,
+	}
+	if !ephemeral {
+		c.bindInteractions = c.interactionOptions
+	}
+	server, err := localipc.NewServer(c.instance, []string{
+		"tree", localipc.TurnSelection, localipc.TurnRules, localipc.TurnDeadline, localipc.HumanInteractions, localipc.TurnHandoff,
+		localipc.LatestRoot,
+	}, c)
+	if err != nil {
+		return nil, err
+	}
+	c.server = server
+	c.cutoff = &shutdownCutoff{core: c, done: make(chan struct{})}
+	life := proctree.WithTeardownContextSource(context.Background(), func() context.Context { return c.cutoff })
+	c.life, c.cancel = context.WithCancel(life)
 	return c, nil
 }
 
@@ -208,8 +222,11 @@ func (c *Core) serve(conn net.Conn) {
 	c.mu.Lock()
 	delete(c.conns, conn)
 	last := len(c.conns) == 0
+	if c.ephemeral {
+		c.closeLocked(nil)
+	}
 	c.mu.Unlock()
-	if last {
+	if last && !c.ephemeral {
 		// Keep this activity registered across the gap between receipt
 		// registration and the start of the write's host goroutine.
 		_ = c.server.WaitWrites(context.Background())
@@ -315,13 +332,18 @@ type engineShutdown struct {
 }
 
 func (c *Core) shutdown(cause error, deadline time.Time, timer *time.Timer, conns []net.Conn, engines []engineShutdown) {
-	jobs := 2 + len(conns) + len(engines)
+	jobs := 1 + len(conns) + len(engines)
+	if c.listener != nil {
+		jobs++
+	}
 	results := make(chan shutdownResult, jobs)
 	runJob := func(job func() error) {
 		err := job()
 		results <- shutdownResult{err: err, doneAt: time.Now()}
 	}
-	go runJob(c.listener.Close)
+	if c.listener != nil {
+		go runJob(c.listener.Close)
+	}
 	for _, conn := range conns {
 		go runJob(func() error {
 			err := conn.Close()

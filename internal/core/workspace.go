@@ -185,10 +185,11 @@ func (c *Core) openWorkspace(path string) (workspaceEngine, error) {
 	if err != nil {
 		return nil, err
 	}
-	configDir := c.endpoint.ConfigDir()
-	engine, err := c.factory(c.life, configDir, path, agent.OpenOptions{
-		Snapshot: snapshot, SessionDir: filepath.Join(configDir, "platform", "v2", "native-sessions"),
-	})
+	options := agent.OpenOptions{Snapshot: snapshot, Ephemeral: c.ephemeral}
+	if !options.Ephemeral {
+		options.SessionDir = filepath.Join(c.configDir, "platform", "v2", "native-sessions")
+	}
+	engine, err := c.factory(c.life, c.configDir, path, options)
 	if err != nil {
 		return nil, commandError("engine_error", err)
 	}
@@ -202,7 +203,7 @@ func (c *Core) loadSnapshot() (*providerconfig.Snapshot, error) {
 		return nil, errClosing
 	}
 	if c.snapshot == nil {
-		snapshot, err := providerconfig.LoadSnapshot(c.endpoint.ConfigDir())
+		snapshot, err := providerconfig.LoadSnapshot(c.configDir)
 		if err != nil {
 			return nil, commandError("config_error", err)
 		}

@@ -87,7 +87,7 @@ func checkOfficialSelection(s driver.Selection) error {
 }
 
 func (c *Core) officialDriver(instance providerconfig.OfficialInstance) driver.Driver {
-	config, ephemeral := c.endpoint.ConfigDir(), !c.log.Persistent()
+	config, ephemeral := c.configDir, !c.log.Persistent()
 	switch instance.Driver() {
 	case acp.ID:
 		return acp.NewDriver(instance, config, ephemeral)
@@ -149,6 +149,9 @@ func (c *Core) chooseRoot(params localipc.StartTurnParams, workspace string, pre
 	adapter, known := c.drivers[selected.Driver]
 	if !known {
 		return rootChoice{}, selectionFailure(driver.UnknownDriver)
+	}
+	if c.ephemeral && isOfficialDriver(selected.Driver) {
+		return rootChoice{}, selectionFailure(fmt.Errorf("%w: %s requires a persistent Core", providerconfig.ConfigError, officialName(selected.Driver)))
 	}
 	if params.Mode != nil {
 		selected.RequestedMode = driver.Mode(*params.Mode)
@@ -269,7 +272,7 @@ func (c *Core) chooseRoot(params localipc.StartTurnParams, workspace string, pre
 }
 
 func (c *Core) resolveTurnRules(workspace string, selected driver.Selection) (driver.RuleBundle, error) {
-	rules, err := providerconfig.ResolveRules(c.endpoint.ConfigDir(), workspace, selected)
+	rules, err := providerconfig.ResolveRules(c.configDir, workspace, selected)
 	if err != nil {
 		return driver.RuleBundle{}, err
 	}

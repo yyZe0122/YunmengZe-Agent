@@ -18,7 +18,6 @@ import (
 	"github.com/mattn/go-isatty"
 	"github.com/yyZe0122/starscode/v2/internal/agent"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
-	"github.com/yyZe0122/starscode/v2/internal/driver/native"
 	"github.com/yyZe0122/starscode/v2/internal/modelcatalog"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/session"
@@ -29,8 +28,24 @@ import (
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	if err := run(ctx, os.Args[1:], os.Stdout, os.Stderr); err != nil {
-		fmt.Fprintln(os.Stderr, "starscode:", err)
+	var out, diagnostics io.Writer = os.Stdout, os.Stderr
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "run", "attach", "cancel":
+			// Let writes to broken stdout/stderr pipes return errors on Unix.
+			brokenPipe := make(chan os.Signal, 1)
+			signal.Notify(brokenPipe, syscall.SIGPIPE)
+			defer signal.Stop(brokenPipe)
+			out = newTurnOutput(ctx, out)
+			diagnostics = newTurnOutput(ctx, diagnostics)
+		}
+	}
+	if err := run(ctx, os.Args[1:], out, diagnostics); err != nil {
+		if output, ok := diagnostics.(*turnOutput); ok {
+			output.report(fmt.Sprintln("starscode:", err))
+		} else {
+			fmt.Fprintln(diagnostics, "starscode:", err)
+		}
 		os.Exit(1)
 	}
 }
@@ -48,7 +63,9 @@ func homeDir() (string, error) {
 const usage = `starscode — local coding agent
 
   starscode [tui] [--mode agent|plan] [--model provider/model] [--session ID|--continue|--ephemeral]
-  starscode run [same flags] [--json] "objective"
+  starscode run [--driver native|codex|claude|acp] [--model provider/model] [--mode agent|plan] [--session T|--continue|--ephemeral] [--json] "objective"
+  starscode attach [--json] T R
+  starscode cancel T R
   starscode sessions
   starscode sessions check
   starscode models [refresh]
@@ -77,8 +94,11 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 		_, err := fmt.Fprintf(out, "starscode %s (%s, %s)\n", version.Version, version.Commit, version.Date)
 		return err
 	}
-	if command == "tui" || command == "run" {
-		return runAgent(ctx, command, args, out, errOut, isTerminal)
+	switch command {
+	case "tui":
+		return runTUI(ctx, args, out, errOut, isTerminal)
+	case "run", "attach", "cancel":
+		return runTurnCommand(ctx, command, args, out, errOut, dialTurnCore)
 	}
 	dir, err := homeDir()
 	if err != nil {
@@ -158,6 +178,7 @@ func isTerminal(file *os.File) bool {
 }
 
 type agentRunOptions struct {
+	driverID     string
 	mode         session.Mode
 	explicitMode bool
 	modelRef     string
@@ -179,6 +200,17 @@ func parseAgentOptions(command string, args []string, errOut io.Writer) (agentRu
 		flags.SetOutput(io.Discard)
 		return err
 	}
+	if command == "run" {
+		flags.Func("driver", "native, codex, claude or acp", func(value string) error {
+			switch value {
+			case driver.NativeID, "codex", "claude", "acp":
+				options.driverID = value
+				return nil
+			default:
+				return rejectValue(errors.New("driver must be native, codex, claude or acp"))
+			}
+		})
+	}
 	flags.Func("mode", "agent or plan", func(value string) error {
 		mode, err := session.ParseMode(value)
 		if err != nil {
@@ -192,7 +224,11 @@ func parseAgentOptions(command string, args []string, errOut io.Writer) (agentRu
 	})
 	flags.Func("model", "provider/model", func(value string) error {
 		value = strings.TrimSpace(value)
-		if value != "" && (strings.HasPrefix(value, "-") || !providerconfig.ValidModelRef(value)) {
+		valid := providerconfig.ValidModelRef(value)
+		if command == "run" {
+			_, _, valid = driver.SplitModelRef(value)
+		}
+		if (command == "run" || value != "") && (!valid || strings.HasPrefix(value, "-")) {
 			return rejectValue(errors.New("model must use provider/model format"))
 		}
 		options.modelRef = value
@@ -206,6 +242,9 @@ func parseAgentOptions(command string, args []string, errOut io.Writer) (agentRu
 		}
 		if strings.HasPrefix(sessionID, "-") {
 			return rejectValue(errors.New("--session requires a session ID, not a flag"))
+		}
+		if command == "run" && !validTurnID(value) {
+			return rejectValue(errors.New("--session requires a v2 tree ID (32 lowercase hexadecimal characters)"))
 		}
 		options.sessionID, explicitSession = sessionID, true
 		return nil
@@ -235,16 +274,14 @@ func parseAgentOptions(command string, args []string, errOut io.Writer) (agentRu
 	return options, nil
 }
 
-func runAgent(ctx context.Context, command string, args []string, out, errOut io.Writer, isTerminal func(*os.File) bool) error {
-	options, err := parseAgentOptions(command, args, errOut)
+func runTUI(ctx context.Context, args []string, out, errOut io.Writer, isTerminal func(*os.File) bool) error {
+	options, err := parseAgentOptions("tui", args, errOut)
 	if err != nil {
 		return err
 	}
-	if command == "tui" {
-		output, ok := out.(*os.File)
-		if !ok || !isTerminal(os.Stdin) || !isTerminal(output) {
-			return errors.New("TUI requires an interactive terminal; use starscode run for scripts")
-		}
+	output, ok := out.(*os.File)
+	if !ok || !isTerminal(os.Stdin) || !isTerminal(output) {
+		return errors.New("TUI requires an interactive terminal; use starscode run for scripts")
 	}
 	dir, err := homeDir()
 	if err != nil {
@@ -298,65 +335,9 @@ func runAgent(ctx context.Context, command string, args []string, out, errOut io
 	if s.ID != "" {
 		ref = s.Model
 	}
-	if command == "tui" {
-		return withTUILogging(dir, options.ephemeral, func() error {
-			return tui.Run(ctx, engine, s, mode, ref)
-		})
-	}
-	if s.ID == "" {
-		s, err = engine.NewSession(ctx, mode, ref)
-		if err != nil {
-			return err
-		}
-	}
-
-	runner, err := native.NewTurnRunner(engine)
-	if err != nil {
-		return err
-	}
-	encoder := json.NewEncoder(out)
-	if options.jsonMode {
-		if err = encoder.Encode(map[string]string{"type": "session", "id": s.ID}); err != nil {
-			return err
-		}
-	}
-	var writeErr error
-	runCtx, cancelRun := context.WithCancel(ctx)
-	defer cancelRun()
-	request := driver.TurnRequest{SessionID: s.ID, Input: options.objective}
-	_, err = runner.RunTurn(runCtx, request, driver.TurnOptions{Emit: func(event driver.Event) {
-		if writeErr != nil {
-			return
-		}
-		if options.jsonMode {
-			writeErr = encoder.Encode(event)
-		} else if event.Type == "delta" && event.TaskID == "" {
-			_, writeErr = fmt.Fprint(out, event.Text)
-		} else if event.Type == "tool_start" {
-			_, writeErr = fmt.Fprintf(errOut, "[%s]\n", event.Tool)
-		} else if event.Type == "info" {
-			_, writeErr = fmt.Fprintln(errOut, event.Text)
-		}
-		if writeErr != nil {
-			cancelRun()
-		}
-	}})
-	if writeErr != nil {
-		return writeErr
-	}
-	if !options.jsonMode {
-		_, writeErr = fmt.Fprintln(out)
-	} else {
-		final := map[string]string{"type": "done", "session_id": s.ID}
-		if err != nil {
-			final["error"] = err.Error()
-		}
-		writeErr = encoder.Encode(final)
-	}
-	if writeErr != nil {
-		return writeErr
-	}
-	return err
+	return withTUILogging(dir, options.ephemeral, func() error {
+		return tui.Run(ctx, engine, s, mode, ref)
+	})
 }
 
 func withTUILogging(dir string, ephemeral bool, run func() error) error {

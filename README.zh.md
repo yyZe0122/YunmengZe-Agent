@@ -10,7 +10,7 @@
 - **两种执行模式**：使用 `plan` 阅读和规划，使用 `agent` 修改文件、运行命令。
 - **工作区搜索**支持 `glob` 和 `grep`，默认遵循 `.gitignore`，并报告跳过项与截断原因。
 - **自由选择模型**：支持 OpenAI 兼容 Chat Completions、Responses、Anthropic Messages 和 Gemini，也可连接兼容协议的本地服务。
-- **本地与临时会话**：默认将对话和压缩后的上下文保存在本地文件。使用 `--ephemeral` 时，会话只保留在本进程内存中，退出即释放。
+- **可接管的 CLI 轮次**：持久轮由按需启动的本机 Core 执行，凭树 ID 和轮次 ID 可在另一个终端继续跟随。`--ephemeral` 将轮次保留在进程内存中，退出即释放。
 - **可选功能**包括文件技能、MCP 服务、子任务和网页搜索，均可通过配置单独关闭。
 - **单个可执行文件**：`starscode` 支持 Windows、Linux 和 macOS，无需单独启动后台服务。
 
@@ -88,6 +88,7 @@ starscode
 starscode --mode plan
 starscode --continue
 starscode run --mode plan "解释这个项目的结构"
+starscode run --continue "继续分析"
 starscode run --ephemeral --mode plan "总结当前工作区的修改"
 starscode run --json "总结当前工作区的修改"
 ```
@@ -96,7 +97,7 @@ starscode run --json "总结当前工作区的修改"
 
 ## 配置
 
-通过 `STARSCODE_HOME` 可以更换配置目录。对话保存在其中的 `sessions/`，可用 `starscode sessions check` 检查文件完整性。`agent.local.json` 优先于 `agent.json`，两者不合并。其他 provider 和模型可参照[配置示例](configs/agent.json.example)填写。
+通过 `STARSCODE_HOME` 可以更换配置目录。持久和临时 CLI 均读取已有配置，可先用 `starscode config validate` 初始化。`agent.local.json` 优先于 `agent.json`。其他 provider 和模型可参照示例填写。[配置示例](configs/agent.json.example)
 
 `provider.<id>` 也可声明官方编程 Agent 实例，填写 `driver`（`codex`、`claude` 或 `acp`）、`executable`，以及可选的 `env` 区域设置 `LANG` 和 `LC_ALL`。ACP 另通过 `acp_profile` 选择已验证的产品。宿主按实例推导私有认证目录 `<config>/platform/v2/auth/<driver>/<id>/`，按白名单构造最小子进程环境。`<config>/env` 载入私有查找表，宿主进程环境保持原样。官方实例装配拒绝 `--ephemeral`。[官方实例](docs/wiki/configuration.md#官方-agent-实例)
 
@@ -120,7 +121,7 @@ StarsCode 对 Kimi Code 实际发出且归属当前轮次的权限请求逐项�
 
 Core 在首个新格式根轮为整棵树冻结 `chat.task.max_depth`（默认 `5`，`0` 只允许根节点）及 `chat.task.max_tree_nodes`（默认 `128`，跨轮去重且包含根节点）。子节点在同一次原子准入中受这两个上限、祖先权限、剩余步数和有效耗时，以及继承的绝对截止约束。[Core 任务树准入](docs/wiki/architecture.md#core-任务树准入)
 
-`chat.task.max_concurrency` 设置同一 Core 内所有工作区和任务树共用的执行槽数量，默认 `2`，范围 `1`–`16`。父任务等待子任务时归还执行槽，结算后进入 FIFO 队尾。Native、Codex 和 Claude 可相互委派，单个执行槽即可运行 `Native → Codex → Native`、`Native → Claude → Codex` 或 `Native → Claude → Native` 三层任务树。直连 CLI 和 TUI 最多并行执行两个独立叶子任务。[Core 执行槽调度](docs/wiki/architecture.md#core-执行槽调度)
+`chat.task.max_concurrency` 设置同一 Core 内所有工作区和任务树共用的执行槽数量，默认 `2`，范围 `1`–`16`。父任务等待子任务时归还执行槽，结算后进入 FIFO 队尾。Native、Codex 和 Claude 可相互委派，单个执行槽即可运行 `Native → Codex → Native`、`Native → Claude → Codex` 或 `Native → Claude → Native` 三层任务树。直连 TUI 最多并行执行两个独立叶子任务。[Core 执行槽调度](docs/wiki/architecture.md#core-执行槽调度)
 
 持久化 Core 中，Native、Codex 和 Claude 父节点均可通过任务工具的 `worktree: true` 为 Native 子节点申请同级 worktree。Core 在准入时固定父工作区的 Git 仓库与当前提交，在 `<config>/platform/v2/worktrees/<tree_id>-<task_id>` 以 detached HEAD 检出。内外仓各自管理 Git 登记，Core 只向已核验的目标仓登记，并拒绝从受管 worktree 再申请独立目录。隔离任务和共享该目录的后代只能用文件工具访问目录内的用户文件，`.git` 受保护，Shell 和 MCP 均禁用。分配确认后，目录在任务完成、失败、取消及 Core 重启后保留。[Core 同级 worktree](docs/wiki/architecture.md#core-同级-worktree)
 
@@ -157,7 +158,11 @@ Core 取消可从根任务或指定子树级联到活动后代。受影响的调
 
 TUI 空闲时按 **Tab** 切换模式，**Ctrl+L** 选择模型，**Ctrl+S** 恢复会话。**Enter** 发送消息，运行中则排队补充要求；**Esc** 取消本轮。输入 `/help` 查看命令。
 
-TUI 要求输入和输出都连接到终端。脚本调用使用 `starscode run`，参数放在任务文本之前，`--json` 逐行输出 JSON 事件。用 `--session` 续接时须提供非空 ID。`run` 和 `tui` 加 `--ephemeral` 可只读使用已有配置，跳过模板、会话文件和 TUI 日志写入，包括 Bubble Tea 的追踪和崩溃日志。工具权限继续由 `--mode` 控制。 [CLI 与 TUI 使用说明](docs/wiki/usage.md) · [执行边界](SECURITY.md)
+TUI 要求输入和输出都连接到终端。脚本调用使用 `starscode run`，参数放在任务文本之前。用 `--driver native|codex|claude|acp` 选择后端，`--session T` 续接使用 32 位小写十六进制 ID 的 v2 树，或用 `--continue` 续接当前工作区最近活跃的树。`--json` 逐行输出 JSON 事件。[CLI 使用说明](docs/wiki/usage.md#cli)
+
+CLI 在 stderr 打印启动收据中的树 ID `T` 和轮次 ID `R`。持久模式下 Ctrl+C、SIGTERM 或输出管道关闭只结束跟随。用 `starscode attach [--json] T R` 继续跟随，用 `starscode cancel T R` 请求取消。CLI 会在 stderr 提示待批或待答事项，并等待其他客户端应答。[CLI 与 TUI 使用说明](docs/wiki/usage.md)
+
+`starscode run --ephemeral` 在当前进程运行仅支持 Native 的 Core，树事件和对话均保存在内存中，退出时关闭。临时 TUI 使用自己的进程内会话存储，并跳过 TUI 日志，包括 Bubble Tea 的追踪和崩溃日志。工具权限继续由 `--mode` 控制。[执行边界](SECURITY.md)
 
 ## 文档
 
@@ -168,9 +173,9 @@ TUI 要求输入和输出都连接到终端。脚本调用使用 `starscode run`
 - [架构](docs/wiki/architecture.md)、[Provider 适配](docs/wiki/provider-protocols.md)、[会话存储](docs/wiki/database.md)
 - [贡献指南](CONTRIBUTING.md)、[发布流程](docs/release.md)
 
-`starscode run` 通过 `internal/driver` 的轮次接口与 Native 适配器调用进程内的 `agent.Engine`，TUI 仍直接调用进程内的 Engine。可选能力通过显式装配和启动开关组合；从源码移除能力还需调整对应配置、提示和界面入口。具体见[模块边界](docs/wiki/architecture.md#模块边界与可选能力)与[当前审核及优化方案](docs/backlog/current.md)。
+CLI 通过 IPC 1.6 连接或按需启动本机 Core，TUI 仍直接调用进程内的 `agent.Engine`。可选能力通过显式装配和启动开关组合。从源码移除能力还需调整对应配置、提示和界面入口。[模块边界](docs/wiki/architecture.md#模块边界与可选能力) · [当前待办](docs/backlog/current.md)
 
-内部 `session.History` 只读访问 v1 会话，首次续写旧根会话时在校验过的日志末端建立唯一的 v2 分支。`session.TreeLog` 支持在磁盘或内存中按预期序号追加 v2 事件，并提供快照分页。CLI 和 TUI 仍使用 v1 Store。[会话存储](docs/wiki/database.md#v1-历史与续写分支)
+持久 CLI 使用 `platform/v2/trees/` 下的 v2 树和 `platform/v2/native-sessions/` 下的 Core 私有 Native Store。`starscode sessions` 和 `starscode sessions check` 仍读取 TUI 使用的 `sessions/` 旧 Store。接管 v2 轮次使用启动收据中的 `T R`。[会话存储](docs/wiki/database.md)
 
 本机 IPC 1.6 支持有界 JSON 帧、版本协商、幂等命令以及可恢复的树订阅。协商 `turn_deadline` 后可用可选的 `start_turn.timeout_ms`（1–86400000 毫秒）设置服务端墙钟截止。`turn_rules` 支持分页查询已提交的规则摘要和投递状态。[本机 IPC 线协议](docs/wiki/architecture.md#本机-ipc-线协议)
 
@@ -180,7 +185,7 @@ TUI 要求输入和输出都连接到终端。脚本调用使用 `starscode run`
 
 Core 用 M2.6 统一账本记录 Codex 和 Claude Code 的原生审批与提问、ACP `session/request_permission` 审批及 Native `ask_user` 问答。Claude 通过 `can_use_tool` 和 `AskUserQuestion` 接入。每个 `approval` 或 `question` 携带从根到发起调用的完整 `lineage`。混合任务树中的孙节点发起交互时，客户端可查到三段 `lineage`。Codex 审批涵盖命令执行、文件变更及可归属到当前轮的 MCP 工具调用。`allow` 只授权当前操作。通过 IPC 1.4 或更高版本协商 `human_interactions` 的客户端可用 `get_interaction` 获取待项详情，再用 `answer_approval` 或 `answer_question` 应答，实现跨端接管。Core 对每个待项最多原子消费一次。确认请求后，发起调用让槽并暂停自身的有效耗时，重新获槽时恢复计时，随后接收应答。仍在运行的兄弟调用继续计时，服务端绝对截止继续按墙钟计算。[Core 人工交互](docs/wiki/architecture.md#core-人工交互)
 
-`internal/core` 通过本机 IPC 执行 Native、Codex 和 Claude 任务树，以及 ACP 根轮。打开或续接后端会话前，Core 确定轮次选择并校验有效工具权限。每棵树同时保有一份运行租约，由已提交的树事件推进订阅游标。Core 为 Native 调用按需装配工作区 Engine，对话保存在 `platform/v2/native-sessions/`。Core 连续空闲 60 秒后撤下端点，关停过程共用一次 3 秒截止时间。[Core 生命周期](docs/wiki/architecture.md#core-生命周期)
+`internal/core` 通过本机 IPC 执行 Native、Codex 和 Claude 任务树，以及 ACP 根轮。打开或续接后端会话前，Core 确定轮次选择并校验有效工具权限。每棵树同时保有一份运行租约，由已提交的树事件推进订阅游标。Core 为 Native 调用按需装配工作区 Engine。持久 Core 将 Native 对话保存在 `platform/v2/native-sessions/`，连续空闲 60 秒后撤下端点。Core 关停共用一次 3 秒截止时间。[Core 生命周期](docs/wiki/architecture.md#core-生命周期)
 
 内部 Windows IPC 端点按用户和规范化配置目录提供单实例命名管道。双方在交换协议帧前核对对端的 Windows 进程身份。[Windows 本机 IPC 端点](docs/wiki/architecture.md#windows-本机-ipc-端点)
 

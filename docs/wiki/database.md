@@ -1,8 +1,8 @@
 # 会话存储
 
-常规 CLI 和 TUI 将每个会话保存在 `<config>/sessions/<sha256_hex(session_id)>/`。目录名是完整会话 ID 的小写 SHA-256。按完整 ID 恢复时直接定位文件，并使用会话保存的工作目录。列表按更新时间倒序排列，时间相同时按 ID 升序。CLI 和 TUI 的工作区列表最多显示 200 条主会话，子会话由父会话通过 `task_id` 续接。
+TUI 将每个会话保存在旧 Store 的 `<config>/sessions/<sha256_hex(session_id)>/`。目录名是完整会话 ID 的小写 SHA-256。按完整 ID 恢复时直接定位文件，并使用会话保存的工作目录。`starscode sessions` 与 `starscode sessions check` 仍读取此 Store。工作区列表最多显示 200 条主会话，按更新时间倒序排列，时间相同时按 ID 升序。子会话由父会话通过 `task_id` 续接。
 
-Core 的私有 Native Store 使用同一会话文件格式，目录为 `<config>/platform/v2/native-sessions/<sha256_hex(session_id)>/`。Core 换代时从 `platform/v2/trees/` 重放运行状态与生效绑定，续接 Native 时以绑定的私有会话 ID 恢复模型上下文。新平台通过只读历史接口访问既有 `sessions/`。[Core 生命周期](architecture.md#core-生命周期)
+持久 CLI 使用 `<config>/platform/v2/trees/` 下的任务树。Core 的私有 Native Store 使用同一会话文件格式，目录为 `<config>/platform/v2/native-sessions/<sha256_hex(session_id)>/`。Core 换代时从树日志重放运行状态与生效绑定，续接 Native 时以绑定的私有会话 ID 恢复模型上下文。续接根树使用 `starscode run --session T`，接管指定轮次使用启动收据中的 `T R`。[CLI 使用说明](usage.md#cli) · [Core 生命周期](architecture.md#core-生命周期)
 
 | 文件 | 用途 |
 | --- | --- |
@@ -15,7 +15,7 @@ Core 的私有 Native Store 使用同一会话文件格式，目录为 `<config>
 
 ## 临时会话
 
-`starscode run --ephemeral` 和 `starscode tui --ephemeral` 使用进程内的会话存储，在退出时释放。临时模式不打开 `sessions/`，也不创建日志、锁文件或配置模板。TUI 可用 `/new` 新建会话，并通过 Ctrl+S 或 `/resume` 切换本进程的会话。`--session` 和 `--continue` 只用于常规模式。工作区工具权限由 `--mode` 控制。 [内存存储](../../internal/session/memory.go)
+`starscode run --ephemeral` 使用内存树日志和独立的 Native 内存 Store，退出时一并释放。临时 CLI 只读现有配置，跳过 `platform/v2/trees/`、`platform/v2/native-sessions/`、端点锁和运行日志的创建。临时 TUI 使用自己的进程内会话存储，可用 `/new` 新建会话，并通过 Ctrl+S 或 `/resume` 切换本进程的会话。工作区工具权限由 `--mode` 控制。[内存树日志](../../internal/session/tree_memory.go) · [内存会话存储](../../internal/session/memory.go)
 
 ## 写入、恢复与检查
 
@@ -39,7 +39,7 @@ Linux 和 macOS 使用 `flock`，Windows 使用 `LockFileEx`。同一会话的�
 
 ## v2 树事件日志
 
-内部 `session.TreeLog` 按树存储事件。`OpenTreeLog(configDir)` 使用 `<config>/platform/v2/trees/<tree_id>/`，构造和打开重放时均无需创建目录。`NewMemoryTreeLog()` 提供进程内存储。当前 CLI 和 TUI 通过 v1 Store 保存会话。
+内部 `session.TreeLog` 按树存储事件。持久 CLI 的 Core 用 `OpenTreeLog(configDir)` 打开 `<config>/platform/v2/trees/<tree_id>/`，构造和打开重放时均无需创建目录。临时 Core 用 `NewMemoryTreeLog()` 启用进程内存储。
 
 | 文件 | 格式或用途 |
 | --- | --- |
@@ -151,6 +151,6 @@ M1.3–M2.5 的已有树按各自的历史格式重放。旧代轮次缺少 `run
 
 从旧版 `YunmengZe-Agent`（`ymz`）切换时，`events.jsonl` 和 `meta.json` 格式兼容。用 `STARSCODE_HOME` 沿用旧配置目录，或把配置目录和 `sessions/` 一起迁到 `~/.starscode`。操作步骤见[安装与启动](installation.md#从旧版迁移)。
 
-工作区目录改名后，`--continue` 按当前目录匹配会话。`--session ID` 仍按会话记录中的旧工作区路径运行。
+TUI 的 `--continue` 按当前目录匹配旧会话，`tui --session ID` 使用旧会话记录的工作区。持久 CLI 的 `run --continue` 与 `run --session T` 均由 Core 按 v2 根树记录核对当前工作区身份。[最近根查询](architecture.md#最近根查询)
 
 源码入口 [会话 Store](../../internal/session/store.go)、[文件日志](../../internal/session/file.go)、[元数据缓存](../../internal/session/meta.go)、[会话锁](../../internal/agent/lease.go)。
