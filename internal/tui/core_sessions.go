@@ -31,7 +31,7 @@ type coreSessionsMsg struct {
 func (m *coreModel) openSessions() tea.Cmd {
 	ctx, stop := context.WithCancel(m.ctx)
 	p := &coreSessionPicker{gen: m.gen, client: m.client, stop: stop, loading: true}
-	m.sessions, m.panel, m.confirm = p, "", coreRunView{}
+	m.sessions, m.panel, m.panelMode, m.confirm = p, "", coreNoPanel, coreRunView{}
 	m.refresh(false)
 	params := localipc.ListRootsParams{Workspace: m.cfg.Workspace}
 	return func() tea.Msg {
@@ -114,9 +114,13 @@ func (m *coreModel) resumeView(target CoreTarget) tea.Cmd {
 	m.resumeNotice("正在打开会话")
 	c, workspace, prior := m.client, m.cfg.Workspace, m.root
 	prior.TreeState = slices.Clone(prior.TreeState) // The current stream can still update its nodes.
-	return m.begin(&coreWork{kind: coreResume, target: target, picker: m.sessions}, func(ctx context.Context) coreWorkResult {
-		root, partial, err := locateCoreView(ctx, c, workspace, target, prior, "")
-		return coreWorkResult{root: root, partial: partial, err: err}
+	w := &coreWork{kind: coreResume, target: target, picker: m.sessions}
+	if target.RunID != "" && target.TreeID == prior.TreeID && target.RunID == prior.RunID {
+		w.turn = m.turnView()
+	}
+	return m.begin(w, func(ctx context.Context) coreWorkResult {
+		root, partial, keepOutput, err := locateCoreView(ctx, c, workspace, target, prior, "")
+		return coreWorkResult{root: root, partial: partial, keepOutput: keepOutput, err: err}
 	})
 }
 
@@ -128,8 +132,12 @@ func (m *coreModel) finishResume(w *coreWork) {
 		m.resumeNotice(w.result.err.Error())
 		return
 	}
+	priorOutput := w.priorOutput
+	if w.turn == m.turnView() {
+		priorOutput = m.output.blocks
+	}
 	m.resetView(w.target)
-	m.finishLoad(w.result)
+	m.finishLoad(w.result, priorOutput)
 }
 
 func (m *coreModel) resumeNotice(notice string) {

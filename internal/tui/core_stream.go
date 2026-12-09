@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -19,11 +18,12 @@ const coreStatusInterval = 5 * time.Second
 // One stream belongs to one Core subscription. The worker waits for Update to
 // commit each projection before returning success to the subscription cursor.
 type coreStream struct {
-	ctx     context.Context
-	stop    context.CancelFunc
-	gen     uint64
-	msgs    chan coreStreamMsg
-	applied chan string // the active run after projection, or empty while idle
+	ctx        context.Context
+	stop       context.CancelFunc
+	gen        uint64
+	msgs       chan coreStreamMsg
+	applied    chan string   // the active run after projection, or empty while idle
+	subscribed chan struct{} // closed after the subscribe request is sent
 }
 
 type coreStreamMsg struct {
@@ -41,14 +41,18 @@ type coreRunStatus struct {
 
 func (m *coreModel) follow() tea.Cmd {
 	ctx, stop := context.WithCancel(m.ctx)
-	s := &coreStream{ctx: ctx, stop: stop, gen: m.gen, msgs: make(chan coreStreamMsg), applied: make(chan string, 1)}
+	s := &coreStream{
+		ctx: ctx, stop: stop, gen: m.gen,
+		msgs: make(chan coreStreamMsg), applied: make(chan string, 1), subscribed: make(chan struct{}),
+	}
 	m.stream = s
 	params := localipc.SubscribeParams{TreeID: m.root.TreeID, AfterSeq: m.root.HeadSeq}
 	go s.follow(m.ctx, m.client, params, m.activeRun())
-	return s.next()
+	return tea.Batch(s.next(), m.checkTree())
 }
 
 func (m *coreModel) detach() {
+	m.stopTreeQuery()
 	if m.stream != nil {
 		m.stream.stop()
 		m.stream = nil
@@ -90,6 +94,7 @@ func (s *coreStream) follow(life context.Context, c *coreclient.Client, params l
 		return
 	}
 	defer sub.Unsubscribe(life)
+	close(s.subscribed)
 	err = s.consume(c, sub, params.TreeID, active)
 	if err != nil && s.ctx.Err() == nil {
 		_ = s.deliver(coreStreamMsg{err: err}, nil)
@@ -188,10 +193,11 @@ func (m *coreModel) applyStream(msg coreStreamMsg) tea.Cmd {
 			return m.rebuildView()
 		}
 		m.root.HeadSeq = frame.Event.Seq
+		m.applyTreeAtHead()
 	}
 	m.refresh(false)
 	msg.stream.applied <- m.activeRun()
-	return msg.stream.next()
+	return tea.Batch(msg.stream.next(), m.checkTree())
 }
 
 func (m *coreModel) rebuildView() tea.Cmd {
@@ -210,6 +216,8 @@ type coreEventData struct {
 	Error        string                    `json:"error"`
 	Kind         string                    `json:"kind"`
 	ID           string                    `json:"id"`
+	AdmissionSeq int64                     `json:"admission_seq"`
+	Children     []int64                   `json:"children"`
 	Selection    localipc.HandoffSelection `json:"selection"`
 	Event        driver.Event              `json:"event"`
 	Handoff      *struct {
@@ -237,7 +245,7 @@ func (m *coreModel) projectEvent(event localipc.TreeEvent) (bool, error) {
 			return false, errors.New("tui: run.started has no valid run identity or selection")
 		}
 		root := localipc.RootViewSnapshot{
-			TreeID: event.TreeID, RunID: row.RunID, StartSeq: event.Seq, State: "running", Selection: row.Selection,
+			TreeID: event.TreeID, RunID: row.RunID, StartSeq: event.Seq, HeadSeq: event.Seq, State: "running", Selection: row.Selection,
 			TreeState: []localipc.TreeNode{{TaskID: event.TreeID, State: "queued"}},
 		}
 		// An exact status may already have confirmed the replayed run's outcome.
@@ -257,12 +265,14 @@ func (m *coreModel) projectEvent(event localipc.TreeEvent) (bool, error) {
 		}
 		return false, nil
 	}
-	if row.RunID != m.root.RunID {
+	if m.root.RunID == "" || row.RunID != m.root.RunID {
 		return false, nil
 	}
+	var checkTree bool
 	switch event.Type {
 	case "driver.event":
-		m.projectDriverEvent(row.Event)
+		m.projectDriverEvent(event.Seq, row)
+		return false, nil
 	case "run.finished":
 		if !driver.TaskTerminal(row.State).Valid() {
 			return false, fmt.Errorf("tui: invalid run.finished state %q", row.State)
@@ -275,84 +285,67 @@ func (m *coreModel) projectEvent(event localipc.TreeEvent) (bool, error) {
 		}
 		m.root.Selection = m.handoff
 		m.root.HandoffState = localipc.HandoffApplied
+		return false, nil
 	case "task.admitted":
-		node := localipc.TreeNode{TaskID: row.TaskID, ParentTaskID: row.ParentTaskID, State: "admitted"}
-		if i := m.nodeIndex(row.TaskID); i >= 0 {
-			m.root.TreeState[i] = node
-		} else {
-			m.root.TreeState = append(m.root.TreeState, node)
+		if err := m.admitTask(event.Seq, row); err != nil {
+			return false, err
 		}
 	case "task.state":
-		m.setNodeState(row.TaskID, row.State)
-	case "task.cancel_requested":
-		m.root.Pending = slices.DeleteFunc(m.root.Pending, func(p localipc.Pending) bool {
-			for id := p.TaskID; id != ""; {
-				if id == row.TaskID {
-					return true
-				}
-				i := m.nodeIndex(id)
-				if i < 0 {
-					return false
-				}
-				id = m.root.TreeState[i].ParentTaskID
-			}
-			return false
-		})
-	case "interaction.requested":
-		if m.root.State == "running" {
-			m.root.Pending = append(m.root.Pending, localipc.Pending{TaskID: row.TaskID, Kind: row.Kind, ID: row.ID})
-			m.setNodeState(row.TaskID, "waiting")
+		switch row.State {
+		case "waiting":
+			checkTree = m.waitForTasks(row.TaskID, row.Children)
+		case "completed", "failed", "cancelled":
+			checkTree = m.finishTask(row.TaskID, row.State, row.AdmissionSeq)
+		case "admitted", "queued", "running":
+			checkTree = !m.setNodeState(row.TaskID, row.State)
+		default:
+			return false, fmt.Errorf("tui: invalid task.state %q", row.State)
 		}
-	case "interaction.answered":
-		m.root.Pending = slices.DeleteFunc(m.root.Pending, func(p localipc.Pending) bool {
-			return p.TaskID == row.TaskID && p.Kind == row.Kind && p.ID == row.ID
-		})
-		m.setNodeState(row.TaskID, "queued")
+	case "task.cancel_requested":
+		m.cancelTask(row.TaskID)
+	case "interaction.requested", "interaction.answered":
+		if row.ID == "" || (row.Kind != localipc.ApprovalKind && row.Kind != localipc.QuestionKind) {
+			return false, fmt.Errorf("tui: invalid %s identity", event.Type)
+		}
+		pending := localipc.Pending{TaskID: row.TaskID, Kind: row.Kind, ID: row.ID}
+		if event.Type == "interaction.requested" {
+			checkTree = m.requestInteraction(pending)
+		} else {
+			m.removePending(func(p localipc.Pending) bool { return p == pending })
+			checkTree = !m.setNodeState(row.TaskID, "queued")
+		}
 	}
+	m.treeSync.treeSeq = event.Seq
+	m.treeSync.needed = m.treeSync.needed || checkTree
 	return false, nil
 }
 
-func (m *coreModel) projectDriverEvent(event driver.Event) {
-	if event.TaskID != "" && event.TaskID != m.root.TreeID {
-		switch event.Type {
-		case "task_start":
-			m.setNodeState(event.TaskID, "running")
-		case "task_end":
-			m.setNodeState(event.TaskID, string(event.State))
-		}
+func (m *coreModel) projectDriverEvent(seq int64, row coreEventData) {
+	event := row.Event
+	if event.TaskID == "" || event.TaskID == m.root.TreeID {
+		m.projectRootOutput(seq, event)
 		return
 	}
+	var checkTree bool
 	switch event.Type {
-	case "delta":
-		if event.Text != "" {
-			if m.replyEnded && m.root.RootReply.Text != "" {
-				m.root.RootReply.Text += "\n\n"
-			}
-			m.root.RootReply.Text += event.Text
-			m.replyEnded = false
+	case "task_start":
+		checkTree = !m.setNodeState(event.TaskID, "running")
+	case "task_end":
+		if !event.State.Valid() {
+			return
 		}
-	case "assistant_end":
-		m.replyEnded = true
+		checkTree = m.finishTask(event.TaskID, string(event.State), row.AdmissionSeq)
+	default:
+		return
 	}
-}
-
-func (m *coreModel) nodeIndex(taskID string) int {
-	return slices.IndexFunc(m.root.TreeState, func(node localipc.TreeNode) bool { return node.TaskID == taskID })
-}
-
-func (m *coreModel) setNodeState(taskID, state string) {
-	if taskID == m.root.TreeID && driver.TaskTerminal(m.root.State).Valid() {
-		state = m.root.State
-	}
-	if i := m.nodeIndex(taskID); i >= 0 {
-		m.root.TreeState[i].State = state
-	}
+	m.treeSync.treeSeq = seq
+	m.treeSync.needed = m.treeSync.needed || checkTree
 }
 
 func (m *coreModel) finishRun(state, detail string) {
 	if m.root.State == "running" {
 		m.root.State = state
-		m.root.Pending = nil
+		m.replacePending(nil)
 		m.setNodeState(m.root.TreeID, state)
 		if m.root.HandoffState == localipc.HandoffPending {
 			m.root.HandoffState = localipc.HandoffUnconfirmed
@@ -361,5 +354,8 @@ func (m *coreModel) finishRun(state, detail string) {
 		m.notice = detail
 	} else if m.root.State == state && detail != "" {
 		m.notice = detail
+	}
+	if m.root.State == state {
+		m.output.sealTail()
 	}
 }

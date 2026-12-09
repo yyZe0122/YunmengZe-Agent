@@ -115,11 +115,14 @@ type coreModel struct {
 	cancelSent bool
 	partial    bool
 	truncated  bool
-	replyEnded bool
 	handoff    localipc.HandoffSelection
 	notice     string
 	panel      string
+	panelMode  corePanelMode
 	sessions   *coreSessionPicker
+	tasks      coreTaskTree
+	treeSync   coreTreeSync
+	output     coreOutput
 
 	input         textarea.Model
 	viewport      viewport.Model
@@ -187,7 +190,7 @@ func (m *coreModel) resetView(target CoreTarget) {
 	m.target = target
 	m.replaceRoot(localipc.RootViewSnapshot{})
 	m.confirm, m.cancelSent = coreRunView{}, false
-	m.notice, m.panel, m.partial, m.truncated = "", "", false, false
+	m.notice, m.panel, m.panelMode, m.partial, m.truncated = "", "", coreNoPanel, false, false
 	m.switchDraft(target.TreeID)
 	if notice := m.unresolved[m.draftKey]; notice != "" {
 		m.notice = notice
@@ -228,6 +231,7 @@ func (m *coreModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width, m.height = max(4, msg.Width), max(1, msg.Height)
 		m.input.SetWidth(m.width)
 		m.input.SetHeight(min(3, max(1, m.height-4)))
+		m.output.reveal = m.panelMode == coreOutputPanel
 		m.refresh(false)
 	case *coreWork:
 		if m.work == msg {
@@ -238,10 +242,12 @@ func (m *coreModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmd = m.applyStream(msg)
 	case coreSessionsMsg:
 		m.applySessions(msg)
+	case coreTreeReply:
+		cmd = m.applyTreeReply(msg)
 	case tea.KeyPressMsg:
 		cmd = m.coreKey(msg)
 	default:
-		if m.sessions == nil {
+		if !m.hasPanel() {
 			m.input, cmd = m.input.Update(msg)
 		}
 	}
@@ -259,6 +265,12 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 			return nil
 		}
 		return m.openSessions()
+	case "f5":
+		m.togglePanel(coreTasksPanel)
+		return nil
+	case "ctrl+o":
+		m.togglePanel(coreOutputPanel)
+		return nil
 	case "esc":
 		if m.closePanel() {
 			return nil
@@ -274,6 +286,24 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 	}
 	if m.sessions != nil {
 		return m.sessionsKey(pressed)
+	}
+	switch m.panelMode {
+	case coreTasksPanel:
+		m.tasksKey(pressed)
+		return nil
+	case coreOutputPanel:
+		if pressed == "pgup" || pressed == "pgdown" {
+			var cmd tea.Cmd
+			m.viewport, cmd = m.viewport.Update(msg)
+			return cmd
+		}
+		if m.output.key(pressed) {
+			m.refresh(false)
+		}
+		return nil
+	}
+	if m.panel != "" {
+		return nil
 	}
 	switch pressed {
 	case "enter":
@@ -403,10 +433,27 @@ func (m *coreModel) acceptStart(started localipc.StartTurnResult, prevRun string
 }
 
 func (m *coreModel) replaceRoot(root localipc.RootViewSnapshot) {
-	if m.root.TreeID != root.TreeID || m.root.RunID != root.RunID || root.State != "running" {
+	sameRun := m.root.TreeID == root.TreeID && m.root.RunID == root.RunID
+	if !sameRun || root.State != "running" {
 		m.confirm, m.cancelSent = coreRunView{}, false
 	}
+	m.stopTreeQuery()
+	m.treeSync = coreTreeSync{treeSeq: root.HeadSeq}
+	if !sameRun {
+		if w := m.work; w != nil && w.kind == coreResume && w.turn == m.turnView() {
+			// Leave the current run's blocks with the pending exact lookup.
+			w.priorOutput = m.output.blocks
+		}
+		m.tasks = coreTaskTree{expanded: map[string]bool{root.TreeID: true}}
+	}
+	if !sameRun || !sameTaskEdges(m.root.TreeState, root.TreeState) {
+		m.tasks.reindex(root.TreeState)
+	}
+	m.tasks.admitted = make(map[int64]string)
+	m.tasks.waiting = make(map[string]map[int64]struct{})
+	m.tasks.cancelled = make(map[string]bool)
 	m.root = root
-	m.replyEnded = false
+	m.replacePending(root.Pending)
+	m.resetOutput()
 	m.handoff = localipc.HandoffSelection{}
 }

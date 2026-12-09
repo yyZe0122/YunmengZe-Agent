@@ -14,6 +14,23 @@ import (
 var muted = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
 var accent = lipgloss.NewStyle().Foreground(lipgloss.Color("6"))
 
+type terminalMarkdown struct {
+	width    int
+	renderer *glamour.TermRenderer
+}
+
+func (m *terminalMarkdown) render(text string) string {
+	if m.renderer == nil {
+		m.renderer, _ = glamour.NewTermRenderer(glamour.WithStandardStyle("notty"), glamour.WithWordWrap(m.width))
+	}
+	if m.renderer != nil {
+		if rendered, err := m.renderer.Render(text); err == nil {
+			return strings.TrimSpace(rendered)
+		}
+	}
+	return ansi.Wrap(text, m.width, "")
+}
+
 func (m model) overlay() string {
 	var out []string
 	if m.question != nil {
@@ -70,7 +87,7 @@ func (m *model) refresh(bottom bool) {
 	width := max(10, m.width-2)
 	m.viewport.SetWidth(m.width)
 	var lines []string
-	var renderer *glamour.TermRenderer
+	markdown := terminalMarkdown{width: width}
 	for i := range m.entries {
 		e := &m.entries[i]
 		label := e.role
@@ -82,16 +99,11 @@ func (m *model) refresh(bottom bool) {
 			label += " · e 展开"
 		} else {
 			if e.width != width {
-				e.rendered = ansi.Wrap(cleanText(e.text), width, "")
+				text := cleanText(e.text)
 				if e.role == "assistant" {
-					if renderer == nil {
-						renderer, _ = glamour.NewTermRenderer(glamour.WithStandardStyle("notty"), glamour.WithWordWrap(width))
-					}
-					if renderer != nil {
-						if rendered, err := renderer.Render(cleanText(e.text)); err == nil {
-							e.rendered = strings.TrimSpace(rendered)
-						}
-					}
+					e.rendered = markdown.render(text)
+				} else {
+					e.rendered = ansi.Wrap(text, width, "")
 				}
 				e.width = width
 			}

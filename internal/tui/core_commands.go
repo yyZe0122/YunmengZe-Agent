@@ -26,23 +26,25 @@ const (
 // There is one command that can replace the connection at a time. The stream
 // can still render events during a write, but waits for its receipt to reconnect.
 type coreWork struct {
-	gen      uint64
-	kind     coreWorkKind
-	turn     coreRunView
-	input    string
-	draftKey string
-	prevRun  string
-	target   CoreTarget
-	picker   *coreSessionPicker
-	stop     context.CancelFunc
-	done     chan struct{}
-	result   coreWorkResult // published by closing done
+	gen         uint64
+	kind        coreWorkKind
+	turn        coreRunView
+	input       string
+	draftKey    string
+	prevRun     string
+	target      CoreTarget
+	picker      *coreSessionPicker
+	priorOutput []coreOutputBlock // retained by Update until an exact resume completes
+	stop        context.CancelFunc
+	done        chan struct{}
+	result      coreWorkResult // published by closing done
 }
 
 type coreWorkResult struct {
 	client          *coreclient.Client
 	started         localipc.StartTurnResult
 	root            localipc.RootViewSnapshot
+	keepOutput      bool
 	partial         bool
 	replay          bool
 	instanceChanged bool
@@ -76,6 +78,9 @@ func (m *coreModel) finishWork(w *coreWork) {
 	if r.client != nil && r.client != m.client {
 		m.stopSessions()
 		m.detach()
+		if r.instanceChanged {
+			m.treeSync = coreTreeSync{treeSeq: m.root.HeadSeq}
+		}
 		_ = m.client.Close()
 		m.client = r.client
 		if w.kind != coreLoad && m.phase == coreReconnecting {
@@ -88,7 +93,7 @@ func (m *coreModel) finishWork(w *coreWork) {
 	if w.gen == m.gen {
 		switch w.kind {
 		case coreLoad:
-			m.finishLoad(r)
+			m.finishLoad(r, m.output.blocks)
 		case coreResume:
 			m.finishResume(w)
 		case coreStart:
@@ -153,7 +158,7 @@ func (m *coreModel) loadView() tea.Cmd {
 			verifyRun = prior.RunID
 		}
 		if phase != coreReconnecting {
-			r.root, r.partial, r.err = locateCoreView(ctx, c, cfg.Workspace, target, prior, verifyRun)
+			r.root, r.partial, r.keepOutput, r.err = locateCoreView(ctx, c, cfg.Workspace, target, prior, verifyRun)
 			if !cfg.Persistent || cfg.Redial == nil || !coreTransportLost(r.err) || ctx.Err() != nil {
 				return r
 			}
@@ -180,7 +185,7 @@ func (m *coreModel) loadView() tea.Cmd {
 		if r.instanceChanged {
 			verifyRun = prior.RunID
 		}
-		r.root, r.partial, r.err = locateCoreView(ctx, next, cfg.Workspace, target, prior, verifyRun)
+		r.root, r.partial, r.keepOutput, r.err = locateCoreView(ctx, next, cfg.Workspace, target, prior, verifyRun)
 		if r.instanceChanged && verifyRun != "" && r.err != nil {
 			r.err = fmt.Errorf("run_unresolved: Core 已换代，无法确认轮次 %s: %w", verifyRun, r.err)
 		}
@@ -188,7 +193,7 @@ func (m *coreModel) loadView() tea.Cmd {
 	})
 }
 
-func (m *coreModel) finishLoad(r coreWorkResult) {
+func (m *coreModel) finishLoad(r coreWorkResult, priorOutput []coreOutputBlock) {
 	m.partial = m.partial || r.partial
 	if r.err != nil {
 		m.phase = coreBlocked
@@ -202,7 +207,16 @@ func (m *coreModel) finishLoad(r coreWorkResult) {
 		return
 	}
 	if !r.replay {
+		focus := m.output.focus
 		m.replaceRoot(r.root)
+		if r.keepOutput && priorOutput != nil {
+			// Status or a same-run root_view confirmed the current run. Keep its
+			// known live blocks instead of discarding non-excerpt tool/thinking blocks.
+			m.output.blocks, m.output.focus, m.output.reveal = priorOutput, focus, true
+			if r.root.State != "running" {
+				m.output.sealTail()
+			}
+		}
 		m.switchDraft(r.root.TreeID)
 		m.target.TreeID = r.root.TreeID
 		m.target.Continue = false
@@ -213,26 +227,25 @@ func (m *coreModel) finishLoad(r coreWorkResult) {
 func (m *coreModel) markRunUnavailable(state string) {
 	if m.root.State == "running" {
 		m.root.State = state
-		m.root.Pending = nil
-		m.setNodeState(m.root.TreeID, state)
+		m.replacePending(nil)
+		m.output.sealTail()
 		m.confirm = coreRunView{}
 	}
 }
 
 // The root query is also the workspace check. A run-specific status alone
 // cannot authorize opening the tree or identify the owner of its projection.
-func locateCoreView(ctx context.Context, c *coreclient.Client, workspace string, target CoreTarget, prior localipc.RootViewSnapshot, verifyRun string) (localipc.RootViewSnapshot, bool, error) {
+func locateCoreView(ctx context.Context, c *coreclient.Client, workspace string, target CoreTarget, prior localipc.RootViewSnapshot, verifyRun string) (root localipc.RootViewSnapshot, partial, keepOutput bool, err error) {
 	var empty localipc.RootViewSnapshot
-	var partial bool
 	if target.Continue {
 		latest, err := c.LatestRoot(ctx, localipc.LatestRootParams{Workspace: workspace})
 		if err != nil || latest.RootID == "" {
-			return empty, false, err
+			return empty, false, false, err
 		}
 		target.TreeID, partial = latest.RootID, latest.Partial
 	}
 	if target.TreeID == "" {
-		return empty, partial, nil
+		return empty, partial, false, nil
 	}
 	wanted := target.RunID
 	if wanted == "" {
@@ -241,27 +254,27 @@ func locateCoreView(ctx context.Context, c *coreclient.Client, workspace string,
 	for attempt := 0; ; attempt++ {
 		result, err := c.RootView(ctx, localipc.RootViewParams{Workspace: workspace, TreeID: target.TreeID})
 		if err != nil {
-			return empty, partial, err
+			return empty, partial, false, err
 		}
 		root := result.RootView
 		if root.TreeID != target.TreeID {
-			return empty, partial, errors.New("tui: root_view returned a different tree")
+			return empty, partial, false, errors.New("tui: root_view returned a different tree")
 		}
 		if wanted == "" || root.RunID == wanted {
-			return root, partial, nil
+			return root, partial, target.RunID != "" && prior.TreeID == root.TreeID && prior.RunID == root.RunID, nil
 		}
 		status, _, err := c.Status(ctx, localipc.RunParams{TreeID: target.TreeID, RunID: wanted})
 		if err != nil {
-			return empty, partial, err
+			return empty, partial, false, err
 		}
 		if driver.TaskTerminal(status.State).Valid() {
 			if target.RunID == "" {
-				return root, partial, nil // the former run was confirmed, keep following the tree
+				return root, partial, false, nil // the former run was confirmed, keep following the tree
 			}
-			return olderCoreTurn(root, prior, wanted, status.State), partial, nil
+			return olderCoreTurn(root, prior, wanted, status.State), partial, prior.TreeID == root.TreeID && prior.RunID == wanted, nil
 		}
 		if status.State != "running" || attempt != 0 {
-			return empty, partial, localipc.Error{Code: "run_unresolved", Detail: "无法确认轮次 " + wanted + " 的首屏"}
+			return empty, partial, false, localipc.Error{Code: "run_unresolved", Detail: "无法确认轮次 " + wanted + " 的首屏"}
 		}
 		// The requested turn started between root_view and status. Read a
 		// fresh projection, then check the exact status if it already ended.
