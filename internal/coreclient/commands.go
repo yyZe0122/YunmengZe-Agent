@@ -44,6 +44,11 @@ func (c *Client) PrepareHandoff(ctx context.Context, params localipc.PrepareHand
 	return value, err
 }
 
+func (c *Client) GetTurnHandoff(ctx context.Context, params localipc.RunParams) (localipc.TurnHandoffResult, error) {
+	value, _, err := query[localipc.TurnHandoffResult](ctx, c, localipc.GetTurnHandoff, params)
+	return value, err
+}
+
 func query[T any](ctx context.Context, c *Client, method string, params any) (T, Receipt, error) {
 	reply := c.exchange(ctx, session.NewID(), method, params)
 	value, err := commandResult[T](method, reply)

@@ -143,5 +143,6 @@ func (m *coreModel) stageMode(mode driver.Mode) {
 func (m *coreModel) selectionNotice(notice string) {
 	m.confirm = coreRunView{}
 	m.notice = notice
+	m.reconcileHandoff()
 	m.refresh(true)
 }

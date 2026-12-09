@@ -36,6 +36,7 @@ type coreWork struct {
 	draftKey    string
 	selection   coreTurnSelection
 	prevRun     string
+	handoffBase int64 // confirmed tree head, zero for an ordinary start
 	target      CoreTarget
 	picker      *coreSessionPicker
 	priorOutput []coreOutputBlock // retained by Update until an exact resume completes
@@ -89,10 +90,13 @@ func (m *coreModel) finishWork(w *coreWork) tea.Cmd {
 		w.stop()
 	}
 	r := w.result
-	var listCmd tea.Cmd
-	if r.client != nil && r.client != m.client {
+	var listCmd, infoCmd tea.Cmd
+	reconnected := r.client != nil && r.client != m.client
+	if reconnected {
 		m.detach()
 		if r.instanceChanged {
+			clear(m.handoffOutcomes)
+			m.stopHandoffInfo()
 			if w.kind == coreResume && w.picker == m.sessions {
 				// The active selection can report its result from the new instance.
 				w.picker = nil
@@ -146,6 +150,7 @@ func (m *coreModel) finishWork(w *coreWork) tea.Cmd {
 		switch w.kind {
 		case coreLoad:
 			m.finishLoad(r, m.output.blocks)
+			infoCmd = m.refreshHandoffInfo()
 		case coreResume:
 			m.finishResume(w)
 		case coreListSessions:
@@ -154,7 +159,11 @@ func (m *coreModel) finishWork(w *coreWork) tea.Cmd {
 			}
 		case coreStart:
 			if r.err == nil {
-				m.acceptStart(r.started, w.prevRun)
+				var replayAfter int64
+				if reconnected {
+					replayAfter = w.handoffBase
+				}
+				m.acceptStart(r.started, w.prevRun, replayAfter)
 			}
 		case coreCancel:
 			if w.turn == m.turnView() && m.root.State == "running" {
@@ -169,7 +178,7 @@ func (m *coreModel) finishWork(w *coreWork) tea.Cmd {
 		}
 		m.refresh(true)
 	}
-	return listCmd
+	return tea.Batch(listCmd, infoCmd)
 }
 
 func (m *coreModel) restoreRejectedDraft(w *coreWork) {
@@ -201,6 +210,27 @@ func (m *coreModel) restoreRejectedDraft(w *coreWork) {
 		m.writeError(err)
 	case rejected:
 		m.notice = err.Error()
+	}
+	if w.handoffBase == 0 {
+		return
+	}
+	switch code {
+	case "run_unresolved":
+		if late || !current {
+			m.notice = fmt.Sprintf("run_unresolved · 会话 %.8s 的交接结果未知", w.draftKey)
+			m.refresh(false)
+		}
+	case "run_busy", string(driver.InvalidHandoff):
+		notice := err.Error() + " · " + coreHandoffStale
+		if current {
+			m.notice = notice
+			if !late && !m.hasPanel() {
+				// Require a return to the draft before another send.
+				m.openPanel(notice)
+			}
+		} else {
+			m.unresolved[w.draftKey] = notice
+		}
 	}
 }
 
@@ -298,6 +328,11 @@ func (m *coreModel) finishLoad(r coreWorkResult, priorOutput []coreOutputBlock) 
 		focus := m.output.focus
 		m.binding = r.binding
 		m.replaceRoot(r.root)
+		latest := localipc.RunParams{TreeID: r.root.TreeID, RunID: r.binding.runID}
+		m.observeHandoffOutcome(latest, r.binding.handoffState, localipc.HandoffBinding{Selection: r.binding.selection})
+		if r.root.RunID != r.binding.runID {
+			m.observeHandoffOutcome(m.turnView().RunParams, "", localipc.HandoffBinding{})
+		}
 		if r.keepOutput && priorOutput != nil {
 			// Status or a same-run root_view confirmed the current run. Keep its
 			// known live blocks instead of discarding non-excerpt tool/thinking blocks.
@@ -355,7 +390,10 @@ func locateCoreView(ctx context.Context, c *coreclient.Client, workspace string,
 		}
 		r := coreWorkResult{
 			root: root, partial: partial,
-			binding: coreRootBinding{runID: root.RunID, selection: root.Selection, running: root.State == "running"},
+			binding: coreRootBinding{
+				runID: root.RunID, selection: root.Selection,
+				handoffState: root.HandoffState, running: root.State == "running",
+			},
 		}
 		if wanted == "" || root.RunID == wanted {
 			r.keepOutput = target.RunID != "" && prior.TreeID == root.TreeID && prior.RunID == root.RunID

@@ -21,6 +21,11 @@ const (
 func (m *coreModel) setPanel(mode corePanelMode) {
 	m.stopSessions()
 	m.modelPicker = nil
+	if m.handoff != nil {
+		m.handoff.stopPrepare()
+		m.handoff = nil
+	}
+	m.stopHandoffInfo()
 	m.panel, m.panelMode, m.confirm = "", mode, coreRunView{}
 }
 
@@ -41,7 +46,7 @@ func (m *coreModel) togglePanel(mode corePanelMode) {
 }
 
 func (m *coreModel) hasPanel() bool {
-	return m.panel != "" || m.sessions != nil || m.modelPicker != nil || m.panelMode != coreNoPanel
+	return m.panel != "" || m.sessions != nil || m.modelPicker != nil || m.handoff != nil || m.handoffInfo != nil || m.panelMode != coreNoPanel
 }
 
 func (m *coreModel) closePanel() bool {
@@ -57,6 +62,12 @@ func (m *coreModel) closePanel() bool {
 }
 
 func (m *coreModel) panelText() string {
+	if p := m.handoff; p != nil {
+		return m.pagedHandoff(m.handoffRows(p), p.scroll, m.handoffActions(p))
+	}
+	if p := m.handoffInfo; p != nil {
+		return m.pagedHandoff(m.handoffInfoRows(p), p.scroll, nil)
+	}
 	if m.panelMode == coreInteractionPanel {
 		return m.interactionText()
 	}
@@ -97,6 +108,9 @@ func (m *coreModel) selectionText() string {
 	current := "当前 · Core 默认"
 	if source.Driver != "" {
 		current = strings.Join([]string{"当前", source.Driver, source.Model, source.Mode}, " · ")
+	}
+	if label := coreHandoffLabel(m.binding.handoffState); label != "" {
+		current += " · " + label
 	}
 	lines := []string{current}
 	next := m.selections[m.draftKey]
@@ -195,7 +209,7 @@ func (m *coreModel) View() tea.View {
 		footer = append(footer, id[:min(8, len(id))])
 	}
 	if id := m.root.RunID; id != "" {
-		footer = append(footer, "轮次 "+id[:min(8, len(id))])
+		footer = append(footer, "轮次 "+id[:min(8, len(id))], "F7 交接详情")
 	}
 	before := m.viewport.View() + "\n"
 	if panel := m.panelText(); panel != "" {
@@ -217,6 +231,19 @@ func (m *coreModel) View() tea.View {
 
 func (m *coreModel) keyHints() string {
 	switch {
+	case m.handoff != nil:
+		if m.handoff.stop != nil || m.handoff.stale {
+			return "Esc 放弃"
+		}
+		if m.handoff.editor != nil {
+			return "Enter 重新准备 · Shift+Enter 换行 · Ctrl+U 清空 · Esc 放弃"
+		}
+		if !m.handoffReady(m.handoff) {
+			return "PgUp/PgDn 滚动 · Esc 放弃"
+		}
+		return "←→ 选择 · Enter 执行 · e 编辑 · PgUp/PgDn 滚动 · Esc 放弃"
+	case m.handoffInfo != nil:
+		return "PgUp/PgDn 滚动 · Esc/F7 收起"
 	case m.panelMode == coreInteractionPanel:
 		return m.interactionHints()
 	case m.sessions != nil:

@@ -54,6 +54,7 @@ func (m *coreModel) follow() tea.Cmd {
 func (m *coreModel) detach() {
 	m.stopTreeQuery()
 	m.stopInteractionQuery()
+	m.invalidateHandoff("")
 	if m.stream != nil {
 		m.stream.stop()
 		m.stream = nil
@@ -181,6 +182,11 @@ func (m *coreModel) applyStream(msg coreStreamMsg) tea.Cmd {
 		case msg.status.err != nil:
 			m.notice = msg.status.err.Error()
 		case driver.TaskTerminal(msg.status.state).Valid():
+			if (msg.status.runID == m.binding.runID && m.binding.handoffState == localipc.HandoffPending) ||
+				(msg.status.runID == m.root.RunID && m.root.HandoffState == localipc.HandoffPending) {
+				// Status alone cannot tell whether delivery was committed before termination.
+				return m.rebuildView()
+			}
 			m.finishRun(msg.status.runID, msg.status.state, "")
 		default:
 			m.notice = fmt.Sprintf("Core 返回未知轮次状态 %q", msg.status.state)
@@ -203,6 +209,7 @@ func (m *coreModel) applyStream(msg coreStreamMsg) tea.Cmd {
 		m.root.HeadSeq = frame.Event.Seq
 		m.applyTreeAtHead()
 	}
+	m.reconcileHandoff()
 	m.refresh(false)
 	msg.stream.applied <- m.followedRun()
 	return tea.Batch(msg.stream.next(), m.checkTree())
@@ -246,6 +253,7 @@ func (m *coreModel) projectEvent(event localipc.TreeEvent) (bool, error) {
 	if err := json.Unmarshal(event.Payload, &row); err != nil {
 		return false, fmt.Errorf("tui: invalid %s event: %w", event.Type, err)
 	}
+	turn := localipc.RunParams{TreeID: event.TreeID, RunID: row.RunID}
 	if event.Type == "run.started" {
 		if !coreID.MatchString(row.RunID) || row.Selection.Driver == "" {
 			return false, errors.New("tui: run.started has no valid run identity or selection")
@@ -254,7 +262,9 @@ func (m *coreModel) projectEvent(event localipc.TreeEvent) (bool, error) {
 		if row.Handoff != nil {
 			m.binding.selection = row.Handoff.Source.Selection
 			m.binding.handoffTarget = row.Selection
+			m.binding.handoffState = localipc.HandoffPending
 		}
+		m.observeHandoffOutcome(turn, "", localipc.HandoffBinding{})
 		if m.target.RunID != "" && row.RunID != m.target.RunID {
 			return false, nil
 		}
@@ -268,27 +278,14 @@ func (m *coreModel) projectEvent(event localipc.TreeEvent) (bool, error) {
 			root.TreeState[0].State = m.root.State
 			m.binding.running = false
 		}
-		if row.Handoff != nil {
-			root.HandoffState = localipc.HandoffUnconfirmed
-			if root.State == "running" {
-				root.HandoffState = localipc.HandoffPending
-			}
-		}
+		root.HandoffState = m.binding.handoffState
 		m.replaceRoot(root)
 		m.notice = ""
 		return false, nil
 	}
-	if event.Type == "handoff.applied" && row.RunID == m.binding.runID {
-		if m.binding.handoffTarget.Driver == "" {
-			// The first screen can seed a pending handoff with only the source binding.
-			return true, nil
-		}
-		m.binding.selection = m.binding.handoffTarget
-		if row.RunID == m.root.RunID {
-			m.root.Selection = m.binding.selection
-			m.root.HandoffState = localipc.HandoffApplied
-		}
-		return false, nil
+	if event.Type == "handoff.applied" && row.RunID == m.binding.runID && m.binding.handoffState != "" {
+		bound := m.observeHandoffOutcome(turn, localipc.HandoffApplied, localipc.HandoffBinding{Seq: event.Seq})
+		return !bound, nil
 	}
 	if event.Type == "run.finished" && (row.RunID == m.binding.runID || row.RunID == m.root.RunID) {
 		if !driver.TaskTerminal(row.State).Valid() {
@@ -372,8 +369,12 @@ func (m *coreModel) projectDriverEvent(seq int64, row coreEventData) {
 }
 
 func (m *coreModel) finishRun(runID, state, detail string) {
+	turn := localipc.RunParams{TreeID: m.root.TreeID, RunID: runID}
 	if runID == m.binding.runID {
 		m.binding.running = false
+		if m.binding.handoffState == localipc.HandoffPending {
+			m.observeHandoffOutcome(turn, localipc.HandoffUnconfirmed, localipc.HandoffBinding{Selection: m.binding.selection})
+		}
 	}
 	if runID != m.root.RunID {
 		return
@@ -383,7 +384,7 @@ func (m *coreModel) finishRun(runID, state, detail string) {
 		m.replacePending(nil)
 		m.setNodeState(m.root.TreeID, state)
 		if m.root.HandoffState == localipc.HandoffPending {
-			m.root.HandoffState = localipc.HandoffUnconfirmed
+			m.observeHandoffOutcome(turn, localipc.HandoffUnconfirmed, localipc.HandoffBinding{Selection: m.root.Selection})
 		}
 		m.confirm, m.cancelSent = coreRunView{}, false
 		m.notice = detail
