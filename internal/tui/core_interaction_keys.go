@@ -37,13 +37,13 @@ func (e *coreAnswerEditor) key(msg tea.KeyPressMsg) {
 		e.cursor = 0
 	case "end", "ctrl+e":
 		e.cursor = len(e.text)
-	case "ctrl+b", "backspace":
+	case "left", "ctrl+b", "backspace":
 		_, n := utf8.DecodeLastRuneInString(e.text[:e.cursor])
 		if pressed == "backspace" {
 			e.text = e.text[:e.cursor-n] + e.text[e.cursor:]
 		}
 		e.cursor -= n
-	case "ctrl+f", "delete":
+	case "right", "ctrl+f", "delete":
 		_, n := utf8.DecodeRuneInString(e.text[e.cursor:])
 		if pressed == "delete" {
 			e.text = e.text[:e.cursor] + e.text[e.cursor+n:]

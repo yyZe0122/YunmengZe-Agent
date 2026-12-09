@@ -146,8 +146,7 @@ func (m *coreModel) toggleInteractions() {
 	case len(q.cards) == 0:
 		m.notice = "暂无人工待项"
 	default:
-		m.stopSessions()
-		m.panel, m.panelMode, m.confirm = "", coreInteractionPanel, coreRunView{}
+		m.setPanel(coreInteractionPanel)
 		q.hidden = false
 		q.cards[q.focus].retryDetail()
 	}

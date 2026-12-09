@@ -18,10 +18,15 @@ const (
 	coreInteractionPanel
 )
 
-func (m *coreModel) openPanel(content string) {
+func (m *coreModel) setPanel(mode corePanelMode) {
 	m.stopSessions()
-	m.panel, m.panelMode = content, coreNoPanel
-	m.confirm = coreRunView{}
+	m.modelPicker = nil
+	m.panel, m.panelMode, m.confirm = "", mode, coreRunView{}
+}
+
+func (m *coreModel) openPanel(content string) {
+	m.setPanel(coreNoPanel)
+	m.panel = content
 	m.refresh(false)
 }
 
@@ -30,25 +35,23 @@ func (m *coreModel) togglePanel(mode corePanelMode) {
 		m.closePanel()
 		return
 	}
-	m.stopSessions()
-	m.panel, m.panelMode, m.confirm = "", mode, coreRunView{}
+	m.setPanel(mode)
 	m.output.reveal = mode == coreOutputPanel
 	m.refresh(false)
 }
 
 func (m *coreModel) hasPanel() bool {
-	return m.panel != "" || m.sessions != nil || m.panelMode != coreNoPanel
+	return m.panel != "" || m.sessions != nil || m.modelPicker != nil || m.panelMode != coreNoPanel
 }
 
 func (m *coreModel) closePanel() bool {
 	if !m.hasPanel() {
 		return false
 	}
-	m.stopSessions()
 	if m.panelMode == coreInteractionPanel {
 		m.interactions.hidden = true
 	}
-	m.panel, m.panelMode = "", coreNoPanel
+	m.setPanel(coreNoPanel)
 	m.refresh(false)
 	return true
 }
@@ -60,6 +63,8 @@ func (m *coreModel) panelText() string {
 	var lines []string
 	if m.sessions != nil {
 		lines = append(lines, cleanCoreText(m.sessionsText()))
+	} else if m.modelPicker != nil {
+		lines = append(lines, m.modelPickerText())
 	} else if m.panelMode == coreOutputPanel && m.output.focus == (coreBlockID{}) {
 		lines = append(lines, "暂无可展开的输出")
 	} else if m.panel != "" {
@@ -83,7 +88,39 @@ func (m *coreModel) panelText() string {
 }
 
 func (m *coreModel) outputAndPanelHeight() int {
-	return m.height - m.input.Height() - 3 // The separator, status and key hints each take one row.
+	// The separator, turn state and key hints each take one row.
+	return m.height - m.input.Height() - 3 - lipgloss.Height(m.selectionText())
+}
+
+func (m *coreModel) selectionText() string {
+	source := m.binding.selection
+	current := "当前 · Core 默认"
+	if source.Driver != "" {
+		current = strings.Join([]string{"当前", source.Driver, source.Model, source.Mode}, " · ")
+	}
+	lines := []string{current}
+	next := m.selections[m.draftKey]
+	if next != (coreTurnSelection{}) {
+		fields := []string{"下一轮"}
+		if next.model != nil {
+			driverID := next.model.targetDriver(m.currentDriver())
+			if driverID == "" {
+				driverID = "沿用当前 Driver"
+			}
+			fields = append(fields, driverID, next.model.ref)
+		}
+		if next.mode != nil {
+			fields = append(fields, string(*next.mode))
+		}
+		if next.needsHandoff(source) {
+			fields = append(fields, "需交接确认")
+		}
+		lines = append(lines, strings.Join(fields, " · "))
+	}
+	for i, line := range lines {
+		lines[i] = cleanCoreText(answerLine.Replace(line))
+	}
+	return ansi.Hardwrap(strings.Join(lines, "\n"), m.width, true)
 }
 
 func (m *coreModel) refresh(bottom bool) {
@@ -160,9 +197,6 @@ func (m *coreModel) View() tea.View {
 	if id := m.root.RunID; id != "" {
 		footer = append(footer, "轮次 "+id[:min(8, len(id))])
 	}
-	if selection := m.root.Selection; selection.Driver != "" {
-		footer = append(footer, selection.Driver, selection.Model, selection.Mode)
-	}
 	before := m.viewport.View() + "\n"
 	if panel := m.panelText(); panel != "" {
 		before += accent.Render(panel) + "\n"
@@ -170,6 +204,7 @@ func (m *coreModel) View() tea.View {
 	before += muted.Render(strings.Repeat("─", m.width)) + "\n"
 	view := tea.NewView(before + m.input.View() + "\n" +
 		accent.Render(ansi.Truncate(cleanCoreText(strings.Join(footer, " · ")), m.width, "…")) + "\n" +
+		accent.Render(m.selectionText()) + "\n" +
 		muted.Render(ansi.Truncate(m.keyHints(), m.width, "…")))
 	view.AltScreen = true
 	view.KeyboardEnhancements.ReportEventTypes = true
@@ -186,6 +221,11 @@ func (m *coreModel) keyHints() string {
 		return m.interactionHints()
 	case m.sessions != nil:
 		return "↑↓ 选择 · Enter 打开 · Esc 收起 · F5 任务树"
+	case m.modelPicker != nil:
+		if m.modelPicker.editor != nil {
+			return "←→ 编辑 · Enter 暂存 · Esc 收起"
+		}
+		return "↑↓ 选择 · Enter 确认 · Esc 收起"
 	case m.panelMode == coreTasksPanel:
 		return "↑↓ 选择 · ←→ 折叠/展开 · Esc/F5 收起"
 	case m.panelMode == coreOutputPanel && m.output.focus == (coreBlockID{}):
@@ -195,7 +235,7 @@ func (m *coreModel) keyHints() string {
 	case m.panel != "":
 		return "Esc 收起面板"
 	}
-	hints := "F5 任务树 · F6 待项 · Ctrl+O 输出 · Ctrl+S 会话"
+	hints := "Ctrl+L 模型 · Tab 模式 · F5 任务树 · F6 待项 · Ctrl+O 输出 · Ctrl+S 会话"
 	if m.canCancel() {
 		return hints + " · Esc 取消 · Ctrl+C 退出"
 	}

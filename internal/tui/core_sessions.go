@@ -32,7 +32,8 @@ type coreSessionsMsg struct {
 
 func (m *coreModel) openSessions() tea.Cmd {
 	p := &coreSessionPicker{gen: m.gen, client: m.client, loading: true}
-	m.sessions, m.panel, m.panelMode, m.confirm = p, "", coreNoPanel, coreRunView{}
+	m.setPanel(coreNoPanel)
+	m.sessions = p
 	m.refresh(false)
 	return m.querySessions(p)
 }
@@ -159,13 +160,15 @@ func (m *coreModel) lookupResume(w *coreWork) tea.Cmd {
 	prior.TreeState = slices.Clone(prior.TreeState) // The current stream can still update its nodes.
 	target, canRedial := w.target, m.work == nil && cfg.Persistent && cfg.Redial != nil
 	return m.begin(w, func(ctx context.Context) coreWorkResult {
-		var r coreWorkResult
-		r.root, r.partial, r.keepOutput, r.err = locateCoreView(ctx, c, cfg.Workspace, target, prior, "")
+		r := locateCoreView(ctx, c, cfg.Workspace, target, prior, "")
 		if canRedial && coreTransportLost(r.err) && ctx.Err() == nil {
-			r.client, r.instanceChanged, r.err = redialCore(ctx, life, c, cfg.Redial)
-			if r.err == nil {
-				r.root, r.partial, r.keepOutput, r.err = locateCoreView(ctx, r.client, cfg.Workspace, target, prior, "")
+			next, changed, err := redialCore(ctx, life, c, cfg.Redial)
+			if err != nil {
+				r.err = err
+				return r
 			}
+			r = locateCoreView(ctx, next, cfg.Workspace, target, prior, "")
+			r.client, r.instanceChanged = next, changed
 		}
 		return r
 	})
@@ -189,7 +192,7 @@ func (m *coreModel) stopResume() {
 }
 
 func (m *coreModel) canResume() bool {
-	return m.resume == nil && (m.work == nil || m.work.kind == coreAnswer && (m.phase == coreReady || m.phase == coreReconnecting))
+	return m.resume == nil && (m.work == nil || m.work.allowsResume() && (m.phase == coreReady || m.phase == coreReconnecting))
 }
 
 func (m *coreModel) finishConcurrentResume(w *coreWork) {
@@ -227,7 +230,7 @@ func (m *coreModel) finishResume(w *coreWork) {
 	if w.turn == m.turnView() {
 		priorOutput = m.output.blocks
 	}
-	recovering := m.phase == coreReconnecting && m.work != nil && m.work.kind == coreAnswer
+	recovering := m.phase == coreReconnecting && m.work != nil && m.work.allowsResume()
 	m.resetView(w.target)
 	m.finishLoad(w.result, priorOutput)
 	if recovering {

@@ -47,7 +47,7 @@ func (m *coreModel) follow() tea.Cmd {
 	}
 	m.stream = s
 	params := localipc.SubscribeParams{TreeID: m.root.TreeID, AfterSeq: m.root.HeadSeq}
-	go s.follow(m.ctx, m.client, params, m.activeRun())
+	go s.follow(m.ctx, m.client, params, m.followedRun())
 	return tea.Batch(s.next(), m.checkTree())
 }
 
@@ -153,6 +153,13 @@ func (m *coreModel) activeRun() string {
 	return ""
 }
 
+func (m *coreModel) followedRun() string {
+	if m.binding.running {
+		return m.binding.runID
+	}
+	return m.activeRun()
+}
+
 func (m *coreModel) applyStream(msg coreStreamMsg) tea.Cmd {
 	if msg.gen != m.gen || msg.stream != m.stream {
 		return nil
@@ -169,12 +176,12 @@ func (m *coreModel) applyStream(msg coreStreamMsg) tea.Cmd {
 		m.refresh(false)
 		return m.advance()
 	}
-	if msg.status != nil && msg.status.runID == m.activeRun() {
+	if msg.status != nil && msg.status.runID == m.followedRun() {
 		switch {
 		case msg.status.err != nil:
 			m.notice = msg.status.err.Error()
 		case driver.TaskTerminal(msg.status.state).Valid():
-			m.finishRun(msg.status.state, "")
+			m.finishRun(msg.status.runID, msg.status.state, "")
 		default:
 			m.notice = fmt.Sprintf("Core 返回未知轮次状态 %q", msg.status.state)
 		}
@@ -197,7 +204,7 @@ func (m *coreModel) applyStream(msg coreStreamMsg) tea.Cmd {
 		m.applyTreeAtHead()
 	}
 	m.refresh(false)
-	msg.stream.applied <- m.activeRun()
+	msg.stream.applied <- m.followedRun()
 	return tea.Batch(msg.stream.next(), m.checkTree())
 }
 
@@ -240,30 +247,56 @@ func (m *coreModel) projectEvent(event localipc.TreeEvent) (bool, error) {
 		return false, fmt.Errorf("tui: invalid %s event: %w", event.Type, err)
 	}
 	if event.Type == "run.started" {
-		if m.target.RunID != "" && row.RunID != m.target.RunID {
-			return false, nil
-		}
 		if !coreID.MatchString(row.RunID) || row.Selection.Driver == "" {
 			return false, errors.New("tui: run.started has no valid run identity or selection")
 		}
+		m.binding = coreRootBinding{runID: row.RunID, selection: row.Selection, running: true}
+		if row.Handoff != nil {
+			m.binding.selection = row.Handoff.Source.Selection
+			m.binding.handoffTarget = row.Selection
+		}
+		if m.target.RunID != "" && row.RunID != m.target.RunID {
+			return false, nil
+		}
 		root := localipc.RootViewSnapshot{
-			TreeID: event.TreeID, RunID: row.RunID, StartSeq: event.Seq, HeadSeq: event.Seq, State: "running", Selection: row.Selection,
+			TreeID: event.TreeID, RunID: row.RunID, StartSeq: event.Seq, HeadSeq: event.Seq, State: "running", Selection: m.binding.selection,
 			TreeState: []localipc.TreeNode{{TaskID: event.TreeID, State: "queued"}},
 		}
 		// An exact status may already have confirmed the replayed run's outcome.
 		if m.root.TreeID == root.TreeID && m.root.RunID == root.RunID && driver.TaskTerminal(m.root.State).Valid() {
 			root.State = m.root.State
 			root.TreeState[0].State = m.root.State
+			m.binding.running = false
+		}
+		if row.Handoff != nil {
+			root.HandoffState = localipc.HandoffUnconfirmed
+			if root.State == "running" {
+				root.HandoffState = localipc.HandoffPending
+			}
 		}
 		m.replaceRoot(root)
 		m.notice = ""
-		if row.Handoff != nil {
-			m.handoff = row.Selection
-			m.root.Selection = row.Handoff.Source.Selection
-			m.root.HandoffState = localipc.HandoffUnconfirmed
-			if root.State == "running" {
-				m.root.HandoffState = localipc.HandoffPending
-			}
+		return false, nil
+	}
+	if event.Type == "handoff.applied" && row.RunID == m.binding.runID {
+		if m.binding.handoffTarget.Driver == "" {
+			// The first screen can seed a pending handoff with only the source binding.
+			return true, nil
+		}
+		m.binding.selection = m.binding.handoffTarget
+		if row.RunID == m.root.RunID {
+			m.root.Selection = m.binding.selection
+			m.root.HandoffState = localipc.HandoffApplied
+		}
+		return false, nil
+	}
+	if event.Type == "run.finished" && (row.RunID == m.binding.runID || row.RunID == m.root.RunID) {
+		if !driver.TaskTerminal(row.State).Valid() {
+			return false, fmt.Errorf("tui: invalid run.finished state %q", row.State)
+		}
+		m.finishRun(row.RunID, row.State, row.Error)
+		if row.RunID == m.root.RunID {
+			m.treeSync.treeSeq = event.Seq
 		}
 		return false, nil
 	}
@@ -274,19 +307,6 @@ func (m *coreModel) projectEvent(event localipc.TreeEvent) (bool, error) {
 	switch event.Type {
 	case "driver.event":
 		m.projectDriverEvent(event.Seq, row)
-		return false, nil
-	case "run.finished":
-		if !driver.TaskTerminal(row.State).Valid() {
-			return false, fmt.Errorf("tui: invalid run.finished state %q", row.State)
-		}
-		m.finishRun(row.State, row.Error)
-	case "handoff.applied":
-		if m.handoff.Driver == "" {
-			// The first screen can seed a pending handoff with only the source binding.
-			return true, nil
-		}
-		m.root.Selection = m.handoff
-		m.root.HandoffState = localipc.HandoffApplied
 		return false, nil
 	case "task.admitted":
 		if err := m.admitTask(event.Seq, row); err != nil {
@@ -351,7 +371,13 @@ func (m *coreModel) projectDriverEvent(seq int64, row coreEventData) {
 	m.treeSync.needed = m.treeSync.needed || checkTree
 }
 
-func (m *coreModel) finishRun(state, detail string) {
+func (m *coreModel) finishRun(runID, state, detail string) {
+	if runID == m.binding.runID {
+		m.binding.running = false
+	}
+	if runID != m.root.RunID {
+		return
+	}
 	if m.root.State == "running" {
 		m.root.State = state
 		m.replacePending(nil)

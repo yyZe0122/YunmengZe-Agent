@@ -168,6 +168,26 @@ func (s *Snapshot) TaskModel(parentModel, role string) string {
 	return parentModel
 }
 
+// ProviderInstance identifies a declared provider without its configuration.
+type ProviderInstance struct {
+	ID     string
+	Driver string
+}
+
+// ProviderInstances returns the declared instances in ID order.
+func (s *Snapshot) ProviderInstances() []ProviderInstance {
+	instances := make([]ProviderInstance, 0, len(s.file.Provider))
+	for id, provider := range s.file.Provider {
+		driverID := provider.Driver
+		if driverID == "" {
+			driverID = driver.NativeID
+		}
+		instances = append(instances, ProviderInstance{ID: id, Driver: driverID})
+	}
+	slices.SortFunc(instances, func(a, b ProviderInstance) int { return strings.Compare(a.ID, b.ID) })
+	return instances
+}
+
 // ModelDriver selects the backend declared for a full model reference.
 func (s *Snapshot) ModelDriver(ref string) (string, error) {
 	provider, _, ok := driver.SplitModelRef(ref)

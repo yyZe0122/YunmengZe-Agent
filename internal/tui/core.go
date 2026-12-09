@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 
 	"charm.land/bubbles/v2/key"
 	"charm.land/bubbles/v2/textarea"
@@ -29,6 +30,7 @@ type CoreTarget struct {
 type CoreConfig struct {
 	Client     *coreclient.Client
 	Workspace  string
+	ConfigDir  string // optional, read when looking up local model candidates
 	Persistent bool
 	Target     CoreTarget
 	Redial     coreclient.Redial
@@ -96,6 +98,13 @@ type coreRunView struct {
 	localipc.RunParams
 }
 
+// The latest run and effective binding can advance independently of a pinned view.
+type coreRootBinding struct {
+	runID                    string
+	selection, handoffTarget localipc.HandoffSelection
+	running                  bool
+}
+
 type coreModel struct {
 	ctx    context.Context
 	stop   context.CancelFunc
@@ -106,24 +115,27 @@ type coreModel struct {
 	stream *coreStream
 	phase  corePhase
 
-	gen        uint64
-	target     CoreTarget
-	root       localipc.RootViewSnapshot
-	drafts     map[string]string
-	unresolved map[string]string
-	draftKey   string
-	confirm    coreRunView
-	cancelSent bool
-	partial    bool
-	truncated  bool
-	handoff    localipc.HandoffSelection
-	notice     string
-	panel      string
-	panelMode  corePanelMode
-	sessions   *coreSessionPicker
-	tasks      coreTaskTree
-	treeSync   coreTreeSync
-	output     coreOutput
+	gen         uint64
+	blankGen    uint64
+	target      CoreTarget
+	root        localipc.RootViewSnapshot
+	binding     coreRootBinding
+	drafts      map[string]string
+	selections  map[string]coreTurnSelection
+	unresolved  map[string]string
+	draftKey    string
+	confirm     coreRunView
+	cancelSent  bool
+	partial     bool
+	truncated   bool
+	notice      string
+	panel       string
+	panelMode   corePanelMode
+	sessions    *coreSessionPicker
+	modelPicker *coreModelPicker
+	tasks       coreTaskTree
+	treeSync    coreTreeSync
+	output      coreOutput
 
 	interactions coreInteractionQueue
 
@@ -145,7 +157,7 @@ func newCoreModel(ctx context.Context, cfg CoreConfig) *coreModel {
 	input.Focus()
 	return &coreModel{
 		ctx: ctx, stop: stop, cfg: cfg, client: cfg.Client,
-		drafts: make(map[string]string), unresolved: make(map[string]string),
+		drafts: make(map[string]string), selections: make(map[string]coreTurnSelection), unresolved: make(map[string]string),
 		input: input, viewport: viewport.New(viewport.WithWidth(80)), width: 80, height: 24,
 	}
 }
@@ -184,8 +196,11 @@ func (m *coreModel) enterView(target CoreTarget) tea.Cmd {
 }
 
 func (m *coreModel) resetView(target CoreTarget) {
-	m.stopSessions()
+	m.setPanel(coreNoPanel)
 	m.gen++
+	if target.TreeID == "" && !target.Continue {
+		m.blankGen = m.gen
+	}
 	m.detach()
 	if m.work != nil && m.work.stop != nil {
 		m.work.stop()
@@ -193,9 +208,10 @@ func (m *coreModel) resetView(target CoreTarget) {
 	m.stopResume()
 	m.target = target
 	m.interactions = coreInteractionQueue{}
+	m.binding = coreRootBinding{}
 	m.replaceRoot(localipc.RootViewSnapshot{})
-	m.confirm, m.cancelSent = coreRunView{}, false
-	m.notice, m.panel, m.panelMode, m.partial, m.truncated = "", "", coreNoPanel, false, false
+	m.cancelSent = false
+	m.notice, m.partial, m.truncated = "", false, false
 	m.switchDraft(target.TreeID)
 	if notice := m.unresolved[m.draftKey]; notice != "" {
 		m.notice = notice
@@ -221,12 +237,24 @@ func (m *coreModel) switchDraft(treeID string) {
 	}
 }
 
+func (m *coreModel) moveBlankDraft(treeID string) {
+	if draft := m.drafts[""]; draft != "" && m.drafts[treeID] == "" {
+		m.drafts[treeID] = draft
+	}
+	delete(m.drafts, "")
+	m.moveBlankSelection(treeID)
+	if m.draftKey == treeID {
+		m.switchDraft(treeID)
+		m.refresh(false)
+	}
+}
+
 func (m *coreModel) turnView() coreRunView {
 	return coreRunView{m.gen, localipc.RunParams{TreeID: m.root.TreeID, RunID: m.root.RunID}}
 }
 
 func (m *coreModel) busy() bool {
-	return m.root.State == "running" || m.work != nil && m.work.gen == m.gen && m.work.kind == coreStart
+	return m.root.State == "running" || m.binding.running || m.work != nil && m.work.gen == m.gen && m.work.kind == coreStart
 }
 
 func (m *coreModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -264,6 +292,12 @@ func (m *coreModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				card.notice = ""
 				m.refresh(false)
 			}
+		} else if p := m.modelPicker; p != nil {
+			if p.editor != nil {
+				p.editor.insert(msg.Content)
+				p.notice = ""
+				m.refresh(false)
+			}
 		} else if !m.hasPanel() {
 			m.input, cmd = m.input.Update(msg)
 		}
@@ -285,6 +319,13 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 	switch pressed {
 	case "ctrl+c":
 		return tea.Quit
+	case "ctrl+l":
+		if m.modelPicker != nil {
+			m.closePanel()
+		} else {
+			m.openModelPicker()
+		}
+		return nil
 	case "ctrl+s":
 		if m.sessions != nil {
 			m.closePanel()
@@ -316,6 +357,10 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 	if m.sessions != nil {
 		return m.sessionsKey(pressed)
 	}
+	if m.modelPicker != nil {
+		m.modelPickerKey(msg)
+		return nil
+	}
 	switch m.panelMode {
 	case coreInteractionPanel:
 		return m.interactionKey(msg)
@@ -337,6 +382,9 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 		return nil
 	}
 	switch pressed {
+	case "tab":
+		m.toggleMode()
+		return nil
 	case "enter":
 		input := m.input.Value()
 		command := strings.TrimSpace(input)
@@ -355,8 +403,16 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 				m.refresh(true)
 				return nil
 			default:
-				if args := strings.Fields(command); args[0] == "/sessions" || args[0] == "/resume" {
+				args := strings.Fields(command)
+				switch args[0] {
+				case "/sessions", "/resume":
 					return m.resumeCommand(args)
+				case "/model":
+					m.modelCommand(strings.TrimLeftFunc(input, unicode.IsSpace)[len(args[0]):])
+					return nil
+				case "/mode":
+					m.modeCommand(args[1:])
+					return nil
 				}
 			}
 		}
@@ -391,9 +447,9 @@ func (m *coreModel) readyToWrite() bool {
 }
 
 func (m *coreModel) advance() tea.Cmd {
-	// A new view can follow the existing transport while an old answer is in flight.
+	// A new view can follow the existing transport while an old write is in flight.
 	// Connect or rebuild only after the write has handed back its connection.
-	if m.work != nil && !(m.work.kind == coreAnswer && m.work.gen != m.gen && m.phase == coreReady) {
+	if m.work != nil && !(m.work.allowsResume() && m.work.gen != m.gen && m.phase == coreReady) {
 		return nil
 	}
 	switch m.phase {
@@ -410,13 +466,32 @@ func (m *coreModel) advance() tea.Cmd {
 
 func (m *coreModel) startTurn(input string) tea.Cmd {
 	c := m.client
+	selection := m.selections[m.draftKey]
+	if selection != (coreTurnSelection{}) && !slices.Contains(c.Negotiated().Capabilities, localipc.TurnSelection) {
+		m.selectionNotice("unsupported_command · Core 未启用 turn_selection")
+		return nil
+	}
+	if selection.needsHandoff(m.binding.selection) {
+		m.selectionNotice("需交接确认")
+		return nil
+	}
 	params := localipc.StartTurnParams{Workspace: m.cfg.Workspace, Input: input}
 	if m.root.TreeID != "" {
 		params.SessionID = new(m.root.TreeID)
 	}
+	if target := selection.model; target != nil {
+		params.Model = new(target.ref)
+		if target.explicitDriver || target.driverID != "" && target.driverID != m.currentDriver() {
+			params.Driver = new(target.driverID)
+		}
+	}
+	if selection.mode != nil {
+		params.Mode = new(string(*selection.mode))
+	}
 	m.input.Reset()
 	m.notice = ""
-	cmd := m.begin(&coreWork{kind: coreStart, input: input, draftKey: m.draftKey, prevRun: m.root.RunID}, func(ctx context.Context) coreWorkResult {
+	work := &coreWork{kind: coreStart, input: input, draftKey: m.draftKey, selection: selection, prevRun: m.root.RunID}
+	cmd := m.begin(work, func(ctx context.Context) coreWorkResult {
 		started, next, err := c.StartTurn(ctx, params)
 		if err == nil && (!coreID.MatchString(started.RunID) || params.SessionID != nil && *params.SessionID != started.TreeID) {
 			err = localipc.Error{Code: "run_unresolved", Detail: "Core returned an invalid start_turn identity"}
@@ -444,6 +519,7 @@ func (m *coreModel) acceptStart(started localipc.StartTurnResult, prevRun string
 	if m.draftKey == "" {
 		// The editor already holds anything typed while the new tree was starting.
 		delete(m.drafts, "")
+		m.moveBlankSelection(started.TreeID)
 		m.draftKey = started.TreeID
 	}
 	if m.root.TreeID == started.TreeID && m.root.RunID != "" && m.root.RunID != prevRun {
@@ -492,5 +568,4 @@ func (m *coreModel) replaceRoot(root localipc.RootViewSnapshot) {
 	m.root = root
 	m.replacePending(root.Pending)
 	m.resetOutput()
-	m.handoff = localipc.HandoffSelection{}
 }
