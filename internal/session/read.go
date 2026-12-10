@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 )
 
 func (l *sessionLog) findMessage(ctx context.Context, end, last, id int64) (int64, int64, error) {
@@ -69,38 +68,4 @@ func (l *sessionLog) records(ctx context.Context, meta metadata, after int64) ([
 		return nil, l.corrupt(l.end, fmt.Errorf("last message_id %d, want %d", last, meta.LastMessageID))
 	}
 	return records, nil
-}
-
-func (l *sessionLog) pageBefore(ctx context.Context, last, before int64, limit int) ([]Record, int64, bool, error) {
-	end := l.end
-	expected := last
-	switch {
-	case before > end:
-		return nil, 0, false, fmt.Errorf("invalid page offset %d for session %q", before, l.id)
-	case before > 0 && before < end:
-		event, _, err := l.eventAt(before, end)
-		if err != nil {
-			return nil, 0, false, err
-		}
-		end, expected = before, -1
-		if event.Message != nil {
-			expected = event.Message.ID - 1
-		}
-	}
-	var records []Record
-	var next int64
-	err := l.reverseMessages(ctx, end, expected, 0, func(record Record, offset, _ int64) bool {
-		records = append(records, record)
-		next = offset
-		return len(records) < limit
-	})
-	if err != nil {
-		return nil, 0, false, err
-	}
-	slices.Reverse(records)
-	hasMore := len(records) > 0 && records[0].ID > 1
-	if !hasMore {
-		next = 0
-	}
-	return records, next, hasMore, nil
 }

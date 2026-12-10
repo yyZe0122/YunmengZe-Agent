@@ -749,7 +749,8 @@ func TestWorktreeEphemeralAndUnhostedNativeRejectAtTheTool(t *testing.T) {
 				}
 			})
 			writeTaskTreeConfig(t, config, server.URL, schedulerChat(1, 3, 8, 32))
-			engine, err := agent.Open(t.Context(), config, repo, agent.OpenOptions{Ephemeral: ephemeral})
+			sessionDir := filepath.Join(config, "native-sessions")
+			engine, err := agent.Open(t.Context(), config, repo, agent.OpenOptions{Ephemeral: ephemeral, SessionDir: sessionDir})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -776,8 +777,11 @@ func TestWorktreeEphemeralAndUnhostedNativeRejectAtTheTool(t *testing.T) {
 			if _, err := os.Stat(filepath.Join(config, "platform")); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("unhosted run created platform files: %v", err)
 			}
+			if _, err := os.Stat(filepath.Join(config, "sessions")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("unhosted run touched the legacy sessions directory: %v", err)
+			}
 			if ephemeral {
-				if _, err := os.Stat(filepath.Join(config, "sessions")); !errors.Is(err, os.ErrNotExist) {
+				if _, err := os.Stat(sessionDir); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("ephemeral run created session files: %v", err)
 				}
 			}

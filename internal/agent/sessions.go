@@ -6,10 +6,6 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/session"
 )
 
-func (e *Engine) ListSessions(ctx context.Context, workspace string) ([]session.Session, error) {
-	return e.store.List(ctx, workspace)
-}
-
 func (e *Engine) GetSession(ctx context.Context, id string) (session.Session, error) {
 	return e.store.Get(ctx, id)
 }

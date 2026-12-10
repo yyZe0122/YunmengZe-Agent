@@ -65,8 +65,6 @@ const usage = `starscode — local coding agent
   starscode run [--driver native|codex|claude|acp] [--model provider/model] [--mode agent|plan] [--session T|--continue|--ephemeral] [--json] "objective"
   starscode attach [--json] T R
   starscode cancel T R
-  starscode sessions
-  starscode sessions check
   starscode models [refresh]
   starscode config validate
   starscode paths
@@ -85,8 +83,12 @@ func splitCommand(args []string) (string, []string) {
 
 func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 	command, args := splitCommand(args)
-	if command == "core" {
+	switch command {
+	case "core":
 		return runCore(ctx, args)
+	case "help", "version", "tui", "run", "attach", "cancel", "paths", "config", "models":
+	default:
+		return fmt.Errorf("unknown command %q; use starscode help", command)
 	}
 	if command == "help" || len(args) > 0 && (args[0] == "--help" || args[0] == "-h") {
 		_, err := fmt.Fprint(out, usage)
@@ -112,7 +114,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 	}
 	switch command {
 	case "paths":
-		return json.NewEncoder(out).Encode(map[string]string{"config": dir, "sessions": filepath.Join(dir, "sessions"), "workspace": cwd})
+		return json.NewEncoder(out).Encode(map[string]string{"config": dir, "sessions": filepath.Join(dir, "platform", "v2", "trees"), "workspace": cwd})
 	case "config":
 		if len(args) != 1 || args[0] != "validate" {
 			return errors.New("usage: starscode config validate")
@@ -128,7 +130,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 			}
 		}
 		return nil
-	case "models":
+	default: // models
 		if len(args) > 1 || len(args) == 1 && args[0] != "refresh" {
 			return errors.New("usage: starscode models [refresh]")
 		}
@@ -142,35 +144,6 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 			return err
 		}
 		return json.NewEncoder(out).Encode(items)
-	case "sessions", "db":
-		if command == "db" {
-			if len(args) != 1 || args[0] != "check" {
-				return errors.New("usage: starscode db check")
-			}
-			fmt.Fprintln(errOut, `warning: "starscode db check" is deprecated; use "starscode sessions check"`)
-		}
-		if len(args) > 1 || len(args) == 1 && args[0] != "check" {
-			return errors.New("usage: starscode sessions [check]")
-		}
-		store, err := session.Open(filepath.Join(dir, "sessions"))
-		if err != nil {
-			return err
-		}
-		defer store.Close()
-		if len(args) == 1 {
-			if err = store.Check(ctx); err != nil {
-				return err
-			}
-			_, err := fmt.Fprintln(out, "sessions OK")
-			return err
-		}
-		items, err := store.List(ctx, cwd)
-		if err != nil {
-			return err
-		}
-		return json.NewEncoder(out).Encode(items)
-	default:
-		return fmt.Errorf("unknown command %q; use starscode help", command)
 	}
 }
 

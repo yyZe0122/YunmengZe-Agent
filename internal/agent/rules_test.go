@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -137,7 +138,7 @@ func TestRunExplicitEmptyRulesDoNotReadDisk(t *testing.T) {
 
 func TestRunInvalidLeafRulesStopBeforeSessionAndDispatch(t *testing.T) {
 	var parentRequests, childRequests int
-	e, s := newMemoryTestEngine(t, runBinding(runTestProvider{stream: func(_ context.Context, req providerapi.CompletionRequest, h providerapi.StreamHandler) error {
+	e, s := newTestEngine(t, runBinding(runTestProvider{stream: func(_ context.Context, req providerapi.CompletionRequest, h providerapi.StreamHandler) error {
 		parentRequests++
 		if parentRequests == 1 {
 			return respond(h, "", providerapi.ToolCall{ID: "leaf", Name: "task", Arguments: `{"prompt":"inspect"}`})
@@ -163,7 +164,7 @@ func TestRunInvalidLeafRulesStopBeforeSessionAndDispatch(t *testing.T) {
 	}}); err != nil || got != "ok" {
 		t.Fatalf("parent run = %q, %v", got, err)
 	}
-	sessions, err := e.store.List(t.Context(), s.Workspace)
+	sessions, err := os.ReadDir(filepath.Join(e.ConfigDir, "sessions"))
 	if err != nil || len(sessions) != 1 || parentRequests != 2 || childRequests != 0 || starts != 0 {
 		t.Fatalf("rules rejection escaped leaf admission: %v, sessions %d, requests %d/%d, starts %d", err, len(sessions), parentRequests, childRequests, starts)
 	}

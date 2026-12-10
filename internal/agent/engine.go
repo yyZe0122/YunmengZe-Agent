@@ -1,4 +1,4 @@
-// Package agent composes the local coding loop. CLI and TUI call Engine directly.
+// Package agent composes the local coding loop for the Native driver.
 package agent
 
 import (
@@ -92,6 +92,9 @@ func (o RunOptions) emit(e Event) {
 }
 
 func Open(ctx context.Context, configDir, workspace string, options OpenOptions) (*Engine, error) {
+	if !options.Ephemeral && options.SessionDir == "" {
+		return nil, errors.New("persistent engine requires SessionDir")
+	}
 	dir, err := absoluteEnginePath(configDir)
 	if err != nil {
 		return nil, err
@@ -129,11 +132,7 @@ func Open(ctx context.Context, configDir, workspace string, options OpenOptions)
 		e.ephemeral = true
 		e.store = session.NewMemory()
 	} else {
-		sessionDir := options.SessionDir
-		if sessionDir == "" {
-			sessionDir = filepath.Join(dir, "sessions")
-		}
-		e.store, err = session.Open(sessionDir)
+		e.store, err = session.Open(options.SessionDir)
 		if err != nil {
 			return nil, err
 		}

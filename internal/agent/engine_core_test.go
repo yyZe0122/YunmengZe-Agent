@@ -16,6 +16,17 @@ import (
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
+func TestOpenPersistentRequiresSessionDirBeforePreparingConfig(t *testing.T) {
+	config := filepath.Join(t.TempDir(), "uninitialized")
+	engine, err := Open(t.Context(), config, t.TempDir(), OpenOptions{})
+	if engine != nil || err == nil || err.Error() != "persistent engine requires SessionDir" {
+		t.Fatalf("Open without SessionDir = %v, %v", engine, err)
+	}
+	if _, err := os.Stat(config); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Open prepared configuration without SessionDir: %v", err)
+	}
+}
+
 func TestOpenWithCoreSnapshotAndPrivateSessions(t *testing.T) {
 	snapshotDir := t.TempDir()
 	const config = `{"model":"test/model","provider":{"test":{"protocol":"openai-chat",

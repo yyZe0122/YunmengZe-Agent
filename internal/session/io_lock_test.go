@@ -260,8 +260,8 @@ func TestFileStoreCommittedAppendSkipsMetaAfterDeadline(t *testing.T) {
 			got.Mode != item.Mode || got.Model != item.Model || got.Workspace != item.Workspace {
 			t.Fatalf("rebuilt session metadata = %+v, %v", got, err)
 		}
-		if err := reader.Check(t.Context()); err != nil {
-			t.Fatal(err)
+		if !bytes.Equal(before, readTestFile(t, metaPath)) {
+			t.Fatal("reading committed records rewrote the stale cache")
 		}
 	})
 }

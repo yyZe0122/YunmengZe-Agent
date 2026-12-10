@@ -139,10 +139,6 @@ func TestStoreSessionLifecycle(t *testing.T) {
 		if native.Summary != "native summary" || !reflect.DeepEqual(native.SummaryReplay, replay) || native.SummaryThrough != 1 || native.UpdatedAt != got.UpdatedAt {
 			t.Fatalf("native summary = %+v", native)
 		}
-		listed, err := store.List(ctx, a.Workspace)
-		if err != nil || len(listed) != 1 || !reflect.DeepEqual(listed[0], native) {
-			t.Fatalf("workspace list = %+v, %v", listed, err)
-		}
 		if err := store.SetSummaryWithLease(ctx, a.ID, token, "summary", 2, nil); err != nil {
 			t.Fatal(err)
 		}
@@ -157,18 +153,16 @@ func TestStoreSessionLifecycle(t *testing.T) {
 		if id := appendTestRecord(t, store, b.ID, otherToken, providerapi.Message{Role: providerapi.RoleUser, Content: "other"}, providerapi.Usage{}); id != 1 {
 			t.Fatalf("message ID in another session = %d", id)
 		}
-		b.UpdatedAt = getTestSession(t, store, b.ID).UpdatedAt
-		aUpdated, _ := time.Parse(time.RFC3339Nano, got.UpdatedAt)
-		bUpdated, _ := time.Parse(time.RFC3339Nano, b.UpdatedAt)
-		want := []Session{b, got}
-		if aUpdated.After(bUpdated) || aUpdated.Equal(bUpdated) && a.ID < b.ID {
-			want[0], want[1] = want[1], want[0]
+		records, err = store.Records(ctx, b.ID, 0)
+		if err != nil || len(records) != 1 || records[0].ID != 1 || records[0].Message.Content != "other" {
+			t.Fatalf("Records in another session = %+v, %v", records, err)
 		}
-		if items, err := store.List(ctx, ""); err != nil || !reflect.DeepEqual(items, want) {
-			t.Fatalf("all workspace list = %+v, %v", items, err)
+		b.UpdatedAt = records[0].CreatedAt
+		if other := getTestSession(t, store, b.ID); other != b {
+			t.Fatalf("other session = %+v, want %+v", other, b)
 		}
-		if err := store.Check(ctx); err != nil {
-			t.Fatal(err)
+		if original := getTestSession(t, store, a.ID); original != got {
+			t.Fatalf("appending to another session changed the original: %+v", original)
 		}
 	})
 }
@@ -218,20 +212,21 @@ func TestStoreTurnToken(t *testing.T) {
 	})
 }
 
-func TestStorePendingTailAndReversePages(t *testing.T) {
+func TestStorePendingTailAndSummaryAnchor(t *testing.T) {
 	bothStores(t, func(t *testing.T, store *Store) {
 		ctx := t.Context()
 		item := createTestSession(t, store, Session{Workspace: "workspace"})
 		token := acquireTestTurn(t, store, item.ID)
 		calls := []providerapi.ToolCall{{ID: "a", Name: "same"}, {ID: "b", Name: "same"}, {ID: "c", Name: "last"}}
 		large := strings.Repeat("large tool result ", 8400)
-		for _, message := range []providerapi.Message{
+		messages := []providerapi.Message{
 			{Role: providerapi.RoleAssistant, ToolCalls: calls[:1]},
 			{Role: providerapi.RoleTool, ToolCallID: "a", Content: "old result"},
 			{Role: providerapi.RoleUser, Content: "new request"},
 			{Role: providerapi.RoleAssistant, ToolCalls: calls},
 			{Role: providerapi.RoleTool, ToolCallID: "b", Content: large},
-		} {
+		}
+		for _, message := range messages {
 			appendTestRecord(t, store, item.ID, token, message, providerapi.Usage{})
 		}
 		if err := store.SetSummaryWithLease(ctx, item.ID, token, "archived", 2, nil); err != nil {
@@ -248,24 +243,14 @@ func TestStorePendingTailAndReversePages(t *testing.T) {
 		if err != nil || len(afterAnchor) != 3 || afterAnchor[0].ID != 3 || afterAnchor[2].Message.Content != large {
 			t.Fatalf("Records after summary anchor got %d: %v", len(afterAnchor), err)
 		}
-		var cursor int64
-		for _, want := range [][]int64{{4, 5}, {2, 3}, {1}} {
-			page, next, more, err := store.PageBefore(ctx, item.ID, cursor, 2)
-			var ids []int64
-			for _, record := range page {
-				ids = append(ids, record.ID)
-				if record.ID == 5 && record.Message.Content != large {
-					t.Fatalf("large result changed: got %d bytes, want %d", len(record.Message.Content), len(large))
-				}
-			}
-			wantMore := want[0] > 1
-			if err != nil || !reflect.DeepEqual(ids, want) || more != wantMore || (next > 0) != wantMore {
-				t.Fatalf("page at %d = %v, %d, %t, %v", cursor, ids, next, more, err)
-			}
-			cursor = next
+		records, err := store.Records(ctx, item.ID, 0)
+		if err != nil || len(records) != len(messages) {
+			t.Fatalf("Records got %d messages, want %d: %v", len(records), len(messages), err)
 		}
-		if _, _, _, err := store.PageBefore(ctx, item.ID, 1<<60, 1); err == nil {
-			t.Fatal("out-of-range page cursor accepted")
+		for i, record := range records {
+			if record.ID != int64(i+1) || !reflect.DeepEqual(record.Message, messages[i]) {
+				t.Fatalf("record %d has ID %d and unexpected message", i+1, record.ID)
+			}
 		}
 		appendTestRecord(t, store, item.ID, token, providerapi.Message{Role: providerapi.RoleUser, Content: "next"}, providerapi.Usage{})
 		if pending, err := store.PendingTailToolCalls(ctx, item.ID, 2); err != nil || len(pending) > 0 {
@@ -290,9 +275,9 @@ func TestMemoryStoreOwnsMessageAndReplayData(t *testing.T) {
 	}
 	message.ToolCalls[0].ID = "changed"
 	replay.Data[0] = '{'
-	first, _, _, err := store.PageBefore(t.Context(), item.ID, 0, 1)
+	first, err := store.Records(t.Context(), item.ID, 0)
 	if err != nil || len(first) != 1 || first[0].ID != 1 || first[0].Message.ToolCalls[0].ID != "original" {
-		t.Fatalf("page aliases input: %+v, %v", first, err)
+		t.Fatalf("Records aliases input: %+v, %v", first, err)
 	}
 	first[0].Message.ToolCalls[0].ID = "also changed"
 	first[0].Message.Replay.Data[0] = '{'
@@ -308,11 +293,12 @@ func TestMemoryStoreOwnsMessageAndReplayData(t *testing.T) {
 func TestStoreRejectsInvalidEventPayload(t *testing.T) {
 	bothStores(t, func(t *testing.T, store *Store) {
 		ctx := t.Context()
-		if _, err := store.Create(ctx, Session{Workspace: "workspace", Title: "\xff"}); err == nil || !strings.Contains(err.Error(), "invalid UTF-8") {
+		rejected, err := store.Create(ctx, Session{Workspace: "workspace", Title: "\xff"})
+		if err == nil || !strings.Contains(err.Error(), "invalid UTF-8") {
 			t.Fatalf("Create with invalid title = %v", err)
 		}
-		if items, err := store.List(ctx, ""); err != nil || len(items) != 0 {
-			t.Fatalf("List after invalid create = %+v, %v", items, err)
+		if got, err := store.Get(ctx, rejected.ID); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("Get after invalid create = %+v, %v", got, err)
 		}
 		item := createTestSession(t, store, Session{Workspace: "workspace"})
 		token := acquireTestTurn(t, store, item.ID)
@@ -349,9 +335,6 @@ func TestStoreRejectsInvalidEventPayload(t *testing.T) {
 		if records, err := store.Records(ctx, item.ID, 0); err != nil || len(records) != 2 || records[0].Message.Content != "prior" || records[1].Message.Content != "next" {
 			t.Fatalf("Records after rejected writes = %+v, %v", records, err)
 		}
-		if err := store.Check(ctx); err != nil {
-			t.Fatal(err)
-		}
 	})
 }
 
@@ -364,15 +347,15 @@ func TestFileStoreCreatesNestedSessionsDir(t *testing.T) {
 	}
 }
 
-func TestFileStoreCheckAbsentAndHashedID(t *testing.T) {
+func TestFileStoreReadOnlyLookupAndHashedID(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "absent", "sessions")
 	store := openTestStore(t, dir)
 	ctx := t.Context()
-	if err := store.Check(ctx); err != nil {
-		t.Fatal(err)
+	if _, err := store.Get(ctx, "missing"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Get absent session = %v", err)
 	}
-	if listed, err := store.List(ctx, ""); err != nil || len(listed) != 0 {
-		t.Fatalf("List absent = %+v, %v", listed, err)
+	if _, err := store.Records(ctx, "missing", 0); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Records absent session = %v", err)
 	}
 	if _, err := os.Stat(filepath.Dir(dir)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("read commands created storage: %v", err)
@@ -399,11 +382,11 @@ func TestFileStoreCheckAbsentAndHashedID(t *testing.T) {
 	if err := os.Remove(ioPath); err != nil {
 		t.Fatal(err)
 	}
-	if err := reopened.Check(ctx); err != nil {
-		t.Fatal(err)
+	if records, err := reopened.Records(ctx, id, 0); err != nil || len(records) != 0 {
+		t.Fatalf("Records with missing io.lock = %+v, %v", records, err)
 	}
 	if _, err := os.Stat(ioPath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("Check created io.lock: %v", err)
+		t.Fatalf("Records created io.lock: %v", err)
 	}
 	token := acquireTestTurn(t, reopened, id)
 	appendTestRecord(t, reopened, id, token, providerapi.Message{}, providerapi.Usage{})
@@ -511,12 +494,11 @@ func TestFileStoreIgnoresThenTruncatesPartialTail(t *testing.T) {
 	if _, err := store.Get(ctx, item.ID); err != nil {
 		t.Fatal(err)
 	}
-	if records, _, more, err := store.PageBefore(ctx, item.ID, 0, 2); err != nil || len(records) > 0 || more {
-		t.Fatalf("page over partial tail = %+v, %t, %v", records, more, err)
+	if records, err := store.Records(ctx, item.ID, 0); err != nil || len(records) != 0 {
+		t.Fatalf("Records over partial tail = %+v, %v", records, err)
 	}
-	assertDamage(t, store.Check(ctx), item.ID, int64(len(committed)), "unterminated event")
 	if got := readTestFile(t, path); !bytes.Equal(got, append(bytes.Clone(committed), torn...)) {
-		t.Fatal("read or Check modified a partial tail")
+		t.Fatal("reading modified a partial tail")
 	}
 	token := acquireTestTurn(t, store, item.ID)
 	if got := readTestFile(t, path); !bytes.Equal(got, committed) {
@@ -525,8 +507,8 @@ func TestFileStoreIgnoresThenTruncatesPartialTail(t *testing.T) {
 	if id := appendTestRecord(t, store, item.ID, token, providerapi.Message{Role: providerapi.RoleUser, Content: "first"}, providerapi.Usage{}); id != 1 {
 		t.Fatalf("first valid message ID = %d", id)
 	}
-	if err := store.Check(ctx); err != nil {
-		t.Fatal(err)
+	if records, err := store.Records(ctx, item.ID, 0); err != nil || len(records) != 1 || records[0].ID != 1 || records[0].Message.Content != "first" {
+		t.Fatalf("Records after partial tail repair = %+v, %v", records, err)
 	}
 }
 
@@ -563,7 +545,8 @@ func TestFileStoreReportsCorruptCompleteEvents(t *testing.T) {
 			appendTestBytes(t, path, line)
 			_, err := store.Get(ctx, item.ID)
 			assertDamage(t, err, item.ID, offset, test.reason)
-			assertDamage(t, store.Check(ctx), item.ID, offset, test.reason)
+			_, err = store.Records(ctx, item.ID, 0)
+			assertDamage(t, err, item.ID, offset, test.reason)
 			_, err = store.AppendWithLease(ctx, item.ID, token, providerapi.Message{}, providerapi.Usage{})
 			assertDamage(t, err, item.ID, offset, test.reason)
 			if !bytes.Equal(readTestFile(t, path)[offset:], line) {
@@ -595,12 +578,11 @@ func TestFileStoreReplaysMissingAndStaleCache(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		raw  []byte
-		bad  bool
 	}{
-		{"stale", old, false},
-		{"missing", nil, false},
-		{"invalid JSON", []byte("{"), true},
-		{"altered fields", bytes.Replace(bytes.Clone(published), []byte(`"workspace":"workspace"`), []byte(`"workspace":"altered"`), 1), true},
+		{"stale", old},
+		{"missing", nil},
+		{"invalid JSON", []byte("{")},
+		{"altered fields", bytes.Replace(bytes.Clone(published), []byte(`"workspace":"workspace"`), []byte(`"workspace":"altered"`), 1)},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			if test.raw != nil {
@@ -610,16 +592,12 @@ func TestFileStoreReplaysMissingAndStaleCache(t *testing.T) {
 			} else if err := os.Remove(path); err != nil {
 				t.Fatal(err)
 			}
-			checkErr := store.Check(ctx)
-			if (checkErr != nil) != test.bad {
-				t.Fatalf("Check with %s cache = %v", test.name, checkErr)
-			}
 			got := getTestSession(t, store, item.ID)
 			if got.SummaryThrough != 2 || got.Title != "old message" || got.Summary != "text kept only in events" ||
 				got.Workspace != "workspace" || !reflect.DeepEqual(got.SummaryReplay, replay) {
 				t.Fatalf("Get rebuilt wrong session: %+v", got)
 			}
-			records, err := store.Records(ctx, item.ID, got.SummaryThrough)
+			records, err := store.Records(t.Context(), item.ID, got.SummaryThrough)
 			if err != nil || len(records) != 1 || records[0].ID != 3 || records[0].Message.Content != "new message" {
 				t.Fatalf("Records from rebuilt anchor = %+v, %v", records, err)
 			}
@@ -643,15 +621,15 @@ func TestFileStoreReplaysMissingAndStaleCache(t *testing.T) {
 	if err := writeMeta(dir, cache); err != nil {
 		t.Fatal(err)
 	}
-	assertDamage(t, store.Check(ctx), item.ID, cache.CoveredOffset, "covered offset")
 	if got := getTestSession(t, store, item.ID); got.SummaryThrough != 2 || got.Summary != "text kept only in events" {
 		t.Fatalf("Get trusted invalid cache offset: %+v", got)
 	}
 	if id := appendTestRecord(t, store, item.ID, token, providerapi.Message{Role: providerapi.RoleAssistant}, providerapi.Usage{}); id != 4 {
 		t.Fatalf("message following bad cache = %d", id)
 	}
-	if err := store.Check(ctx); err != nil {
-		t.Fatal(err)
+	repaired, err := readMeta(dir)
+	if err != nil || repaired.LastMessageID != 4 || repaired.CoveredOffset != int64(len(readTestFile(t, filepath.Join(dir, logName)))) {
+		t.Fatalf("cache after append = %+v, %v", repaired, err)
 	}
 }
 
@@ -682,12 +660,12 @@ func TestFileStoreKeepsCommittedLogWhenCacheCannotPublish(t *testing.T) {
 	if id := appendTestRecord(t, store, item.ID, token, providerapi.Message{Role: providerapi.RoleAssistant}, providerapi.Usage{}); id != 2 {
 		t.Fatalf("message after cache failure = %d", id)
 	}
-	if err := store.Check(ctx); err != nil {
-		t.Fatal(err)
+	if records, err := reopened.Records(ctx, item.ID, 0); err != nil || len(records) != 2 || records[0].Message.Content != "synced" || records[1].ID != 2 {
+		t.Fatalf("Records after cache publication recovered = %+v, %v", records, err)
 	}
 }
 
-func TestFileStoreCheckReadsArchivedPrefix(t *testing.T) {
+func TestFileStoreRecordsDetectCorruptArchivedPrefix(t *testing.T) {
 	store := openTestStore(t, filepath.Join(t.TempDir(), "sessions"))
 	item := createTestSession(t, store, Session{Workspace: "workspace"})
 	token := acquireTestTurn(t, store, item.ID)
@@ -709,7 +687,6 @@ func TestFileStoreCheckReadsArchivedPrefix(t *testing.T) {
 	}
 	_, err = store.Records(t.Context(), item.ID, 0)
 	assertDamage(t, err, item.ID, offset, "CRC32C")
-	assertDamage(t, store.Check(t.Context()), item.ID, offset, "CRC32C")
 }
 
 func TestFileStoreCrossProcessLock(t *testing.T) {

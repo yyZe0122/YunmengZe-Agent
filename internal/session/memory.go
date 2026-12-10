@@ -28,24 +28,6 @@ func (s *Store) getMemory(id string) (*memorySession, error) {
 	return item, nil
 }
 
-func (s *Store) listMemory(workspace string) []Session {
-	items := make([]Session, 0)
-	for _, entry := range s.memory {
-		item := entry.item
-		if item.ParentID == "" && (workspace == "" || workspace == item.Workspace) {
-			items = append(items, item)
-		}
-	}
-	slices.SortFunc(items, func(a, b Session) int {
-		return sessionOrder(a.UpdatedAt, a.ID, b.UpdatedAt, b.ID)
-	})
-	items = items[:min(listLimit, len(items))]
-	for i := range items {
-		items[i] = cloneSession(items[i])
-	}
-	return items
-}
-
 func (m *memorySession) write(event logEvent) (int64, error) {
 	if err := event.validatePayload(); err != nil {
 		return 0, err
@@ -69,18 +51,6 @@ func (m *memorySession) write(event logEvent) (int64, error) {
 		m.item.Summary, m.item.SummaryThrough, m.item.SummaryReplay = summary.Text, summary.Through, cloneReplay(summary.Replay)
 	}
 	return 0, nil
-}
-
-func (m *memorySession) pageBefore(before int64, limit int) ([]Record, int64, bool, error) {
-	end := int64(len(m.records))
-	if before > 0 {
-		if before > end {
-			return nil, 0, false, fmt.Errorf("invalid page offset %d", before)
-		}
-		end = before
-	}
-	start := max(0, end-int64(limit))
-	return cloneRecords(m.records[start:end]), start, start > 0, nil
 }
 
 func cloneSession(item Session) Session {

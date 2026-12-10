@@ -74,8 +74,6 @@ type turn struct {
 
 var ErrBusy = errors.New("session is already running")
 
-const listLimit = 200
-
 func newStore() *Store {
 	life, cancel := context.WithCancel(context.Background())
 	return &Store{turns: make(map[string]turn), life: life, cancel: cancel}
@@ -210,26 +208,6 @@ func (s *Store) Get(ctx context.Context, id string) (Session, error) {
 	}
 	defer log.Close()
 	return log.session(meta)
-}
-
-func (s *Store) List(ctx context.Context, workspace string) ([]Session, error) {
-	unlock, err := s.readLock(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer unlock()
-	if s.memory != nil {
-		return s.listMemory(workspace), nil
-	}
-	return s.listFiles(ctx, workspace)
-}
-
-func sessionOrder(aTime, aID, bTime, bID string) int {
-	// Removing Z lets whole seconds sort before fractions of the same second.
-	if byTime := strings.Compare(strings.TrimSuffix(bTime, "Z"), strings.TrimSuffix(aTime, "Z")); byTime != 0 {
-		return byTime
-	}
-	return strings.Compare(aID, bID)
 }
 
 func (s *Store) Configure(ctx context.Context, id string, mode Mode, model string) (err error) {
@@ -430,45 +408,6 @@ func (s *Store) PendingTailToolCalls(ctx context.Context, id string, after int64
 		return nil, err
 	}
 	return pending, nil
-}
-
-// PageBefore returns messages in ascending order. The returned cursor is
-// exclusive. A nonpositive cursor starts at the newest committed record.
-func (s *Store) PageBefore(ctx context.Context, id string, beforeOffset int64, limit int) ([]Record, int64, bool, error) {
-	if limit <= 0 {
-		return nil, 0, false, errors.New("page limit must be positive")
-	}
-	unlock, err := s.readLock(ctx)
-	if err != nil {
-		return nil, 0, false, err
-	}
-	defer unlock()
-	if s.memory != nil {
-		item, err := s.getMemory(id)
-		if err != nil {
-			return nil, 0, false, err
-		}
-		return item.pageBefore(beforeOffset, limit)
-	}
-	log, meta, err := s.fileView(ctx, id)
-	if err != nil {
-		return nil, 0, false, err
-	}
-	defer log.Close()
-	return log.pageBefore(ctx, meta.LastMessageID, beforeOffset, limit)
-}
-
-// Check validates the complete log and any published cache without modifying it.
-func (s *Store) Check(ctx context.Context) error {
-	unlock, err := s.readLock(ctx)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	if s.memory != nil {
-		return nil
-	}
-	return s.checkFiles(ctx)
 }
 
 func titleFromMessage(title string, message providerapi.Message) string {

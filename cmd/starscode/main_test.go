@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -465,9 +466,9 @@ func TestRunTurnOutputAndResume(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	items, err := store.List(ctx, workspace)
-	if err != nil || len(items) != 1 || items[0].ID != id || items[0].Mode != session.Plan || items[0].Model != "test/saved" {
-		t.Fatalf("sessions after resume = %+v, %v", items, err)
+	item, err := store.Get(ctx, id)
+	if err != nil || item.ID != id || item.ParentID != "" || item.Workspace != workspace || item.Mode != session.Plan || item.Model != "test/saved" {
+		t.Fatalf("Native root after resume = %+v, %v", item, err)
 	}
 	records, err := store.Records(ctx, id, 0)
 	if err != nil {
@@ -640,76 +641,50 @@ func TestConfigValidateSkipsSessionStore(t *testing.T) {
 	}
 }
 
-func TestOfflineSessionCommands(t *testing.T) {
+func TestRemovedSessionCommandsAreRejected(t *testing.T) {
+	for _, args := range [][]string{
+		{"sessions"}, {"sessions", "check"}, {"db", "check"},
+		{"sessions", "--help"}, {"db", "--help"},
+		{"sessions", "check", "--help"}, {"db", "check", "--help"},
+		{"unknown", "--help"},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("STARSCODE_HOME", filepath.Join(dir, "uninitialized"))
+			cmd := turnTestProcess(fixtureTurnContext(t), args...)
+			cmd.Dir = dir
+			var diagnostics bytes.Buffer
+			cmd.Stderr = &diagnostics
+			out, err := cmd.Output()
+			var exitErr *exec.ExitError
+			want := fmt.Sprintf("starscode: unknown command %q; use starscode help\n", args[0])
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 || len(out) != 0 || diagnostics.String() != want {
+				t.Fatalf("starscode %v = %v, stdout %q, stderr %q", args, err, out, diagnostics.String())
+			}
+			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+				t.Fatalf("unknown command wrote files: %v, %v", entries, err)
+			}
+		})
+	}
+}
+
+func TestPathsReportsCoreTreesWithoutWriting(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "uninitialized")
 	t.Setenv("STARSCODE_HOME", home)
-	ctx := t.Context()
-	warning := "warning: \"starscode db check\" is deprecated; use \"starscode sessions check\"\n"
-	for _, test := range []struct {
-		args   []string
-		stdout string
-		stderr string
-	}{
-		{[]string{"sessions"}, "[]\n", ""},
-		{[]string{"sessions", "check"}, "sessions OK\n", ""},
-		{[]string{"db", "check"}, "sessions OK\n", warning},
-	} {
-		var out, errOut bytes.Buffer
-		err := run(ctx, test.args, &out, &errOut)
-		if err != nil || out.String() != test.stdout || errOut.String() != test.stderr {
-			t.Fatalf("%v = %q, %q, %v", test.args, out.String(), errOut.String(), err)
-		}
-	}
-
 	var out, errOut bytes.Buffer
-	if err := run(ctx, []string{"paths"}, &out, &errOut); err != nil {
-		t.Fatal(err)
+	if err := run(t.Context(), []string{"paths"}, &out, &errOut); err != nil || errOut.Len() != 0 {
+		t.Fatalf("paths = %v, stderr %q", err, errOut.String())
 	}
 	cwd, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
 	}
 	var paths map[string]string
-	want := map[string]string{"config": home, "sessions": filepath.Join(home, "sessions"), "workspace": cwd}
+	want := map[string]string{"config": home, "sessions": filepath.Join(home, "platform", "v2", "trees"), "workspace": cwd}
 	if err := json.Unmarshal(out.Bytes(), &paths); err != nil || !reflect.DeepEqual(paths, want) {
 		t.Fatalf("paths = %v, %v, want %v", paths, err, want)
 	}
 	if _, err := os.Stat(home); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("offline commands touched the config directory: %v", err)
-	}
-}
-
-func TestSessionsListIncludesCurrentWorkspaceRoots(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("STARSCODE_HOME", home)
-	ctx := t.Context()
-	store, err := session.Open(filepath.Join(home, "sessions"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-	workspace, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	root, err := store.Create(ctx, session.Session{Workspace: workspace, Title: "current", Model: "test/model", Mode: session.Plan})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, item := range []session.Session{
-		{Workspace: filepath.Join(home, "other")},
-		{Workspace: workspace, ParentID: root.ID},
-	} {
-		if _, err := store.Create(ctx, item); err != nil {
-			t.Fatal(err)
-		}
-	}
-	var out, errOut bytes.Buffer
-	if err := run(ctx, []string{"sessions"}, &out, &errOut); err != nil || errOut.Len() != 0 {
-		t.Fatalf("sessions = %v, %q", err, errOut.String())
-	}
-	var items []session.Session
-	if err := json.Unmarshal(out.Bytes(), &items); err != nil || !reflect.DeepEqual(items, []session.Session{root}) {
-		t.Fatalf("sessions = %s, %v", out.String(), err)
+		t.Fatalf("paths touched the config directory: %v", err)
 	}
 }

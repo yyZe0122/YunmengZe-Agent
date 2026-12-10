@@ -9,6 +9,9 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
+var muted = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
+var accent = lipgloss.NewStyle().Foreground(lipgloss.Color("6"))
+
 type corePanelMode uint8
 
 const (

@@ -7,6 +7,7 @@ import (
 	"time"
 	"unicode"
 
+	"charm.land/glamour/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
@@ -415,6 +416,32 @@ func (b *coreOutputBlock) layout(width int, stats *corePaintStats) {
 
 func coreWrappedLines(text string, width int) []string {
 	return strings.Split(ansi.Hardwrap(strings.ReplaceAll(text, "\t", "    "), width, true), "\n")
+}
+
+type terminalMarkdown struct {
+	width    int
+	renderer *glamour.TermRenderer
+}
+
+func (m *terminalMarkdown) render(text string) string {
+	if m.renderer == nil {
+		m.renderer, _ = glamour.NewTermRenderer(glamour.WithStandardStyle("notty"), glamour.WithWordWrap(m.width))
+	}
+	if m.renderer != nil {
+		if rendered, err := m.renderer.Render(text); err == nil {
+			return strings.TrimSpace(rendered)
+		}
+	}
+	return ansi.Wrap(text, m.width, "")
+}
+
+func cleanText(text string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 32 && r != '\n' && r != '\t' || r == 127 {
+			return -1
+		}
+		return r
+	}, ansi.Strip(text))
 }
 
 func cleanCoreText(text string) string {

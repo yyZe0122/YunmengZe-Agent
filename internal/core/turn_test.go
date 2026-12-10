@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -309,7 +310,7 @@ func TestUnresolvedRunPreservesCompletedSiblingRun(t *testing.T) {
 	}
 }
 
-func TestStartTurnDoesNotWriteLegacySessions(t *testing.T) {
+func TestTurnRejectsLegacySessionsWithoutWriting(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	legacy := filepath.Join(config, "sessions")
 	store, err := session.Open(legacy)
@@ -328,12 +329,12 @@ func TestStartTurnDoesNotWriteLegacySessions(t *testing.T) {
 	root := create("")
 	child := create(root)
 	branched := create("")
-	history, err := session.OpenHistory(config)
+	log, err := session.OpenTreeLog(config)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if branch, err := history.ResumeRoot(t.Context(), branched); err != nil || branch.TreeID != branched {
-		t.Fatalf("legacy branch = %+v, %v", branch, err)
+	if _, err := log.AppendEvent(t.Context(), branched, 0, "v1.branch", json.RawMessage(`{}`)); err != nil {
+		t.Fatal(err)
 	}
 	readLegacy := func() map[string]string {
 		t.Helper()
@@ -351,8 +352,9 @@ func TestStartTurnDoesNotWriteLegacySessions(t *testing.T) {
 		return files
 	}
 	before := readLegacy()
-	c := startTestCore(t, config, newTestListener(), history.Trees(), func(context.Context, string, string, agent.OpenOptions) (workspaceEngine, error) {
-		t.Error("legacy ID reached the Engine factory")
+	var engineOpens atomic.Int32
+	c := startTestCore(t, config, newTestListener(), log, func(context.Context, string, string, agent.OpenOptions) (workspaceEngine, error) {
+		engineOpens.Add(1)
 		return nil, errors.New("unexpected factory call")
 	})
 	for id, code := range map[string]localipc.CommandError{
@@ -360,6 +362,15 @@ func TestStartTurnDoesNotWriteLegacySessions(t *testing.T) {
 	} {
 		_, err := c.StartTurn(localipc.StartTurnParams{Workspace: dir, Input: "legacy", SessionID: &id})
 		requireCode(t, err, code)
+	}
+	if got, err := c.ListRoots(t.Context(), localipc.ListRootsParams{Workspace: dir}); err != nil || len(got.Roots) != 0 || got.Partial || got.Truncated {
+		t.Fatalf("ListRoots with legacy sessions = %+v, %v", got, err)
+	}
+	if got, err := c.LatestRootID(t.Context(), localipc.LatestRootParams{Workspace: dir}); err != nil || got != (localipc.LatestRootResult{}) {
+		t.Fatalf("LatestRootID with legacy sessions = %+v, %v", got, err)
+	}
+	if count := engineOpens.Load(); count != 0 {
+		t.Fatalf("legacy sessions opened the Engine %d times", count)
 	}
 	if got := readLegacy(); !reflect.DeepEqual(got, before) {
 		t.Fatal("legacy files or bytes changed")
