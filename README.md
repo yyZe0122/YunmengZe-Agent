@@ -6,11 +6,11 @@ A text-based coding agent for your terminal, written in Go. Explore a codebase, 
 
 ## Features
 
-- **Terminal workflow** — switch models, resume conversations, steer an active turn and answer questions without leaving the terminal.
+- **Terminal workflow** — switch models, resume task trees, draft the next turn and answer questions without leaving the terminal.
 - **Two execution modes** — inspect and plan with `plan`, or let `agent` edit files and execute commands.
 - **Workspace search** — `glob` and `grep` respect `.gitignore` by default and report skipped entries and truncation.
 - **Your choice of model** — connect OpenAI-compatible Chat Completions, Responses, Anthropic Messages or Gemini services, including compatible local endpoints.
-- **Resumable CLI turns** — Persistent turns run in a local Core that starts on demand. Use the tree and run IDs to follow a turn from another terminal, or pass `--ephemeral` to keep the turn in memory until exit.
+- **Resumable turns** — Persistent TUI and CLI turns run in a local Core that starts on demand. Use the tree and run IDs to follow a turn from another terminal, or pass `--ephemeral` to keep the turn in memory until exit.
 - **Optional capabilities** — load file-based skills and MCP servers, delegate child tasks and search the web. Each capability can be disabled in configuration.
 - **One executable** — `starscode` runs on Windows, Linux and macOS; no separate service is needed.
 
@@ -63,14 +63,14 @@ Linux / macOS:
 
 ```sh
 make build
-./bin/starscode
+./bin/starscode version
 ```
 
 Windows PowerShell:
 
 ```powershell
 ./scripts/dev.ps1 -Action build
-./bin/starscode.exe
+./bin/starscode.exe version
 ```
 
 </details>
@@ -79,13 +79,14 @@ See [installation](docs/wiki/installation.md) for updates, install locations and
 
 ## Quick start
 
-1. Run `starscode` in an interactive terminal to create the configuration files in `~/.starscode` (`$env:USERPROFILE\.starscode` on Windows). For headless setup, run `starscode config validate`.
-2. Edit `agent.json` to select your provider and model, and add the API key to the `env` file. The generated example uses `deepseek1/deepseek-chat` and `DEEPSEEK1_API_KEY`; the first launch reports a missing key until it is set.
+1. Run `starscode config validate` to create missing templates in `STARSCODE_HOME`, which defaults to `~/.starscode` (`$env:USERPROFILE\.starscode` on Windows).
+2. Edit `agent.json` to select your provider and model, and add the API key to `env`. The generated example uses `deepseek1/deepseek-chat`. With that example, configuration validation reports a missing `DEEPSEEK1_API_KEY` until you set it.
 3. Run `starscode config validate` to check local configuration, then start `starscode` from the project directory and enter a task. This check does not contact model services.
 
 ```sh
 starscode
 starscode --mode plan
+starscode tui --mode plan
 starscode --continue
 starscode run --mode plan "Explain how this project is organized"
 starscode run --continue "Continue the analysis"
@@ -97,7 +98,7 @@ Use `starscode models` to list the configured main model, models configured for 
 
 ## Configuration
 
-`STARSCODE_HOME` changes the configuration directory. Run `starscode config validate` to initialize it before using either persistent or ephemeral CLI mode. `agent.local.json` takes precedence over `agent.json`. Start from the [configuration example](configs/agent.json.example) to use another provider or model.
+Persistent and ephemeral TUI and CLI modes use the same `STARSCODE_HOME` setting. `--config-dir` belongs to the internal `core serve` command. `agent.local.json` takes precedence over `agent.json`. Start from the [configuration example](configs/agent.json.example) to use another provider or model.
 
 `provider.<id>` also accepts official coding agent declarations with `driver` (`codex`, `claude` or `acp`), `executable` and optional `env` entries for `LANG` and `LC_ALL`. ACP additionally uses `acp_profile` to select a verified product. The host derives a private authentication directory for each instance at `<config>/platform/v2/auth/<driver>/<id>/` and assembles a minimal subprocess environment from an allowlist. It loads `<config>/env` into a private lookup table and leaves the host process environment untouched. Official instance preparation rejects `--ephemeral`. [Official instances](docs/wiki/configuration.md#官方-agent-实例)
 
@@ -115,13 +116,13 @@ StarsCode asks for one-time decisions on the permission requests Kimi Code sends
 
 StarsCode resolves up to eight levels of `AGENTS.md` rules, first under `<config>` and then under `<workspace>/.starscode`. Within each scope, the default file comes first, followed by rules for the provider instance, full model reference and task role. Higher-priority named blocks replace earlier definitions. StarsCode computes a SHA-256 hash of the final rule text for each root or child invocation. [Runtime rules](docs/wiki/skills.md#运行规则)
 
-The model gets a bounded list of skill IDs and descriptions and can load skill bodies on demand. Runtime rules and `chat.commands` templates remain available when file skills are off. See [rules, skills and templates](docs/wiki/skills.md).
+Native models get a bounded list of skill IDs and descriptions and can load skill bodies on demand. The TUI's `/skills` catalog and `chat.commands` completion are specific to Native. Runtime rules and Native templates remain available when file skills are off. [Rules, skills and templates](docs/wiki/skills.md)
 
-`chat.max_iterations` defaults to `0`, which leaves turns without a step limit. Values from `1` to `256` cap the logical model requests shared by a Native submission and its child tasks. Core requires unlimited steps for Codex, Claude and ACP invocations. The default active-time limit is 30 minutes. The in-process TUI pauses its shared time budget while a question is pending. Native also stops after three consecutive identical tool batches or three repetitions of an alternating pair. [Chat settings](docs/wiki/configuration.md#chat)
+`chat.max_iterations` defaults to `0`, which leaves turns without a step limit. Values from `1` to `256` cap the logical model requests shared by a Native submission and its child tasks. Core requires unlimited steps for Codex, Claude and ACP invocations. The default active-time limit is 30 minutes. Core pauses the requesting task's active-time budget while it waits for a reply and to regain its execution slot. Native also stops after three consecutive identical tool batches or three repetitions of an alternating pair. [Chat settings](docs/wiki/configuration.md#chat)
 
 The first root turn with recorded limits fixes `chat.task.max_depth` (default `5`, `0` for root only) and `chat.task.max_tree_nodes` (default `128` distinct nodes across turns, including the root) for the Core tree. Core checks these limits, ancestor permissions, remaining steps and active time, and inherited deadlines in one atomic admission. [Core task tree admission](docs/wiki/architecture.md#core-任务树准入)
 
-`chat.task.max_concurrency` sets the number of execution slots shared by all workspaces and trees in a Core instance (default `2`, range `1`–`16`). A parent waiting for children yields its slot and rejoins the FIFO queue after they settle. Native, Codex and Claude can delegate to each other, so a single slot can run a tree such as `Native → Codex → Native`, `Native → Claude → Codex` or `Native → Claude → Native`. The in-process TUI runs up to two independent leaf tasks concurrently. [Core task scheduling](docs/wiki/architecture.md#core-执行槽调度)
+`chat.task.max_concurrency` sets the number of execution slots shared by all workspaces and trees in a Core instance (default `2`, range `1`–`16`). A parent waiting for children yields its slot and rejoins the FIFO queue after they settle. Native, Codex and Claude can delegate to each other, so a single slot can run a tree such as `Native → Codex → Native`, `Native → Claude → Codex` or `Native → Claude → Native`. [Core task scheduling](docs/wiki/architecture.md#core-执行槽调度)
 
 In persistent Core, a Native, Codex or Claude parent can pass `worktree: true` to its task tool to request a sibling checkout for a Native child. Core pins the parent workspace's Git repository and current commit at admission and creates a detached checkout at `<config>/platform/v2/worktrees/<tree_id>-<task_id>`. It registers the checkout only with the verified repository, including when repositories are nested, and rejects new allocations from managed worktrees. The isolated task and descendants sharing its directory use file tools within the checkout, excluding `.git`, with Shell and MCP disabled. Confirmed checkouts survive task completion, failure, cancellation and Core restarts. [Core worktrees](docs/wiki/architecture.md#core-同级-worktree)
 
@@ -139,9 +140,9 @@ The following switches default to `true`, including when omitted. Set a switch t
 | MCP integrations | `mcp.enabled` |
 | Automatic context compaction | `chat.compaction.enabled` |
 
-Manual `/compact [focus]` remains available when automatic compaction is off. The session log stores the original transcript and publishes each summary with an anchor marking the last record it covers. [Context compaction](docs/wiki/architecture.md#上下文与压缩)
+The TUI's `/compact` only displays a reminder that compaction runs automatically. The Native session log stores the original transcript and publishes each summary with an anchor marking the last record it covers. [Context compaction](docs/wiki/architecture.md#上下文与压缩)
 
-Missing credential references block startup only for the main model or enabled capabilities. Other affected models appear unavailable and report the reason when selected. Configuration, resolved credentials and resolution errors are fixed at startup; restart after changing them. See [configuration](docs/wiki/configuration.md) for model defaults and enabled-feature dependencies.
+Core loads and caches its configuration snapshot on the first operation that resolves turn selection (including starting a turn or preparing a handoff). Missing credentials for the main model or an enabled capability block snapshot loading; other affected models report their resolution error when Core resolves them. Restart Core after changing a loaded configuration or its credentials. [Configuration](docs/wiki/configuration.md)
 
 Declare custom task roles such as `reviewer` in the optional top-level `roles` array. Set model defaults by purpose under `models`. [Task roles](docs/wiki/configuration.md#任务角色)
 
@@ -156,13 +157,31 @@ Declare custom task roles such as `reviewer` in the optional top-level `roles` a
 
 The built-in `write` and `edit` tools check existing files against a SHA-256 from the current session or an explicit `expected_sha256`. With either proof, a missing file or parent directory causes a deletion conflict. New files are created exclusively, preserving any directory entry that another process creates first. [File tools](docs/wiki/tools.md#文件命令与网页)
 
-In the terminal UI, press **Tab** to switch modes while idle, **Ctrl+L** to choose a model, and **Ctrl+S** to resume a session. **Enter** sends a message or queues steering during a run; **Esc** cancels the turn. `/help` lists commands.
+### Core TUI
 
-The TUI requires terminal input and output. For scripts, use `starscode run` and put flags before the task text. `--driver native|codex|claude|acp` selects the backend. Use `--session T` with a 32-character lowercase hexadecimal v2 tree ID or `--continue` for the most recently active tree in the current workspace. `--json` emits one JSON event per line. [CLI usage](docs/wiki/usage.md#cli)
+`starscode`, `starscode [TUI flags]` and `starscode tui [flags]` all open the Core TUI and require terminal input and output. Start with a blank draft, use `--session T` to open a v2 tree in the current workspace by its 32-character lowercase hexadecimal ID, or use `--continue` to open the most recently active tree there. `--model` and `--mode` stage the next turn's selection. The first send from a blank draft creates a tree. Type `/` to browse built-in commands. [TUI flags and commands](docs/wiki/usage.md#tui-操作)
 
-The start receipt prints the tree ID `T` and run ID `R` on stderr. Ctrl+C, SIGTERM or a closed output pipe detaches a persistent CLI. Use `starscode attach [--json] T R` to follow that turn again, or `starscode cancel T R` to request cancellation. The CLI shows pending approvals and questions on stderr while it waits for another client to reply. [CLI and TUI usage](docs/wiki/usage.md)
+| Key or command | Action |
+| --- | --- |
+| `Ctrl+S` / `/sessions` / `/resume` | List and switch between workspace sessions |
+| `Ctrl+L` / `/model` | Choose a backend and model for the next turn, including manual `provider/model` entry |
+| `Tab` / `/mode` | Stage `agent` or `plan` for the next turn |
+| `Ctrl+O` | Browse and expand root output blocks |
+| `F5` | Browse the nested task tree |
+| `F6` | Open approval and question cards. Use `←` / `→` to switch cards |
+| `F7` | View handoff details for the displayed turn |
 
-`starscode run --ephemeral` starts a Native-only Core in the CLI process. It keeps tree events and conversations in memory and closes on exit. The temporary TUI uses its own in-process memory store and skips TUI log files, including Bubble Tea diagnostics. `--mode` still controls tool access. [Execution boundaries](SECURITY.md)
+While a turn runs, text stays in the editor as a draft for that tree. Press Enter after the turn reaches a terminal state to send it. `/new` and session switching leave the current view while the running turn continues. On an idle tree, submitting a backend change or a change to an official instance or model opens the handoff confirmation panel. Press `e` in the preview to edit the summary. Supported handoffs are among Native, Codex and Claude. [Root turn handoff](docs/wiki/architecture.md#根轮交接与后端切换)
+
+In a running view, Esc first closes any open panel or completion list. With those closed, press Esc to prompt for cancellation of the current turn, then press Esc or Enter to confirm. In persistent mode, `Ctrl+C`, `/quit` and a catchable terminal close detach without confirmation and leave the active turn running. After exiting the alternate screen, the TUI writes `starscode attach T R` and `starscode cancel T R` with the full IDs to stderr if it is writable and the current view has a known active turn. Run those commands with the same `STARSCODE_HOME`. [TUI exit and cancellation](docs/wiki/usage.md#退出与取消)
+
+### CLI and ephemeral mode
+
+For scripts, use `starscode run` and put flags before the task text. `--driver native|codex|claude|acp` selects the backend. `run` accepts the same v2 session targets as the TUI. `run --json` and `attach --json` emit one JSON event per line. [CLI usage](docs/wiki/usage.md#cli)
+
+The start receipt prints the tree ID `T` and run ID `R` on stderr. Ctrl+C, SIGTERM or a closed output pipe detaches a persistent CLI. Use `starscode attach [--json] T R` to follow that turn again, or `starscode cancel T R` to request cancellation. The persistent CLI shows pending approvals and questions on stderr while it waits for another client to reply. [CLI and TUI usage](docs/wiki/usage.md)
+
+`starscode tui --ephemeral` and `starscode run --ephemeral` each start a Native-only Core in the client process. Trees and conversations live in memory and are released on exit without writing runtime state or printing attach or cancel commands. The ephemeral TUI enables Native `ask_user` for root and child tasks. The ephemeral CLI leaves it disabled by default. `--ephemeral`, `--session` and `--continue` are mutually exclusive. `--mode` still controls workspace tool access. [Ephemeral sessions](docs/wiki/database.md#临时会话)
 
 ## Documentation
 
@@ -173,9 +192,9 @@ Double-click `docs/wiki/index.html` to read the wiki offline, or run `start-wiki
 - [Architecture](docs/wiki/architecture.md), [provider adapters](docs/wiki/provider-protocols.md) and [session storage](docs/wiki/database.md)
 - [Contributing](CONTRIBUTING.md) and [release process](docs/release.md)
 
-The CLI uses IPC 1.6 to discover or start a local Core and follow turns. The TUI still calls `agent.Engine` directly in-process. Optional capabilities use explicit composition and startup switches. Removing a capability from source also requires updating its configuration, prompts and UI entries. [Module boundaries](docs/wiki/architecture.md#模块边界与可选能力) · [Current backlog](docs/backlog/current.md)
+The Core TUI negotiates IPC 1.7 with required `tree` and `root_view` capabilities. It requests `latest_root`, `list_roots`, `turn_selection`, `human_interactions` and `turn_handoff` as optional capabilities. `run`, `attach`, `cancel` and the ephemeral CLI use IPC 1.6 and require all five capabilities `tree`, `turn_selection`, `turn_rules`, `human_interactions` and `latest_root`. [Local IPC protocol](docs/wiki/architecture.md#本机-ipc-线协议) · [Current backlog](docs/backlog/current.md)
 
-The persistent CLI uses v2 trees under `platform/v2/trees/` and the Core's private Native store under `platform/v2/native-sessions/`. `starscode sessions` and `starscode sessions check` still read the TUI's v1 Store under `sessions/`. To attach to a v2 turn, use the two IDs from its start receipt. [Session storage](docs/wiki/database.md)
+Persistent CLI and TUI sessions use trees under `platform/v2/trees/` and the Core's private Native store under `platform/v2/native-sessions/`. Use the TUI session picker to browse v2 roots. The legacy `starscode sessions` and `starscode sessions check` commands read v1 files under `sessions/`. [Session storage](docs/wiki/database.md)
 
 Core supports local IPC 1.7, including bounded JSON frames, version negotiation, idempotent commands and resumable tree subscriptions. A connection that negotiates `turn_deadline` can set a server-side wall-clock deadline with the optional `start_turn.timeout_ms` (1–86,400,000 ms). `turn_rules` allows paged queries of committed rule summaries and delivery states. [Local IPC protocol](docs/wiki/architecture.md#本机-ipc-线协议)
 

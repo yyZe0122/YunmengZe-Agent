@@ -6,11 +6,11 @@
 
 ## 功能
 
-- **终端交互**：切换模型、恢复会话、运行中补充要求，并直接回答 Agent 的澄清问题。
+- **终端交互**支持切换模型、恢复任务树、编辑下一轮草稿，以及直接回答 Agent 的澄清问题。
 - **两种执行模式**：使用 `plan` 阅读和规划，使用 `agent` 修改文件、运行命令。
 - **工作区搜索**支持 `glob` 和 `grep`，默认遵循 `.gitignore`，并报告跳过项与截断原因。
 - **自由选择模型**：支持 OpenAI 兼容 Chat Completions、Responses、Anthropic Messages 和 Gemini，也可连接兼容协议的本地服务。
-- **可接管的 CLI 轮次**：持久轮由按需启动的本机 Core 执行，凭树 ID 和轮次 ID 可在另一个终端继续跟随。`--ephemeral` 将轮次保留在进程内存中，退出即释放。
+- **可接管的轮次**由按需启动的本机 Core 执行。TUI 和 CLI 的持久轮都可凭树 ID 和轮次 ID 在另一个终端继续跟随。`--ephemeral` 将轮次保留在进程内存中，退出即释放。
 - **可选功能**包括文件技能、MCP 服务、子任务和网页搜索，均可通过配置单独关闭。
 - **单个可执行文件**：`starscode` 支持 Windows、Linux 和 macOS，无需单独启动后台服务。
 
@@ -63,14 +63,14 @@ Linux / macOS：
 
 ```sh
 make build
-./bin/starscode
+./bin/starscode version
 ```
 
 Windows PowerShell：
 
 ```powershell
 ./scripts/dev.ps1 -Action build
-./bin/starscode.exe
+./bin/starscode.exe version
 ```
 
 </details>
@@ -79,13 +79,14 @@ Windows PowerShell：
 
 ## 快速开始
 
-1. 在交互式终端运行 `starscode`，在 `~/.starscode` 创建配置文件，Windows 对应 `$env:USERPROFILE\.starscode`。无交互式终端时可用 `starscode config validate` 初始化。
-2. 编辑 `agent.json`，选择 provider 和模型，并在 `env` 文件中填写密钥。默认示例使用 `deepseek1/deepseek-chat` 和 `DEEPSEEK1_API_KEY`；密钥未填写时，首次启动会报缺少环境变量。
+1. 运行 `starscode config validate`，在 `STARSCODE_HOME` 补齐缺失模板。默认目录为 `~/.starscode`，Windows 对应 `$env:USERPROFILE\.starscode`。
+2. 编辑 `agent.json`，选择 provider 和模型，并在 `env` 文件中填写密钥。生成的示例使用 `deepseek1/deepseek-chat`，填写前配置校验会报告缺少 `DEEPSEEK1_API_KEY`。
 3. 执行 `starscode config validate` 检查本地配置，再在项目目录启动 `starscode`，输入需要完成的任务。该检查不会请求模型服务。
 
 ```sh
 starscode
 starscode --mode plan
+starscode tui --mode plan
 starscode --continue
 starscode run --mode plan "解释这个项目的结构"
 starscode run --continue "继续分析"
@@ -97,7 +98,7 @@ starscode run --json "总结当前工作区的修改"
 
 ## 配置
 
-通过 `STARSCODE_HOME` 可以更换配置目录。持久和临时 CLI 均读取已有配置，可先用 `starscode config validate` 初始化。`agent.local.json` 优先于 `agent.json`。其他 provider 和模型可参照示例填写。[配置示例](configs/agent.json.example)
+持久和临时 TUI、CLI 都通过 `STARSCODE_HOME` 选取配置目录。`--config-dir` 是内部 `core serve` 的专用参数。`agent.local.json` 优先于 `agent.json`。其他 provider 和模型可参照示例填写。[配置示例](configs/agent.json.example)
 
 `provider.<id>` 也可声明官方编程 Agent 实例，填写 `driver`（`codex`、`claude` 或 `acp`）、`executable`，以及可选的 `env` 区域设置 `LANG` 和 `LC_ALL`。ACP 另通过 `acp_profile` 选择已验证的产品。宿主按实例推导私有认证目录 `<config>/platform/v2/auth/<driver>/<id>/`，按白名单构造最小子进程环境。`<config>/env` 载入私有查找表，宿主进程环境保持原样。官方实例装配拒绝 `--ephemeral`。[官方实例](docs/wiki/configuration.md#官方-agent-实例)
 
@@ -115,13 +116,13 @@ StarsCode 对 Kimi Code 实际发出且归属当前轮次的权限请求逐项�
 
 `AGENTS.md` 运行规则分八级。先读全局 `<config>`，再读项目 `<workspace>/.starscode`，每个作用域依次应用默认文件、Provider 实例、完整模型引用和任务角色的规则。高优先级的同名块覆盖先前定义。每次根轮或子任务调用对最终规则文本计算 SHA-256。[运行规则](docs/wiki/skills.md#运行规则)
 
-模型提示词中的技能目录只列有限数量的 ID 和描述，正文按需加载。关闭文件技能后，运行规则和 `chat.commands` 模板仍可用。见[规则、技能与模板](docs/wiki/skills.md)。
+Native 模型提示词中的技能目录只列有限数量的 ID 和描述，正文按需加载。TUI 中 `/skills` 的技能目录和 `chat.commands` 补全仅用于 Native。关闭文件技能后，运行规则和 Native 模板仍可用。[规则、技能与模板](docs/wiki/skills.md)
 
-`chat.max_iterations` 默认为 `0`，表示不限步数。`1`–`256` 限制 Native 单次提交与子任务共享的逻辑模型请求数。Core 要求 Codex、Claude 和 ACP 调用不限步数。默认有效时长上限为 30 分钟。直连 TUI 等待回答期间暂停共享的有效耗时计时。Native 在工具批次连续重复三次或两个不同批次交替出现三对时停止本轮。[chat 配置](docs/wiki/configuration.md#chat)
+`chat.max_iterations` 默认为 `0`，表示不限步数。`1`–`256` 限制 Native 单次提交与子任务共享的逻辑模型请求数。Core 要求 Codex、Claude 和 ACP 调用不限步数。默认有效时长上限为 30 分钟。发起人工交互的任务等待应答及重新获槽期间，Core 暂停该任务的有效耗时计时。Native 在工具批次连续重复三次或两个不同批次交替出现三对时停止本轮。[chat 配置](docs/wiki/configuration.md#chat)
 
 Core 在首个新格式根轮为整棵树冻结 `chat.task.max_depth`（默认 `5`，`0` 只允许根节点）及 `chat.task.max_tree_nodes`（默认 `128`，跨轮去重且包含根节点）。子节点在同一次原子准入中受这两个上限、祖先权限、剩余步数和有效耗时，以及继承的绝对截止约束。[Core 任务树准入](docs/wiki/architecture.md#core-任务树准入)
 
-`chat.task.max_concurrency` 设置同一 Core 内所有工作区和任务树共用的执行槽数量，默认 `2`，范围 `1`–`16`。父任务等待子任务时归还执行槽，结算后进入 FIFO 队尾。Native、Codex 和 Claude 可相互委派，单个执行槽即可运行 `Native → Codex → Native`、`Native → Claude → Codex` 或 `Native → Claude → Native` 三层任务树。直连 TUI 最多并行执行两个独立叶子任务。[Core 执行槽调度](docs/wiki/architecture.md#core-执行槽调度)
+`chat.task.max_concurrency` 设置同一 Core 内所有工作区和任务树共用的执行槽数量，默认 `2`，范围 `1`–`16`。父任务等待子任务时归还执行槽，结算后进入 FIFO 队尾。Native、Codex 和 Claude 可相互委派，单个执行槽即可运行 `Native → Codex → Native`、`Native → Claude → Codex` 或 `Native → Claude → Native` 三层任务树。[Core 执行槽调度](docs/wiki/architecture.md#core-执行槽调度)
 
 持久化 Core 中，Native、Codex 和 Claude 父节点均可通过任务工具的 `worktree: true` 为 Native 子节点申请同级 worktree。Core 在准入时固定父工作区的 Git 仓库与当前提交，在 `<config>/platform/v2/worktrees/<tree_id>-<task_id>` 以 detached HEAD 检出。内外仓各自管理 Git 登记，Core 只向已核验的目标仓登记，并拒绝从受管 worktree 再申请独立目录。隔离任务和共享该目录的后代只能用文件工具访问目录内的用户文件，`.git` 受保护，Shell 和 MCP 均禁用。分配确认后，目录在任务完成、失败、取消及 Core 重启后保留。[Core 同级 worktree](docs/wiki/architecture.md#core-同级-worktree)
 
@@ -139,9 +140,9 @@ Core 取消可从根任务或指定子树级联到活动后代。受影响的调
 | MCP 集成 | `mcp.enabled` |
 | 自动上下文压缩 | `chat.compaction.enabled` |
 
-关闭自动压缩后仍可使用 `/compact [重点]` 手动压缩。会话日志保留原始记录，并在同一次写入中保存摘要及其覆盖的末条记录锚点。[上下文与压缩](docs/wiki/architecture.md#上下文与压缩)
+TUI 的 `/compact` 仅提示使用自动压缩。Native 会话日志保留原始记录，并在同一次写入中保存摘要及其覆盖的末条记录锚点。[上下文与压缩](docs/wiki/architecture.md#上下文与压缩)
 
-只有主模型或已启用功能的凭证引用缺失才阻止启动；其他受影响模型标为不可用，选择时显示原因。配置、已解析凭证和解析错误均在启动时固定，修改后需重启。模型默认值和启用依赖见[配置文档](docs/wiki/configuration.md)。
+Core 在首次需要解析轮次选择的操作（包括发起轮次或交接预览 `prepare_handoff`）时读取并缓存配置快照。主模型或已启用功能缺少凭证时快照加载失败；其他受影响的模型在 Core 实际解析该模型时报告错误。修改 Core 已加载的配置或凭证后需重启 Core。[配置文档](docs/wiki/configuration.md)
 
 可选的顶层 `roles` 数组用于声明 `reviewer` 等自定义任务角色。`models` 按用途设置默认模型。[任务角色](docs/wiki/configuration.md#任务角色)
 
@@ -156,13 +157,31 @@ Core 取消可从根任务或指定子树级联到活动后代。受影响的调
 
 内置 `write` 和 `edit` 修改已有文件前，会校验本会话记录的 SHA-256 或显式传入的 `expected_sha256`。带证明的文件或父目录已删除时，修改会报删除冲突。新文件采用排他发布，若其他进程抢先创建则保留对方的文件。[文件工具](docs/wiki/tools.md#文件命令与网页)
 
-TUI 空闲时按 **Tab** 切换模式，**Ctrl+L** 选择模型，**Ctrl+S** 恢复会话。**Enter** 发送消息，运行中则排队补充要求；**Esc** 取消本轮。输入 `/help` 查看命令。
+### Core TUI
 
-TUI 要求输入和输出都连接到终端。脚本调用使用 `starscode run`，参数放在任务文本之前。用 `--driver native|codex|claude|acp` 选择后端，`--session T` 续接使用 32 位小写十六进制 ID 的 v2 树，或用 `--continue` 续接当前工作区最近活跃的树。`--json` 逐行输出 JSON 事件。[CLI 使用说明](docs/wiki/usage.md#cli)
+`starscode`、`starscode [TUI flags]` 和 `starscode tui [flags]` 均打开 Core TUI，输入和输出都须连接到终端。默认打开空白草稿，`--session T` 按 32 位小写十六进制 ID 打开当前工作区的 v2 根树，`--continue` 打开当前工作区最近活跃的树。`--model` 和 `--mode` 暂存下一轮选择。空白草稿首次发送时建树。输入 `/` 可浏览内置命令。[TUI 参数与命令](docs/wiki/usage.md#tui-操作)
 
-CLI 在 stderr 打印启动收据中的树 ID `T` 和轮次 ID `R`。持久模式下 Ctrl+C、SIGTERM 或输出管道关闭只结束跟随。用 `starscode attach [--json] T R` 继续跟随，用 `starscode cancel T R` 请求取消。CLI 会在 stderr 提示待批或待答事项，并等待其他客户端应答。[CLI 与 TUI 使用说明](docs/wiki/usage.md)
+| 按键或命令 | 行为 |
+| --- | --- |
+| `Ctrl+S` / `/sessions` / `/resume` | 列出工作区会话并切换 |
+| `Ctrl+L` / `/model` | 选择下一轮的后端和模型，支持手输 `provider/model` |
+| `Tab` / `/mode` | 暂存下一轮的 `agent` 或 `plan` 模式 |
+| `Ctrl+O` | 浏览并展开根输出块 |
+| `F5` | 浏览多级任务树 |
+| `F6` | 打开审批与提问卡片，按 `←` / `→` 切卡 |
+| `F7` | 查看当前视图中该轮的交接详情 |
 
-`starscode run --ephemeral` 在当前进程运行仅支持 Native 的 Core，树事件和对话均保存在内存中，退出时关闭。临时 TUI 使用自己的进程内会话存储，并跳过 TUI 日志，包括 Bubble Tea 的追踪和崩溃日志。工具权限继续由 `--mode` 控制。[执行边界](SECURITY.md)
+运行期间输入保留为所属树的草稿。轮次进入终态后，按 Enter 发出草稿。`/new` 和切换会话只离开当前视图，活动轮继续运行。在空闲树上提交暂存的后端变更或官方实例、模型变更时，会打开交接确认面板。在预览中按 `e` 编辑摘要。Native、Codex 和 Claude 支持交接。[根轮交接与后端切换](docs/wiki/architecture.md#根轮交接与后端切换)
+
+运行视图中，Esc 优先收起面板或补全候选。收起后按 Esc 发起取消当前轮的确认，再按 Esc 或 Enter 确认。持久模式下，`Ctrl+C`、`/quit` 和可捕获的关窗信号直接断开，活动轮继续运行。若当前视图有已知活动轮且 stderr 可写，TUI 退出备用屏并恢复终端后，向 stderr 输出包含完整 ID 的 `starscode attach T R` 和 `starscode cancel T R`。执行提示中的命令时使用同一个 `STARSCODE_HOME`。[TUI 退出与取消](docs/wiki/usage.md#退出与取消)
+
+### CLI 与临时模式
+
+脚本调用使用 `starscode run`，参数放在任务文本之前。用 `--driver native|codex|claude|acp` 选择后端。`run` 与 TUI 使用相同的 v2 会话目标参数。`run --json` 和 `attach --json` 逐行输出 JSON 事件。[CLI 使用说明](docs/wiki/usage.md#cli)
+
+CLI 在 stderr 打印启动收据中的树 ID `T` 和轮次 ID `R`。持久模式下 Ctrl+C、SIGTERM 或输出管道关闭只结束跟随。用 `starscode attach [--json] T R` 继续跟随，用 `starscode cancel T R` 请求取消。持久 CLI 会在 stderr 提示待批或待答事项，并等待其他客户端应答。[CLI 与 TUI 使用说明](docs/wiki/usage.md)
+
+`starscode tui --ephemeral` 和 `starscode run --ephemeral` 分别在客户端进程内运行仅支持 Native 的 Core。树和对话保存在内存中，退出时一并释放，运行数据零落盘、退出零接管和取消提示。临时 TUI 为根任务与子任务启用 Native `ask_user`，临时 CLI 默认关闭。`--ephemeral`、`--session` 和 `--continue` 两两互斥。工作区工具权限继续由 `--mode` 控制。[临时会话](docs/wiki/database.md#临时会话)
 
 ## 文档
 
@@ -173,9 +192,9 @@ CLI 在 stderr 打印启动收据中的树 ID `T` 和轮次 ID `R`。持久模�
 - [架构](docs/wiki/architecture.md)、[Provider 适配](docs/wiki/provider-protocols.md)、[会话存储](docs/wiki/database.md)
 - [贡献指南](CONTRIBUTING.md)、[发布流程](docs/release.md)
 
-CLI 通过 IPC 1.6 连接或按需启动本机 Core，TUI 仍直接调用进程内的 `agent.Engine`。可选能力通过显式装配和启动开关组合。从源码移除能力还需调整对应配置、提示和界面入口。[模块边界](docs/wiki/architecture.md#模块边界与可选能力) · [当前待办](docs/backlog/current.md)
+Core TUI 协商 IPC 1.7，必需 `tree` 和 `root_view`，可选 `latest_root`、`list_roots`、`turn_selection`、`human_interactions` 和 `turn_handoff`。`run`、`attach`、`cancel` 和临时 CLI 使用 IPC 1.6，五项必需能力为 `tree`、`turn_selection`、`turn_rules`、`human_interactions` 和 `latest_root`。[本机 IPC 线协议](docs/wiki/architecture.md#本机-ipc-线协议) · [当前待办](docs/backlog/current.md)
 
-持久 CLI 使用 `platform/v2/trees/` 下的 v2 树和 `platform/v2/native-sessions/` 下的 Core 私有 Native Store。`starscode sessions` 和 `starscode sessions check` 仍读取 TUI 使用的 `sessions/` 旧 Store。接管 v2 轮次使用启动收据中的 `T R`。[会话存储](docs/wiki/database.md)
+持久 TUI 和 CLI 会话都使用 `platform/v2/trees/` 下的树和 `platform/v2/native-sessions/` 下的 Core 私有 Native Store。TUI 的会话选择器可浏览 v2 根树。旧命令 `starscode sessions` 和 `starscode sessions check` 读取 `sessions/` 下的 v1 文件。[会话存储](docs/wiki/database.md)
 
 Core 支持本机 IPC 1.7，提供有界 JSON 帧、版本协商、幂等命令以及可恢复的树订阅。协商 `turn_deadline` 后可用可选的 `start_turn.timeout_ms`（1–86400000 毫秒）设置服务端墙钟截止。`turn_rules` 支持分页查询已提交的规则摘要和投递状态。[本机 IPC 线协议](docs/wiki/architecture.md#本机-ipc-线协议)
 

@@ -4,7 +4,7 @@
 
 ## 本机平台演进
 
-M3.1–M4.2 已交付，M4.3 根轮接入已实现。生产 Driver 为 `native`（默认）、`codex`、`claude` 和 `acp`。
+M3.1–M3.5、M4.1–M4.2 已交付，M4.3 根轮接入已实现。生产 Driver 为 `native`（默认）、`codex`、`claude` 和 `acp`。
 
 M3.1 增加官方实例声明、认证目录和最小子进程环境装配。M3.2 增加交互式 stdio 托管和 Core 自有 Git 命令的整树回收。M3.3 支持 Codex app-server 生命周期、版本与策略核验、官方线程绑定、规则投递和事件投影。[官方实例环境与认证隔离](../wiki/architecture.md#官方实例环境与认证隔离) · [受管子进程启动与回收](../wiki/architecture.md#受管子进程启动与回收) · [Codex app-server 驱动](../wiki/architecture.md#codex-app-server-驱动)
 
@@ -20,28 +20,21 @@ M4.3 接入本机 ACP v1 根轮，支持 Kimi Code CLI `2.9.1` 的隔离启动�
 
 M1.9 通过本机 IPC 1.6 提供按工作区查询最近活跃 v2 根线程的只读接口 `latest_root`。[最近根查询](../wiki/architecture.md#最近根查询)
 
-M3.5C 已提供 IPC 1.7 的 `root_view`。客户端可按工作区和树 ID 读取当前已提交首屏，并从其树头直接订阅。[根线程首屏查询](../wiki/architecture.md#根线程首屏查询)
-
-M3.5E 已提供 IPC 1.7 的独立能力 `list_roots`。客户端可只读查询工作区最近活跃的最多 50 棵已提交 v2 根树。[工作区根列表查询](../wiki/architecture.md#工作区根列表查询)
-
 M1.4 已实现 CLI 的 Core 接入，包括按需后台启动、`run` 的 v2 最近根续接、`attach`、`cancel` 和 Native 临时内存 Core。CLI 可观察人工待项。[CLI 使用说明](../wiki/usage.md#cli)
 
 | 范围 | 待实现 |
 | --- | --- |
-| TUI Core 接入（阶段 3） | 将 TUI 接入本机线协议，支持按需启动 Core、订阅并接管活动轮次，以及查看和应答人工待项。[IPC 人工交互能力](../wiki/architecture.md#本机-ipc-线协议) |
-| TUI 根线程入口（M3.5） | 将默认 TUI 入口切换到 Core，启用最近根查询、会话列表和从首屏 `head_seq` 衔接的订阅。 |
+| TUI 完整历史（M3.6） | 按游标分页加载完整的会话历史，提供有界滚动窗口，保留消息、思考和工具结果的顺序及折叠行为。 |
+| 阶段 3 遗留清理（M3.6 后） | 移除旧 `sessions`、`sessions check` 和 `db check` 命令、旧直连 TUI 实现，以及 `v1_bridge.go` 与 `v1_history.go`。 |
 | ACP 交接（M4.3H） | 接入 ACP 根轮双向交接，包括转出、转入、同实例换模与跨实例切换。 |
 | ACP 宿主子任务 MCP（M4.3T） | 接入 ACP 宿主子任务 MCP，核验任务派发及 ACP 子节点准入。 |
 | Windows 桌面端 | 用 Tauri 2 提供桌面薄壳，通过本机 IPC 查看活动轮次并应答人工待项。桌面端与 TUI 可接管同一轮次。 |
-
-CLI 拆分、超时与退出码及 TUI 会话分页可独立评估，暂缓项的行为变更逐项确认。
 
 ## 可独立评估的精简
 
 | 范围 | 最小方案 | 完成边界 |
 | --- | --- | --- |
-| [CLI](../../cmd/starscode/main.go) | 按入口职责将会话列表、完整性检查及其旧别名移到同包文件。单独评估轮次超时和脚本退出码。 | 保留离线操作与现有命令入口。超时语义和退出码约定在实施前确认。 |
-| [TUI 会话恢复](../../internal/tui/tui.go) | 用 `Store.PageBefore` 先加载最近一页，上翻时增量加载旧消息 | 保留消息、思考和工具结果的显示顺序及折叠行为。 |
+| [CLI](../../cmd/starscode/main.go) | 单独评估轮次超时和脚本退出码。 | 超时语义和退出码约定在实施前确认。 |
 | [Agent 装配](../../internal/agent/engine.go)、[主循环](../../internal/agent/loop.go) | 收拢可选能力的初始化、提示、运行结束与关闭接入点 | 使用具体结构体和显式调用；保留执行、持久化和压缩顺序。 |
 
 ## 本机平台首版后评估

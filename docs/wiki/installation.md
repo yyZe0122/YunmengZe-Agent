@@ -30,7 +30,7 @@ starscode version
 
 后续更新执行 `brew update`，再执行 `brew upgrade --cask yyZe0122/tap/starscode`；卸载程序执行 `brew uninstall --cask yyZe0122/tap/starscode`。Linux 可使用下方用户安装器或直接下载发布包。
 
-两个包管理器均安装发布的 `starscode`，不需要本地 Go；配置目录为 `$STARSCODE_HOME` 或 `~/.starscode`，会话保存在其 `sessions/` 子目录。清单：[Scoop](https://github.com/yyZe0122/scoop-bucket/blob/main/starscode.json)、[Homebrew](https://github.com/yyZe0122/homebrew-tap/blob/main/Casks/starscode.rb)。
+两个包管理器均安装发布的 `starscode`，无需本地 Go。运行配置目录由 `STARSCODE_HOME` 指定，默认为 `~/.starscode`。持久 Core 将会话树写入配置目录下的 `platform/v2/trees/`。[Scoop 清单](https://github.com/yyZe0122/scoop-bucket/blob/main/starscode.json) · [Homebrew 清单](https://github.com/yyZe0122/homebrew-tap/blob/main/Casks/starscode.rb) · [会话存储](database.md)
 
 ## 从源码构建
 
@@ -43,7 +43,7 @@ starscode version
 | 构建并安装 | `make install` | `./scripts/dev.ps1 -Action install` |
 | 卸载程序 | `make uninstall` | `./scripts/dev.ps1 -Action uninstall` |
 
-源码安装只提示 PATH。Unix 默认安装到 `~/.local/bin`，支持 `PREFIX` / `BINDIR`。Windows 支持 `-InstallDir` / `STARSCODE_INSTALL_DIR`，默认目录见下表。卸载保留配置和 `sessions/`。
+源码安装只提示 PATH。Unix 默认安装到 `~/.local/bin`，支持 `PREFIX` / `BINDIR`。Windows 支持 `-InstallDir` / `STARSCODE_INSTALL_DIR`，默认目录见下表。卸载保留配置目录及其中的会话数据。
 
 源码：[Makefile](../../Makefile)、[dev.ps1](../../scripts/dev.ps1)。
 
@@ -84,7 +84,7 @@ irm https://raw.githubusercontent.com/yyZe0122/StarsCode/main/packaging/scripts/
 
 StarsCode 默认使用 `~/.starscode`，可用 `STARSCODE_HOME` 指定配置目录。项目规则和技能从 `<workspace>/.starscode/` 加载。旧版 `YunmengZe-Agent`（`ymz`）的 `~/.yunmengze` 仅在显式指定时使用。
 
-升级前，先退出所有使用旧配置目录或目标目录的进程，再备份整个旧配置目录。备份完成后，从下列两种方式中选一种。两种方式都能沿用配置和文件会话，`events.jsonl` 与 `meta.json` 的格式兼容。
+升级前，先退出所有使用旧配置目录或目标目录的客户端，等待活动轮结束和持久 Core 空闲退出，再备份整个旧配置目录。下列两种方式均保留原配置和 `sessions/` 中的 v1 会话。Core TUI 的会话选择器使用当前工作区的 v2 根树。[会话存储](database.md#从旧版迁移)
 
 - **沿用旧目录**。安装和运行前将 `STARSCODE_HOME` 指向旧配置目录。Linux / macOS 用 `export STARSCODE_HOME="$HOME/.yunmengze"`，Windows PowerShell 用 `$env:STARSCODE_HOME = Join-Path $env:USERPROFILE '.yunmengze'`。
 - **迁移到默认目录**。将整个旧配置目录迁到 `~/.starscode`。如果安装器或新版已创建该目录，先备份并移开现有目标目录。
@@ -97,12 +97,14 @@ StarsCode 默认使用 `~/.starscode`，可用 `STARSCODE_HOME` 指定配置目�
 
 ## 首次启动
 
-1. 在交互式终端的工作目录运行 `starscode`。没有交互式终端时，用 `starscode config validate` 初始化。程序会在 `$STARSCODE_HOME` 或 `~/.starscode` 创建缺失的 `agent.json`、`env`、`AGENTS.md`。
-2. 默认模型为 `deepseek1/deepseek-chat`。在生成的 env 中填写 `DEEPSEEK1_API_KEY`，或按[配置说明](configuration.md)更换 provider。缺少密钥时首次启动会报错，模板已生成。
-3. 执行 `starscode config validate` 检查本地配置与已启用功能的依赖，再运行 `starscode --mode plan`。配置检查只在本地进行。脚本使用 `starscode run "任务"`，TUI 要求 stdin 和 stdout 都连接到终端。
+1. 用 `starscode config validate` 在 `STARSCODE_HOME`（默认 `~/.starscode`）创建缺失的 `agent.json`、`env` 和运行规则模板。
+2. 在生成的 `env` 中填写默认模型 `deepseek1/deepseek-chat` 需要的 `DEEPSEEK1_API_KEY`，或按配置说明更换 provider。模板生成后，配置检查会报告缺少的密钥。[配置说明](configuration.md)
+3. 再次执行 `starscode config validate`，通过本地检查后在工作目录运行 `starscode`、`starscode --mode plan` 或 `starscode tui --mode plan`，三种方式均进入 Core TUI。stdin 和 stdout 都须连接到终端。脚本使用 `starscode run "任务"`。
 
-已有配置时，可用 `starscode tui --ephemeral` 或 `starscode run --ephemeral "任务"` 将会话保留在内存中，适用于只读配置目录。此模式要求已有 `agent.local.json` 或 `agent.json`，跳过模板和日志写入。见[命令用法](usage.md)。
+持久 TUI 和轮次 CLI 连接同一 `STARSCODE_HOME` 对应的 Core，首次启动 Core 时只读检查已有配置。缺少配置时会提示执行 `starscode config validate`。`--config-dir` 是内部 `core serve` 的专用参数。[配置加载](configuration.md#加载与密钥)
 
-技能、子任务、网页和 MCP 默认开启，关闭对应开关会保留已有会话。启动时检查主模型及已启用功能所需的凭证。修改配置或密钥后需重启。MCP stdio 在启用并调用时需要对应服务程序。见[配置说明](configuration.md)。
+已有 `agent.local.json` 或 `agent.json` 时，可用 `starscode tui --ephemeral` 或 `starscode run --ephemeral "任务"` 启动仅保留内存会话的 Native Core。临时模式读取现有配置，跳过运行数据和日志写入。退出时释放内存会话，且无接管提示。临时 TUI 启用 Native `ask_user`，临时 CLI 默认关闭。[命令用法](usage.md)
 
-源码：[CLI](../../cmd/starscode/main.go)、[配置初始化](../../internal/providerconfig/ensure.go)。
+技能、子任务、网页和 MCP 默认开启，关闭对应开关会保留已有会话。Core 在首次需要解析轮次选择的操作（包括发起轮次或交接预览）时加载并缓存快照，同时检查主模型及已启用功能所需的凭证。修改已加载的配置或密钥后需让 Core 退出并重新启动。MCP stdio 在启用并调用时需要对应服务程序。[配置说明](configuration.md)
+
+[CLI 入口](../../cmd/starscode/main.go) · [Core TUI 装配](../../cmd/starscode/tui.go) · [配置初始化](../../internal/providerconfig/ensure.go)

@@ -4,12 +4,14 @@
 
 ## 加载与密钥
 
-- `STARSCODE_HOME` 指定配置目录，默认使用 `~/.starscode`。相对路径基于启动目录。provider 配置只从配置目录加载。
+- 持久和临时 TUI、轮次 CLI 都使用 `STARSCODE_HOME` 指定配置目录，默认 `~/.starscode`。相对路径基于启动目录。`--config-dir` 是内部 `core serve` 的专用参数。provider 配置只从配置目录加载。
 - 优先 `agent.local.json`，其次 `agent.json`，两者不合并。JSON 解码最多读取 1 MiB，拒绝未知字段和多个顶层值。
 - 可选 `<config>/env` 使用 `KEY=value`，支持行首注释、`export ` 和一层引号，不执行 shell 展开。文件内容解析为本次加载的私有查找表，宿主进程环境保持原样。解析 Native 的 Provider、MCP 和 Web 配置中的 `{env:NAME}` 时，优先采用非空进程环境值，其次查表。[env 文件加载](../../internal/providerconfig/envfile.go) · [引用解析](../../internal/providerconfig/resolve.go)
-- 普通 TUI 与 `starscode config validate` 补齐缺失的配置模板，并复用探测到的配置路径和已加载的 `env`。`starscode run`（含 `--ephemeral`）只读加载已有配置和 `env`。首次从 CLI 启动时，配置缺失可先执行 `starscode config validate`。
-- provider 的 `apiKey` / `headers`、MCP 的 `env` / `headers`、当前搜索后端的 `searxng_url` / `tavily_key` 支持整个值为 `{env:NAME}` 或 `{file:path}`。相对文件基于配置目录，主模型或已启用功能的引用值缺失或为空时阻止启动；其他模型记录为不可用，选择时明确报错。不支持嵌入字符串。认证头的引用值应包含完整 `Bearer ...`。
-- 修改 JSON 或密钥后重启。启动一次读取 JSON、环境和密钥引用，固定为 Engine 快照；以后首次使用其他模型也不重读文件，启动时记录的解析失败也不会重试读取。禁用的 web / MCP 不解析专用密钥引用；未知 JSON 字段仍拒绝。适配器按模型引用惰性创建。已启用的技能在每次运行开始发现，正文按需读取。[文件技能](skills.md#文件技能)
+- 用 `starscode config validate` 补齐缺失的配置模板。首次启动持久 Core 或建立临时 Core 时只读检查已有配置。缺少配置时，提示在目标 `STARSCODE_HOME` 执行 `starscode config validate`。[首次启动](installation.md#首次启动)
+- provider 的 `apiKey` / `headers`、MCP 的 `env` / `headers`、当前搜索后端的 `searxng_url` / `tavily_key` 支持整个值为 `{env:NAME}` 或 `{file:path}`。相对文件基于配置目录，不支持嵌入字符串，认证头的引用值应包含完整 `Bearer ...`。凭证校验分三个时点：进入 Core TUI 时只需已有可读配置文件（或直接连接已运行的 Core），即使主模型缺密钥也可进入界面查看根树；通过 `Ctrl+L` 或 `/model` 暂存选择时，缺凭证的可选 Native 模型仍可暂存合法引用；当 Core 实际加载快照或解析该模型时（如发起轮次或交接预览），主模型或已启用功能缺凭证会阻止快照加载，其他缺凭证模型则返回明确解析错误。
+- Core 在首次需要解析轮次选择的操作（包括发起轮次或交接预览 `prepare_handoff`）时读取 JSON、环境和密钥引用。读取成功后，同一代 Core 的 Engine 共用快照（即使该次交接预览最终放弃），其中也保存各模型不可用的原因。修改已加载的 JSON 或密钥后需重启 Core。禁用的 web / MCP 不解析专用密钥引用，未知 JSON 字段会报错。适配器按模型引用惰性创建。已启用的技能在每次运行开始发现，正文按需读取。[Core 生命周期](architecture.md#core-生命周期) · [文件技能](skills.md#文件技能)
+
+TUI 可先连接已有 Core。模型选择器和 Native 补全从同一配置目录只读加载本地候选，读取失败时仍可手输模型，并通过已有 Core 查看轮次、发送消息及应答已协商的待项。轮次配置由 Core 校验。[TUI 使用说明](usage.md#tui-操作)
 
 全局 `<config>` 和项目 `<workspace>/.starscode` 各可放置默认 `AGENTS.md`，并用各自的 `agents/index.json` 配置 Provider 实例、完整模型引用和任务角色的规则。规则在每次根轮或子任务调用时读取。[运行规则](skills.md#运行规则) · [规则索引 Schema](../../configs/agents-index.schema.json)
 
@@ -85,7 +87,7 @@ HTTP 条目必填 `options` 对象并在其中提供 `baseURL`。`type: "claude"
 
 在协商 `turn_selection` 的本机 IPC 连接上设置 `start_turn.driver = "claude"`，并在 `start_turn.model` 填写 `claude-work/<模型名>`。完整引用按第一个 `/` 拆分，前缀须匹配声明为 `claude` 的实例，填写 `start_turn.provider` 时也须与前缀一致。引用两段均须为非空 UTF-8，且无首尾空白。模型段不得以 `-` 开头或含控制字符，余下内容原样传给 `--model`。非法引用返回 `invalid_selection`，实例缺失或 Driver 不匹配返回 `config_error`。普通续轮用树 ID 作为 `session_id` 并沿用绑定的实例和模型，变更官方实例或模型走根轮交接。[引用校验](../../internal/driver/selection.go) · [Claude 模型名校验](../../internal/driver/claude/driver.go) · [根轮选择](../../internal/core/selection.go) · [根轮交接](architecture.md#根轮交接与后端切换)
 
-轮次要求 `agent` 模式、Core 人工交互桥、`chat.max_iterations=0`，以及包含 `FileWrite | Shell | MCP` 的有效权限，因此须启用 `mcp.enabled`。Claude 进程的 MCP 服务限于有 `Task` 权限时注册的宿主工具。关闭 `chat.task.enabled` 或将新树的 `chat.task.max_depth` 设为 `0` 时，Claude 根轮只注册内置工具。续接时保留原工具注册权限。`chat.max_duration` 约束根轮及子任务的有效耗时，等待人工应答仅暂停发起调用的计时，`start_turn.timeout_ms` 及继承的绝对截止继续按墙钟推进。持久 `starscode run` 通过本机 Core 支持 `--driver native|codex|claude|acp`。TUI 目前在进程内直连 Native。[Claude 原生审批与提问](architecture.md#claude-原生审批与提问) · [Core 人工交互](architecture.md#core-人工交互) · [本机 IPC 线协议](architecture.md#本机-ipc-线协议)
+轮次要求 `agent` 模式、Core 人工交互桥、`chat.max_iterations=0`，以及包含 `FileWrite | Shell | MCP` 的有效权限，因此须启用 `mcp.enabled`。Claude 进程的 MCP 服务限于有 `Task` 权限时注册的宿主工具。关闭 `chat.task.enabled` 或将新树的 `chat.task.max_depth` 设为 `0` 时，Claude 根轮只注册内置工具。续接时保留原工具注册权限。`chat.max_duration` 约束根轮及子任务的有效耗时，等待人工应答仅暂停发起调用的计时，`start_turn.timeout_ms` 及继承的绝对截止继续按墙钟推进。持久 TUI 可在模型选择器选择官方实例，CLI 使用 `run --driver` 指定后端。[Claude 原生审批与提问](architecture.md#claude-原生审批与提问) · [Core 人工交互](architecture.md#core-人工交互) · [TUI 使用说明](usage.md#tui-操作)
 
 #### Kimi Code ACP 实例
 
@@ -119,7 +121,7 @@ HTTP 条目必填 `options` 对象并在其中提供 `baseURL`。`type: "claude"
 | `compact` | 通用摘要压缩 | 当前会话模型 |
 | `web` | web 子会话 | subagent → 父会话模型 |
 
-启动时解析已启用功能对应的用途槽凭证和模型设置。`models.subagent` 受 task 控制，`models.web` 需要 task 和 web 均启用，`models.compact` 受自动 compaction 控制。未配置的用途槽按表回退。关闭自动压缩后仍可手动压缩。需要通用摘要时，配置的 compact 模型不可用会报错。
+加载快照时解析已启用功能对应的用途槽凭证和模型设置。`models.subagent` 受 task 控制，`models.web` 需要 task 和 web 均启用，`models.compact` 受 `chat.compaction.enabled` 控制。未配置的用途槽按表回退。需要通用摘要时，配置的 compact 模型不可用会报错。
 
 新子会话显式指定的 `task.model` 优先于用途槽。续接子会话保留已绑定模型。网页搜索后端由 `chat.web.search` 控制。CLI / TUI 模型选择规则见[使用说明](usage.md)。
 
@@ -136,9 +138,9 @@ HTTP 条目必填 `options` 对象并在其中提供 `baseURL`。`type: "claude"
 | 字段 | 默认值 | 约束 |
 | --- | --- | --- |
 | `max_iterations` | `0` | 整数 0–256。省略或设为 0 时不限步数。正数限制 Native 本次提交共享的逻辑模型请求数，Core 对 Codex、Claude 和 ACP 调用拒绝有限步数 |
-| `max_duration` | `"30m"` | Go duration 字符串，范围 1 秒至 24 小时（含边界），如 `"1.5s"`、`"1m30s"`。TUI 问答等待时间从有效耗时中扣除 |
+| `max_duration` | `"30m"` | Go duration 字符串，范围 1 秒至 24 小时（含边界），如 `"1.5s"`、`"1m30s"`。人工交互期间仅暂停发起调用的有效耗时 |
 | `repeat_limit` | `3` | 整数 2–8。相同工具批次连续达到此次数，或两个不同批次交替达到此对数，结束当前 Native 会话运行 |
-| `compaction.enabled` | `true` | 自动压缩和超限重试；不关闭基础打包与手动压缩 |
+| `compaction.enabled` | `true` | 控制 Native 自动压缩和超限重试。基础上下文打包始终启用 |
 | `skills.enabled` | `true` | 技能发现、有界提示词目录、工具、补全和技能 slash 展开。规则与 `chat.commands` 独立可用 |
 | `task.enabled` | `true` | 子任务工具和委派提示 |
 | `task.max_concurrency` | `2` | 整数 1–16。同一 Core 代次内所有工作区和任务树共用这些执行槽，由同一 FIFO 队列发放 |
@@ -151,7 +153,7 @@ HTTP 条目必填 `options` 对象并在其中提供 `baseURL`。`type: "claude"
 | `web.searxng_url` | 空 | searxng 必填 HTTP(S) 基址，无 userinfo；末尾追加 `/search`，勿带尾斜杠或查询参数 |
 | `web.tavily_key` | 空 | tavily 必填密钥 |
 
-省略 `chat`、使用 `chat: null` 或省略单项时使用默认值。三个运行上限字段的显式 `null` 和错型值都会报错。Native 每次用户提交新建预算，父会话、子任务和自动压缩共享。手动 `/compact` 独立运行。Codex、Claude 和 ACP 根轮受 `max_duration` 和已设置的 IPC 墙钟截止约束，子任务受祖先余量及更早的截止约束。[执行流程](architecture.md#执行流程) · [Core 任务树准入](architecture.md#core-任务树准入) · [本机 IPC 线协议](architecture.md#本机-ipc-线协议)
+省略 `chat`、使用 `chat: null` 或省略单项时使用默认值。三个运行上限字段的显式 `null` 和错型值都会报错。Native 每次用户提交新建预算，父会话、子任务和自动压缩共享。TUI 的 `/compact` 仅提示使用自动压缩。Codex、Claude 和 ACP 根轮受 `max_duration` 和已设置的 IPC 墙钟截止约束，子任务受祖先余量及更早的截止约束。[执行流程](architecture.md#执行流程) · [Core 任务树准入](architecture.md#core-任务树准入) · [本机 IPC 线协议](architecture.md#本机-ipc-线协议)
 
 启动快照会校验 `chat.task.max_concurrency`、`chat.task.max_depth` 和 `chat.task.max_tree_nodes`，包括 `chat.task.enabled` 为 `false` 时。显式 `null`、非整数或越界值会导致配置加载失败，Core 返回 `config_error`。深度和节点数在树的首个新格式根轮冻结。执行槽数量取自本代 Core 的配置快照，重启后按新快照调度已有树的新轮次。[Core 任务树准入](architecture.md#core-任务树准入) · [执行槽调度](architecture.md#core-执行槽调度)
 

@@ -1,25 +1,27 @@
 # 会话存储
 
-TUI 将每个会话保存在旧 Store 的 `<config>/sessions/<sha256_hex(session_id)>/`。目录名是完整会话 ID 的小写 SHA-256。按完整 ID 恢复时直接定位文件，并使用会话保存的工作目录。`starscode sessions` 与 `starscode sessions check` 仍读取此 Store。工作区列表最多显示 200 条主会话，按更新时间倒序排列，时间相同时按 ID 升序。子会话由父会话通过 `task_id` 续接。
+持久 TUI 和轮次 CLI 使用 `<config>/platform/v2/trees/` 下的任务树。Core 换代时从树日志重放运行状态与生效绑定。Core 的 Native Store 位于 `<config>/platform/v2/native-sessions/<sha256_hex(session_id)>/`，按绑定的私有会话 ID 恢复模型上下文。此目录名由完整会话 ID 的小写 SHA-256 得出。[Core 生命周期](architecture.md#core-生命周期)
 
-持久 CLI 使用 `<config>/platform/v2/trees/` 下的任务树。Core 的私有 Native Store 使用同一会话文件格式，目录为 `<config>/platform/v2/native-sessions/<sha256_hex(session_id)>/`。Core 换代时从树日志重放运行状态与生效绑定，续接 Native 时以绑定的私有会话 ID 恢复模型上下文。续接根树使用 `starscode run --session T`，接管指定轮次使用启动收据中的 `T R`。[CLI 使用说明](usage.md#cli) · [Core 生命周期](architecture.md#core-生命周期)
+`starscode tui --session T` 按当前工作区打开 v2 根树视图并等待输入；`starscode run --session T "任务"` 则在该工作区的已有根树上直接发起新轮。TUI 的会话选择器显示工作区最近活跃的最多 50 棵根树。指定轮次可用 `/resume T R` 查看，或用 `starscode attach T R` 跟随。子会话由原父节点通过 `task_id` 续接。[CLI 与 TUI 使用说明](usage.md)
+
+旧命令 `starscode sessions` 与 `starscode sessions check` 读取 `<config>/sessions/<sha256_hex(session_id)>/` 中的 v1 文件。旧列表最多显示 200 条主会话，按更新时间倒序排列，时间相同时按 ID 升序。Native Store 与旧 Store 使用下述会话文件格式。
 
 | 文件 | 用途 |
 | --- | --- |
 | `events.jsonl` | 权威追加日志，每行是 UTF-8 JSON，包含格式版本 `v: 1`、事件和事件内容的 CRC32C。 |
 | `meta.json` | 可重建的缓存。保存会话小元数据、最后消息 ID、已覆盖字节偏移和边界 CRC、最近摘要和锚点偏移。缓存自身也有 CRC32C。 |
-| `turn.lock` | 会话运行、手动压缩和配置更新使用的互斥锁。 |
+| `turn.lock` | 会话运行和配置更新使用的互斥锁。 |
 | `io.lock` | 追加、截断和测量读取边界时短暂持有的锁。 |
 
 日志记录创建、配置、消息和摘要事件。每个会话的消息 ID 从 1 严格递增，消息保存正文、工具调用、提供方回放块与用量。空标题取首条非空用户正文的前 80 个 Unicode 码点。创建、配置和消息使用 UTC RFC3339Nano。追加消息和配置变更推进列表时间。通用压缩记录文字摘要和锚点，原生压缩还保存完整回放窗口。摘要更新保留列表时间和原消息。
 
 ## 临时会话
 
-`starscode run --ephemeral` 使用内存树日志和独立的 Native 内存 Store，退出时一并释放。临时 CLI 只读现有配置，跳过 `platform/v2/trees/`、`platform/v2/native-sessions/`、端点锁和运行日志的创建。临时 TUI 使用自己的进程内会话存储，可用 `/new` 新建会话，并通过 Ctrl+S 或 `/resume` 切换本进程的会话。工作区工具权限由 `--mode` 控制。[内存树日志](../../internal/session/tree_memory.go) · [内存会话存储](../../internal/session/memory.go)
+`starscode tui --ephemeral` 和 `starscode run --ephemeral` 各有一个进程内 Native Core，树日志和 Native Store 均在内存中。临时模式只读现有配置，不创建树目录、会话目录、端点锁或运行日志，退出时释放内存且无接管提示。临时 TUI 的 `/new`、`/sessions`、`/resume` 共用该实例。临时 TUI 启用根任务和子任务的 `ask_user`，临时 CLI 默认关闭。工作区工具权限由 `--mode` 控制。[内存树日志](../../internal/session/tree_memory.go) · [内存会话存储](../../internal/session/memory.go) · [临时 Core](../../internal/core/ephemeral.go)
 
 ## 写入、恢复与检查
 
-文件存储和内存存储在写入前校验文本的 UTF-8 以及回放数据的 JSON，文件存储还会校验编码后的事件行。新会话先在临时目录写入并同步日志和锁文件。Linux 和 macOS 准备 `sessions/` 时从内到外同步新建目录和最近已存在的祖先目录，`sessions/` 已存在时同步自身和父目录。重命名发布前同步临时会话目录，发布后再次同步 `sessions/`。Windows 使用带 `MOVEFILE_WRITE_THROUGH` 的 `MoveFileEx` 在 `sessions/` 内重命名发布目录。
+文件存储和内存存储在写入前校验文本的 UTF-8 以及回放数据的 JSON，文件存储还会校验编码后的事件行。新会话先在临时目录写入并同步日志和锁文件。Linux 和 macOS 准备会话根目录时从内到外同步新建目录和最近已存在的祖先目录，根目录已存在时同步自身和父目录。重命名发布前同步临时会话目录，发布后再次同步会话根目录。Windows 使用带 `MOVEFILE_WRITE_THROUGH` 的 `MoveFileEx` 在会话根目录内重命名发布目录。
 
 上述断电耐久性要求单机本地文件系统正常执行同步，且配置根目录及其祖先目录已经稳定落盘。首次新建多级配置目录（如嵌套 `STARSCODE_HOME`）后随即发生整机掉电时，首个会话目录项可能丢失。
 
@@ -29,13 +31,13 @@ TUI 将每个会话保存在旧 Store 的 `<config>/sessions/<sha256_hex(session
 
 读取遇到完整坏行、CRC32C 失配或越序消息时返回会话和字节偏移。`starscode sessions check` 只读扫描全部会话，校验事件版本、CRC32C、JSON、消息顺序、摘要锚点与缓存偏移，并报告残缺尾行。缺失缓存或一致但落后的缓存可由日志恢复，完整性检查通过。
 
-主循环按消息 ID 读取摘要锚点后的历史。`PageBefore` 从日志末尾或上翻游标反向分块读取，返回按消息 ID 升序排列的一页记录。TUI 恢复时仍加载全量历史。
+Native 主循环按消息 ID 读取摘要锚点后的历史。TUI 通过 `root_view` 取得根轮状态和有界回复节选，再从 `head_seq` 订阅提交后的事件。[首屏回放与确认](#首屏回放与确认)
 
 ## 会话锁与工具结果恢复
 
-Linux 和 macOS 使用 `flock`，Windows 使用 `LockFileEx`。同一会话的运行、手动压缩和模式或模型更新互斥。运行中的追加和摘要写入须携带当前锁持有人的 token。关闭 Store 会中断正在等待 `io.lock` 修复尾行的取锁操作，释放 `turn.lock` 后才返回。正常结束时释放锁，进程崩溃时由内核回收。
+Linux 和 macOS 使用 `flock`，Windows 使用 `LockFileEx`。同一会话的运行和模式或模型更新互斥。运行中的追加和摘要写入须携带当前锁持有人的 token。关闭 Store 会中断正在等待 `io.lock` 修复尾行的取锁操作，释放 `turn.lock` 后才返回。正常结束时释放锁，进程崩溃时由内核回收。
 
-主循环和手动压缩取得锁后，从摘要锚点之后倒查尾部工具批次，按原调用顺序为缺失 ID 补写 `outcome_unknown`。恢复中断后再次运行时继续补写剩余 ID。`outcome_unknown` 表示外部副作用未知。因前序保存失败而跳过的调用记录为 `not_executed`。日志保留实际追加顺序。常规模型请求和 Responses 原生压缩在请求视图中按原调用顺序配对工具结果。 [请求视图](../../internal/contextpack/repair.go)
+主循环取得锁后，从摘要锚点之后倒查尾部工具批次，按原调用顺序为缺失 ID 补写 `outcome_unknown`。恢复中断后再次运行时继续补写剩余 ID。`outcome_unknown` 表示外部副作用未知。因前序保存失败而跳过的调用记录为 `not_executed`。日志保留实际追加顺序。常规模型请求和 Responses 原生压缩在请求视图中按原调用顺序配对工具结果。[请求视图](../../internal/contextpack/repair.go)
 
 ## v2 树事件日志
 
@@ -147,6 +149,8 @@ M1.3–M2.5 的已有树按各自的历史格式重放。旧代轮次缺少 `run
 
 ## v1 历史与续写分支
 
+下列 API 是仓库中保留的内部历史实现。当前 Core TUI 和轮次 CLI 按工作区查询与续接 v2 根树。
+
 内部 `session.History` 在打开时只解析路径。`ListV1` 按工作区列出最多 200 条根会话，按更新时间倒序排列，同一时间按原 ID 升序。`ReadV1` 从权威日志还原会话、摘要、回放和全部消息，也可浏览子会话或按锚点读取冻结前缀。`NewMemoryHistory` 复制调用方提供的 v1 文件字节，并在内存中读历史和追加 v2 事件。源码见[历史读取](../../internal/session/v1_history.go)。
 
 旧 ID 按原样匹配。恰为 32 位小写十六进制时，v2 候选树沿用该 ID，否则使用原 ID 的 SHA-256 十六进制值的前 32 位。`ResolveRoot` 只读定位旧根会话、已发布分支或原生 v2 树。`ResumeRoot` 首次续写时持有旧 `turn.lock` 的共享锁，以预期序号 0 提交一条 `v1.branch`。该事件保存原 ID、会话元数据、末条完整事件的字节边界和包含末尾 LF 的前缀 SHA-256。消息正文、摘要和回放保存在原 v1 日志。
@@ -155,12 +159,12 @@ M1.3–M2.5 的已有树按各自的历史格式重放。旧代轮次缺少 `run
 
 ## 备份
 
-退出所有使用该配置目录的进程后，复制整个配置目录，包括 `sessions/`、已创建的 `platform/v2/trees/` 和 `platform/v2/native-sessions/`，以及配置、规则和技能。
+退出使用该配置目录的客户端并等待持久 Core 空闲退出后，复制整个配置目录，包括 `platform/v2/trees/`、`platform/v2/native-sessions/`、已有的 `sessions/`，以及配置、规则和技能。
 
 ## 从旧版迁移
 
 从旧版 `YunmengZe-Agent`（`ymz`）切换时，`events.jsonl` 和 `meta.json` 格式兼容。用 `STARSCODE_HOME` 沿用旧配置目录，或把配置目录和 `sessions/` 一起迁到 `~/.starscode`。操作步骤见[安装与启动](installation.md#从旧版迁移)。
 
-TUI 的 `--continue` 按当前目录匹配旧会话，`tui --session ID` 使用旧会话记录的工作区。持久 CLI 的 `run --continue` 与 `run --session T` 均由 Core 按 v2 根树记录核对当前工作区身份。[最近根查询](architecture.md#最近根查询)
+Core TUI 和轮次 CLI 的 `--continue` 均按 v2 根树查询当前工作区，`--session T` 核对目标树与当前工作区的身份。可用 `starscode sessions` 列出旧会话，用 `starscode sessions check` 检查 `sessions/` 下的旧文件。[最近根查询](architecture.md#最近根查询) · [首屏查询](architecture.md#根线程首屏查询)
 
 源码入口 [会话 Store](../../internal/session/store.go)、[文件日志](../../internal/session/file.go)、[元数据缓存](../../internal/session/meta.go)、[会话锁](../../internal/agent/lease.go)。

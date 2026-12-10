@@ -1,6 +1,6 @@
 # 架构与上下文
 
-`starscode` 同时提供 CLI、TUI 和按需启动的本机 Core。`run`、`attach` 和 `cancel` 通过 IPC 1.6 操作 v2 轮次。TUI 仍直接使用进程内的 `agent.Engine`，默认把会话保存在 `<config>/sessions/`。
+`starscode` 同时提供 CLI、TUI 和按需启动的本机 Core。`starscode`、`starscode [TUI flags]` 和 `starscode tui [flags]` 都进入 Core TUI，通过 IPC 1.7 操作 v2 根树。轮次 CLI 通过 IPC 1.6 操作同一 Core。持久 Core 将树日志写入 `<config>/platform/v2/trees/`。[CLI 与 TUI 使用说明](usage.md)
 
 ## 代码对应关系
 
@@ -15,7 +15,7 @@
 | [internal/core](../../internal/core/core.go) | 按需装配工作区 Engine、管理运行租约、发布已提交树事件和关闭本机端点 |
 | [internal/localipc](../../internal/localipc/protocol.go) | 已连接流上的线协议、命令回执与树订阅 |
 | [internal/localipc/endpoint](../../internal/localipc/endpoint/endpoint.go) | Windows 命名管道与 Linux、macOS Unix 域套接字的单实例监听、双方身份校验与拨号启动协调 |
-| [internal/tui](../../internal/tui/) | 输入、选择器、问答与消息呈现 |
+| [internal/tui](../../internal/tui/core.go) | Core 客户端、输入草稿、会话和模型选择、输出及交互面板 |
 | [internal/agent](../../internal/agent/) | 装配、模型循环、可选功能、子会话与压缩 |
 | [internal/session](../../internal/session/store.go) | 会话、消息、摘要、会话锁、v1 历史读取与 v2 树事件存储 |
 | [internal/tools](../../internal/tools/) | 工具注册、权限检查、文件、shell、web |
@@ -32,23 +32,23 @@
 
 ## 模块边界与可选能力
 
-Engine 的会话 Store 为私有成员，Core 和直连 TUI 通过 Engine 管理 Native 会话。`starscode sessions` 与 `starscode sessions check` 直接只读打开 TUI 使用的旧 Store，无需模型密钥。[会话操作](../../internal/agent/sessions.go) · [会话存储](database.md)
+Engine 的会话 Store 为私有成员，Core 通过 Engine 管理 Native 会话。TUI 通过本机 IPC 查询和订阅 v2 根树。`starscode sessions` 与 `starscode sessions check` 只读打开 `sessions/` 下的 v1 Store，无需模型密钥。[会话操作](../../internal/agent/sessions.go) · [会话存储](database.md)
 
 同包的 `session.TreeLog` 提供 v2 树事件的单条提交与快照分页。磁盘后端按树持有 `io.lock`，以 `commit.json` 确定 `events.jsonl` 的已提交范围。读者取得标记和文件句柄后在锁外扫描。内存后端按树校验预期序号，并保留快照打开时的提交边界。[v2 树事件日志](database.md#v2-树事件日志)
 
-`session.History` 只读重放 v1 日志并定位根会话。首次续写在旧会话的共享运行锁内捕获日志边界，将锚点作为唯一候选树的首事件提交。后续续接从该事件确定归属、重新校验旧日志的冻结前缀，再返回可追加的树号。[v1 历史与续写分支](database.md#v1-历史与续写分支)
+仓库保留 `session.History` 的旧日志读取与续写实现。当前 Core TUI 和轮次 CLI 使用 v2 根树。[v1 历史与续写分支](database.md#v1-历史与续写分支)
 
 [features.go](../../internal/agent/features.go)是显式装配入口；文件和 shell 是基础工具，其余能力分别装配。关闭开关时仍保留已保存会话与 plan 的执行限制。
 
 | 能力 | 装配与边界 | 关闭后的行为 |
 | --- | --- | --- |
 | 技能 | 每次运行复用一次发现结果。[feature_skills.go](../../internal/agent/feature_skills.go) | 跳过目录扫描、提示词目录、技能工具、补全和技能展开 |
-| 子任务 | Core 派发 Native、Codex 和 Claude 子任务，直连路径同步执行 Native 叶子。[Native 工具](../../internal/agent/feature_task.go) · [Codex 动态工具](../../internal/driver/codex/tasks.go) · [Claude SDK MCP 工具](../../internal/driver/claude/mcp.go) | Native 跳过 task 注册和委派提示，Codex 和 Claude 的新会话跳过宿主任务工具注册 |
+| 子任务 | Core 派发 Native、Codex 和 Claude 子任务。[Native 工具](../../internal/agent/feature_task.go) · [Codex 动态工具](../../internal/driver/codex/tasks.go) · [Claude SDK MCP 工具](../../internal/driver/claude/mcp.go) | Native 跳过 task 注册和委派提示，Codex 和 Claude 的新会话跳过宿主任务工具注册 |
 | Web | [feature_web.go](../../internal/agent/feature_web.go)；工具只接收自身 WebConfig | 不注册搜索 / 提取，也不创建或恢复 web 子任务 |
 | MCP | [mcp.go](../../internal/agent/mcp.go)；按会话 / 服务缓存连接，由 Engine 统一关闭 | 不注册工具、不解析专用依赖或连接服务 |
-| 自动压缩 | [compact.go](../../internal/agent/compact.go)与主循环 | 不自动摘要或超限重试；手动压缩和基础打包仍可用 |
+| 自动压缩 | [compact.go](../../internal/agent/compact.go) 与 Native 主循环 | 跳过自动摘要和超限压缩重试，保留基础上下文打包 |
 
-启动开关控制初始化和注册。Engine 持有 MCP 连接并负责关闭，主循环引用技能目录和 task 提示，执行器按声明顺序保存工具结果。TUI 读取 Engine 暴露的配置、角色和模型目录。移除能力时需一并调整对应接入点。[Engine](../../internal/agent/engine.go) · [主循环](../../internal/agent/loop.go) · [工具执行](../../internal/agent/execution.go)
+启动开关控制初始化和注册。Engine 持有 MCP 连接并负责关闭，主循环引用技能目录和 task 提示，执行器按声明顺序保存工具结果。TUI 从 `STARSCODE_HOME` 只读加载模型和 Native 补全候选，并由 Core 解析轮次选择。移除能力时需一并调整对应接入点。[Engine](../../internal/agent/engine.go) · [主循环](../../internal/agent/loop.go) · [工具执行](../../internal/agent/execution.go) · [TUI 模型选择](../../internal/tui/core_model_picker.go)
 
 | 从源码移除的能力 | 需要同步处理的接入点 | 保留的主干 |
 | --- | --- | --- |
@@ -56,7 +56,7 @@ Engine 的会话 Store 为私有成员，Core 和直连 TUI 通过 Engine 管理
 | 子任务 | Native、Codex 与 Claude 的 task 注册与执行入口、Core 派发、委派提示、subagent / web 角色依赖、子任务事件呈现 | 根会话运行与现有子会话数据 |
 | Web | feature_web、tools 中搜索 / 提取实现、web 配置、task 的 web kind | shell 和 MCP 各自的联网能力 |
 | MCP | agent/mcp、Engine 连接字段与关闭逻辑、internal/mcp、MCP 配置和引用值解析 | 本地工具注册与执行 |
-| 自动压缩 | 主循环触发条件、超限重试、对应配置和角色依赖判断 | 基础上下文打包；手动压缩仍需要 compact 实现和摘要存储 |
+| 自动压缩 | 主循环触发条件、超限重试、对应配置和角色依赖判断 | 基础上下文打包、已保存的消息与摘要 |
 
 必要主干也有职责边界，但不能删除后仍保持完整 Agent 功能：CLI / TUI 负责交互，Agent 负责用例编排，session 负责会话持久化，providers 负责模型通信，tools 负责执行。替换这些实现时必须保留调用方实际使用的契约；不为“可拆卸”引入动态模块系统或为每个类型预建接口。待实施的解耦步骤见[当前审核与优化待办](../backlog/current.md)。
 
@@ -66,15 +66,15 @@ providers 不依赖 tools，tools 不依赖 providerconfig。session 负责会�
 
 ## Core 生命周期
 
-持久 CLI 拨号时如遇到 `ErrNotRunning`，会尝试通过当前二进制的内部入口 `core serve --config-dir` 启动后台 Core。监听胜者由操作系统用户和规范化配置目录确定，每次启动生成独立实例 ID。Core 与启动方终端的生命周期独立。[按需启动入口](../../cmd/starscode/core.go)
+持久 TUI 和轮次 CLI 通过 `STARSCODE_HOME`（默认 `~/.starscode`）选择本机端点。首次拨号遇到 `ErrNotRunning` 时，只读检查已有配置，再通过当前二进制的内部入口 `core serve --config-dir` 启动后台 Core。缺少配置时提示在目标目录执行 `starscode config validate`。监听胜者由操作系统用户和规范化配置目录确定，每次启动生成独立实例 ID。Core 与启动方终端的生命周期独立。[连接入口](../../cmd/starscode/core_connection.go) · [按需启动](../../cmd/starscode/core.go)
 
-启动、握手、`ping`、`status`、`latest_root`、`list_roots` 和 `root_view` 无需 Engine。首次有效轮次从现有配置只读加载快照，同一代的 Engine 共用该快照。实际目录相同的工作区路径共用一次 Engine 装配。缺少配置或凭证时，新轮次返回错误。会话 Store 保持在 Engine 内部，持久 Core 的 Native 会话存入 `<config>/platform/v2/native-sessions/`。[工作区装配](../../internal/core/workspace.go)
+启动、握手、`ping`、`status`、`latest_root`、`list_roots` 和 `root_view` 无需 Engine。首次需要解析轮次选择的操作（包括 `start_turn` 与 `prepare_handoff` 交接预览）会从现有配置只读加载并缓存快照，同一代的 Engine 共用该快照（即使预览后放弃交接）。实际目录相同的工作区路径共用一次 Engine 装配。缺少配置或凭证时，对应操作返回错误。会话 Store 保持在 Engine 内部，持久 Core 的 Native 会话存入 `<config>/platform/v2/native-sessions/`。[工作区装配](../../internal/core/workspace.go)
 
 每棵树同一时间持有一份运行租约。`start_turn` 提交并发布 `run.started` 后返回树 ID 和运行 ID。Driver 事件和 `run.finished` 按树序号追加，IPC 使用已提交事件的时间戳、序号和对应快照。快照按任务投影状态及截短正文。`status` 和 `root_view` 可装载冷树并建立订阅边界。新一代看到旧轮次尚无终态时返回 `run_unresolved`，后续查询重新读取日志。取消整轮须匹配树 ID 和运行 ID，轮次在 Driver 退出且终态发布后归还租约。[运行租约](../../internal/core/turn.go) · [树发布与重放](../../internal/core/tree.go)
 
-持久 Core 持续空闲 60 秒后停止接入并撤下监听端点。连接、待处理写请求、最近根与首屏查询、工作区装配和运行中的轮次都算活动。持久 CLI 断连只释放连接与订阅。空闲退出和宿主调用 `Close` 共用一次关停，从首次触发起给全部 Engine、官方 Driver 受管进程回收、终态补写和传输清理同一个 3 秒截止时间。超时返回可识别的截止错误，正在使用的存储由写者保留。[Core 关停](../../internal/core/core.go) · [轮次收尾](../../internal/core/scheduler_turn.go)
+持久 Core 持续空闲 60 秒后停止接入并撤下监听端点。连接、待处理写请求、最近根与首屏查询、工作区装配和运行中的轮次都算活动。持久 TUI 或 CLI 断连只释放连接与订阅。空闲退出和宿主调用 `Close` 共用一次关停，从首次触发起给全部 Engine、官方 Driver 受管进程回收、终态补写和传输清理同一个 3 秒截止时间。超时返回可识别的截止错误，正在使用的存储由写者保留。[Core 关停](../../internal/core/core.go) · [轮次收尾](../../internal/core/scheduler_turn.go)
 
-`run --ephemeral` 在客户端进程中通过 `net.Pipe` 接入同一 IPC 服务端。Core 使用 `session.NewMemoryTreeLog()`，Native Engine 使用 `agent.OpenOptions{Ephemeral: true}`，配置通过 `LoadSnapshot` 只读加载。临时 Core 跳过端点解析与监听、人工交互回调、配置模板、认证目录和运行日志。断连或客户端取消上下文即触发同一 3 秒关停流程。官方 Driver 与独立 worktree 要求持久 Core。[临时 Core](../../internal/core/ephemeral.go) · [工作区装配](../../internal/core/workspace.go)
+TUI 和 CLI 的 `--ephemeral` 都在客户端进程内通过 `net.Pipe` 连接独立的内存 Core。Core 使用内存树日志和 Native 内存会话，配置通过 `LoadSnapshot` 只读加载。临时 Core 跳过持久端点探测与监听、配置模板、认证目录和运行日志。临时 TUI 显式绑定调用级交互回调，为 Native 根轮及子任务启用 `ask_user`。临时 CLI 默认关闭该工具。退出时释放内存状态，无接管提示。官方 Driver 与独立 worktree 要求持久 Core。[临时 Core](../../internal/core/ephemeral.go) · [工作区装配](../../internal/core/workspace.go)
 
 ### Driver 生命周期与轮次准入
 
@@ -88,7 +88,7 @@ providers 不依赖 tools，tools 不依赖 providerconfig。session 负责会�
 
 严格只读轮次在 `Open` 或 `Resume` 前要求 Driver 支持 `plan` 且声明 `StrictPlan`，否则返回 `strict_plan_unsupported`。其他无法落实的权限组合、所需审批桥缺席和不支持原生续接分别返回 `permission_unsupported`、`approval_unavailable` 和 `resume_unsupported`。[准入错误](../../internal/driver/selection.go)
 
-根轮和子任务都按发起节点的实际工作区、模型与角色解析规则。Core 在打开或续接官方后端会话前将不可变的 `RuleBundle` 随 `TurnSpec` 交给 Driver，由 Driver 核验其投递能力。Native 子任务在打开私有会话前准备自己的规则包。直连 TUI 由 Engine 在未收到规则包时读取规则。显式传入的空包也是本轮结果。[规则读取顺序](skills.md#运行规则) · [规则包](../../internal/driver/rules.go) · [ACP 模型与规则](#acp-模型与规则)
+根轮和子任务都按发起节点的实际工作区、模型与角色解析规则。Core 在打开或续接官方后端会话前将不可变的 `RuleBundle` 随 `TurnSpec` 交给 Driver，由 Driver 核验其投递能力。Native 子任务在打开私有会话前准备自己的规则包。显式传入的空包也是本轮结果。[规则读取顺序](skills.md#运行规则) · [规则包](../../internal/driver/rules.go) · [ACP 模型与规则](#acp-模型与规则)
 
 ### 根轮交接与后端切换
 
@@ -265,7 +265,7 @@ Native、Codex 和 Claude 父节点共用宿主任务参数。新子节点的 `m
 
 ### Core 人工交互
 
-Core 为每次根或已准入的子调用绑定同步 `Approve` 和 `Ask` 回调。M2.6 账本统一记录 `approval` 和 `question`，Codex 与 Claude 原生审批和提问、ACP 权限审批、Native `ask_user` 均可通过 IPC 1.4 查询和应答。审批所需效果位必须在该次调用经祖先、模式、Driver 和 worktree 限制后的有效权限内。审批摘要、题面、选项与答案通过内存中的交互详情或应答通道传递，树账本仅记录归属和状态元数据。[Driver 回调](../../internal/driver/turn.go) · [交互入口](../../internal/core/interaction.go) · [IPC 1.4](#本机-ipc-线协议)
+启用人工交互时，Core 为每次根或已准入的子调用绑定同步 `Approve` 和 `Ask` 回调。账本统一记录 `approval` 和 `question`。Codex 与 Claude 原生审批和提问、ACP 权限审批、Native `ask_user` 均可由 IPC 1.4 及以上且协商 `human_interactions` 的客户端查询和应答。Core TUI 在 `F6` 面板中呈现待项，可用 `←` / `→` 切卡。审批所需效果位必须在该次调用经祖先、模式、Driver 和 worktree 限制后的有效权限内。树账本记录归属和状态元数据，审批摘要、题面、选项与答案经内存中的交互详情或应答通道传递。[交互入口](../../internal/core/interaction.go) · [IPC 人工交互](#本机-ipc-线协议)
 
 Core 从已提交父边及调用序号生成从根到发起任务的完整 `lineage`。每项为 `(task_id, admission_seq)`，其中序号以十进制字符串编码。根使用 `run.started` 的序号，子任务使用当次 `task.admitted` 的序号。混合树中的孙节点发起 Native `ask_user` 或官方审批与提问时，客户端得到根、子、孙三段 `lineage`。交互 ID 是 `interaction.requested` 提交序号的十进制字符串，在同一棵树跨轮唯一。[归属校验](../../internal/core/tree_interaction.go)
 
@@ -291,7 +291,16 @@ Core 通过 `StartTrackedWithCleanup` 启动全部自有 Git 命令，包括探�
 
 每帧以 4 字节大端整数记录载荷长度，随后是 1 字节至 1 MiB 的 UTF-8 JSON 对象。`kind` 区分握手、请求、回执、快照和事件。固定字段区分大小写，事件 `payload` 保留原始 JSON 值。所有树游标在线上使用十进制字符串。[帧编解码](../../internal/localipc/frame.go)
 
-首帧 `hello` 按连接协商版本和双方支持的能力，`hello_ack` 返回协商结果及实例 ID。当前 Core 版本为 1.7，可向后协商 1.0–1.6，现役 CLI 使用 1.6。握手及每次写帧限 5 秒，握手后读帧从首字节开始计时，空闲连接可以继续等待。[连接状态机](../../internal/localipc/protocol.go)
+首帧 `hello` 按连接协商版本和双方支持的能力，`hello_ack` 返回协商结果及实例 ID。当前 Core 版本为 1.7，可向后协商 1.0–1.6。握手及每次写帧限 5 秒，握手后读帧从首字节开始计时，空闲连接可以继续等待。[连接状态机](../../internal/localipc/protocol.go)
+
+| 客户端 | IPC 版本 | 必需能力 | 可选能力 |
+| --- | --- | --- | --- |
+| Core TUI（含临时 TUI） | 1.7 | `tree`、`root_view` | `latest_root`、`list_roots`、`turn_selection`、`human_interactions`、`turn_handoff` |
+| `run`、`attach`、`cancel` 及临时 CLI | 1.6 | `tree`、`turn_selection`、`turn_rules`、`human_interactions`、`latest_root` | — |
+
+`hello` 提交必需和可选能力的并集。主版本不符时返回 `version_mismatch`，次版本过低或缺少任一必需能力时返回 `unsupported_command`，握手失败后不发业务帧。缺少可选能力时，TUI 仍可观察根树和发送不带显式选择的轮次，使用相应可选功能时在发帧前提示 `unsupported_command`。[TUI 握手](../../cmd/starscode/tui.go) · [CLI 握手](../../cmd/starscode/turn_ipc.go) · [握手校验](../../internal/coreclient/client.go)
+
+TUI 的 `--continue` 使用 `latest_root`，会话列表使用 `list_roots`，显式模型和模式使用 `turn_selection`，待项详情和应答使用 `human_interactions`。准备交接与带确认的提交要求 `turn_selection` 和 `turn_handoff`，`F7` 查询当轮交接详情只要求 `turn_handoff`。订阅和写回执恢复都只重拨已有端点，沿用原握手要求并以新 `hello_ack` 更新能力。写回执仅在同一实例以相同的请求 ID 和参数重取一次。[Core 连接](../../cmd/starscode/core_connection.go) · [交接面板](../../internal/tui/core_handoff.go)
 
 `start_turn` 可带五个可选字符串 `driver`、`provider`、`model`、`mode` 和 `role`。客户端在写帧前、服务端在登记写请求前检查该连接是否协商到至少 1.1 且包含 `turn_selection`。未经协商使用任一新字段会返回 `unsupported_command`，显式填写默认值也适用。1.0 请求格式仍可用，新字段参与类型化参数摘要。[写请求参数](../../internal/localipc/request.go)
 
@@ -313,7 +322,7 @@ Core 通过 `StartTrackedWithCleanup` 启动全部自有 Git 命令，包括探�
 
 宿主提交树事件后提供同树、同序号的投影。订阅回执给出树头，之后按游标补发历史或发送该树头的快照，再发送连续的实时事件。每树保留最多 64 帧、4 MiB 历史，按最长合法订阅 ID 对应的完整帧计费。每连接实时队列最多 32 帧、2 MiB，另外可等待或排队发送最多 32 份控制回执。队列溢出只关闭该连接。接收端按最后完整应用的序号续订，退订回执发出后该订阅结束。[树发布与订阅](../../internal/localipc/subscription.go)
 
-CLI 用 `turn_rules` 查根轮的起始序号，从该序号订阅，并按 `run_id` 过滤事件。`attach` 先查指定轮次的 `status`，以装载冷树并识别已经结束的轮次。快照缺少轮次 ID，CLI 收到后再次查询目标轮的状态。确认仍活动时才展示文本快照，已结束时报告终态。CLI 用 `get_interaction` 核对待项详情的轮次归属，只展示匹配的待项。[CLI 事件跟随](../../cmd/starscode/turn_stream.go)
+TUI 用 `root_view` 打开已提交的根轮首屏，从 `head_seq` 订阅后续事件。CLI 用 `turn_rules` 查根轮的起始序号，从该序号订阅，并按 `run_id` 过滤事件。`attach` 先查指定轮次的 `status`，以装载冷树并识别已经结束的轮次。快照缺少轮次 ID，CLI 收到后再次查询目标轮的状态。确认仍活动时才展示文本快照，已结束时报告终态。CLI 用 `get_interaction` 核对待项详情的轮次归属，只展示匹配的待项。[TUI 首屏查询](../../internal/tui/core_commands.go) · [CLI 事件跟随](../../cmd/starscode/turn_stream.go)
 
 ### 最近根查询
 
@@ -387,13 +396,13 @@ Linux 使用 `SO_PEERCRED` 核对对端有效 UID，macOS 使用 `LOCAL_PEERCRED
 
 ## 执行流程
 
-[主循环](../../internal/agent/loop.go)取得会话独占锁 → 恢复尾部工具结果 → 保存用户输入及排队纠偏 → 构建上下文 → 请求模型并检查终态 → 保存响应。只有响应完整且批次内调用 ID 唯一时才保存并执行工具调用。收到非完整终态或重复调用 ID 时，保存可展示的正文、思考及完成事件携带的用量，丢弃工具调用及原始回传块，再报告错误。终态响应保存成功后才发送 `assistant_end`。
+[主循环](../../internal/agent/loop.go)取得会话独占锁 → 恢复尾部工具结果 → 保存用户输入 → 构建上下文 → 请求模型并检查终态 → 保存响应。只有响应完整且批次内调用 ID 唯一时才保存并执行工具调用。收到非完整终态或重复调用 ID 时，保存可展示的正文、思考及完成事件携带的用量，丢弃工具调用及原始回传块，再报告错误。终态响应保存成功后才发送 `assistant_end`。
 
 串行工具完成后立即保存，再开始下一个。连续独立 task 并行，运行期间按调用顺序保存已完成的结果。保存失败或取消后停止新派发。取消后，在共享宽限内及时保存已完成的真实结果，即使排在前面的任务还在收尾。等待已派发任务退出后，为确定未派发的项补写 `not_executed`。到达运行树的收尾截止时间或失去租约时立即停止补写。下次取得租约后，缺少记录的尾批调用标为 `outcome_unknown`，会话恢复不会重放外部操作。
 
-Native 根运行取锁前建立共享预算。`chat.max_iterations` 默认为 `0`，省略或设为 `0` 时不限步数。配置正数时，父会话、新建子任务及本轮续接的子任务在每次逻辑模型请求前共同领一步。自动原生压缩、实际请求摘要回退和溢出后的重新推理也分别计步。传输重试只占用时间。直连 TUI 的共享有效耗时扣除全部问答等待区间的并集，包含排队时间，期间其他子任务仍受步数预算约束。根有效耗时到期主动取消整棵运行树，每次用户提交重新计量。[运行预算](../../internal/agent/budget.go) · [chat 配置](configuration.md#chat)
+Native 根运行取锁前建立共享预算。`chat.max_iterations` 默认为 `0`，省略或设为 `0` 时不限步数。配置正数时，父会话、新建子任务及本轮续接的子任务在每次逻辑模型请求前共同领一步。自动原生压缩、实际请求摘要回退和溢出后的重新推理也分别计步。传输重试只占用时间。等待人工应答到重新获槽的时间从发起调用的有效耗时中扣除。根有效耗时到期主动取消整棵运行树，每次用户提交重新计量。[人工交互计时](#core-人工交互) · [chat 配置](configuration.md#chat)
 
-每次会话运行独立记录最近两倍 `repeat_limit` 个完整保存的工具批次签名。按调用声明顺序比较工具名、规范化参数及结果类别和摘要，结果变化算作进展。忽略调用 ID 和结果中新生成的 `task_id`，参数中的 `task_id` 参与比较。结果截断前识别 Go 错误、shell 非零退出、`task.error` 和 MCP `isError: true`。默认遇到三个相同批次或三对交替批次，即在下次请求前结束运行。已展开且保存的非空纠偏清空本会话的重复记录。子任务检测到重复时通过 `task.error` 返回原因。[重复检测](../../internal/agent/repeat.go)
+每次会话运行独立记录最近两倍 `repeat_limit` 个完整保存的工具批次签名。按调用声明顺序比较工具名、规范化参数及结果类别和摘要，结果变化算作进展。忽略调用 ID 和结果中新生成的 `task_id`，参数中的 `task_id` 参与比较。结果截断前识别 Go 错误、shell 非零退出、`task.error` 和 MCP `isError: true`。默认遇到三个相同批次或三对交替批次，即在下次请求前结束运行。子任务检测到重复时通过 `task.error` 返回原因。[重复检测](../../internal/agent/repeat.go)
 
 Native 的 `agent` 模式按 OS 账户权限直接执行，无审批门。`plan` 在工具列表和执行入口都禁用文件修改、shell 和 MCP，仍可保存会话、生成摘要和使用启用的网页工具。具体工具与执行边界见[工具表](tools.md)和 [SECURITY.md](../../SECURITY.md)。
 
@@ -401,13 +410,13 @@ Engine 在各轮重建的工具注册表之间共享一份文件证明缓存。�
 
 `read` 使用固定缓冲逐块扫描，只保留当前页。默认模式同时校验 UTF-8、计算原始字节哈希和统计行数。快页读取到页满即停止，字节游标直接定位。初始大小超过 8 MiB 或默认扫描越过上限时使用快页，已有证明保持原值。返回前按完整序列化 JSON 校验页大小，保留可继续的行号或原始字节位置。源码见[文件读取](../../internal/tools/read.go)。
 
-Native 子会话通过 `task` 执行并复用 Engine。工作目录默认继承自父会话，持久 Core 也可分配独立 worktree。子会话独立保存消息，父会话接收子任务结果。`task_id` 续接保留角色、模型及节点权限上限。Core 通过执行槽调度子任务。直连 TUI 同步执行叶子子会话，连续的 `independent=true` 调用最多使用两个 worker。调用模型根据目标和修改文件是否重叠判断独立性。内置文件修改串行执行并检查哈希冲突，共享目录中的外部 shell 和编辑器可并行修改文件。[Core 同级 worktree](#core-同级-worktree) · [模型回退规则](configuration.md)
+Native 子会话通过 `task` 执行并复用 Engine。工作目录默认继承自父会话，持久 Core 也可分配独立 worktree。子会话独立保存消息，父会话接收子任务结果。`task_id` 续接保留角色、模型及节点权限上限。Core 通过执行槽调度子任务。调用模型根据目标和修改文件是否重叠判断独立性。内置文件修改串行执行并检查哈希冲突，共享目录中的外部 shell 和编辑器可并行修改文件。[Core 同级 worktree](#core-同级-worktree) · [模型回退规则](configuration.md)
 
 ## 上下文与压缩
 
 Native 的普通推理请求以两条 system 消息开头。第一条按顺序包含基础指令与版本、原样插入的非空 `RuleBundle.Text`、有界技能目录。版本、规则、目录和目录额度相同时，第一条消息跨轮逐字节相同。第二条包含 UTC 日期、工作区、模型、模式、已设置的角色和模式限制，具备 `Task` 权限时加入委派提示。
 
-运行开始构造这两条消息，并用于每次工具步骤、纠偏、压缩重建和超限重试。工具定义按名称排序并每轮估算一次。两条 system 消息之后依次追加旧的原生回放或文本摘要、必要的续接提示，以及按会话内 ID 增量读取的未归档记录。本地 token 估算包含原始协议状态。参阅[提示词与历史](../../internal/agent/prompt.go)和[技能目录额度](skills.md#文件技能)。
+运行开始构造这两条消息，并用于每次工具步骤、压缩重建和超限重试。工具定义按名称排序并每轮估算一次。两条 system 消息之后依次追加旧的原生回放或文本摘要、必要的续接提示，以及按会话内 ID 增量读取的未归档记录。本地 token 估算包含原始协议状态。参阅[提示词与历史](../../internal/agent/prompt.go)和[技能目录额度](skills.md#文件技能)。
 
 Core 中的 Native 根和子任务使用非空规则包时，在首次主推理请求组装完毕、调用 Provider 前确认 `rules.applied` 回执已提交。提交未确认时停止派发。Native 回执表明规则已进入本地请求，Codex 回执表明官方线程已接收注入，Claude 回执表明带本轮规则的初始化已通过核验。[Native 请求组装](../../internal/agent/loop.go) · [Codex 规则投递](#codex-app-server-驱动) · [Claude 规则投递](#claude-code-官方-cli-驱动) · [规则回执](database.md#v2-树事件日志)
 
@@ -419,13 +428,13 @@ Engine 在内存中按 Provider ID、实际模型 ID 和请求种类分别校准
 
 构建请求时，无正文和工具调用的历史 assistant 消息仅在当前 provider、协议和实际模型有可用回放块时发送。切换模型后的无效回放和 Anthropic 旧记录中的空文本块都按此规则跳过。
 
-[通用摘要压缩](../../internal/agent/compact.go)默认在原始消息估算严格超过已知消息预算的 75% 时触发，也可用 `/compact [重点]` 手动执行。预防性压缩和溢出后压缩以当步消息预算的三分之一作为尾部目标，手动压缩以主模型可用输入的三分之一为目标。窗口未知时，溢出后压缩和手动压缩都按未归档记录的估算量取三分之一。尾部至少保留最新的一条消息或整个工具批次，目标为零时也如此。
+开启自动压缩时，原始消息估算严格超过已知消息预算的 75% 可触发预防性压缩。预防性压缩和溢出后压缩以当步消息预算的三分之一作为尾部目标。窗口未知时，溢出后压缩按未归档记录的估算量取三分之一。尾部至少保留最新的一条消息或整个工具批次，目标为零时也如此。TUI 的 `/compact` 仅提示使用自动压缩。[摘要压缩](../../internal/agent/compact.go) · [压缩配置](configuration.md#chat)
 
-文本请求保留完整的旧摘要和重点，最多生成 2048 tokens，并按 compact 模型自身的校准倍率约束最终系统消息和用户消息的估算量。请求选取能装入预算的最长连续前缀，按完整工具批次归档，并在缺项、游离结果或放不下的批次处停止。固定内容或首个完整单位超限时在发请求前报错。没有可归档的前缀时跳过。完整终态和非空白正文通过校验后，在同一次租约写入中更新摘要与锚点并清除旧回放。锚点指向实际送入摘要的最后一条原始记录。
+文本请求保留完整的旧摘要，最多生成 2048 tokens，并按 compact 模型自身的校准倍率约束最终系统消息和用户消息的估算量。请求选取能装入预算的最长连续前缀，按完整工具批次归档，并在缺项、游离结果或放不下的批次处停止。固定内容或首个完整单位超限时在发请求前报错。没有可归档的前缀时跳过。完整终态和非空白正文通过校验后，在同一次租约写入中更新摘要与锚点并清除旧回放。锚点指向实际送入摘要的最后一条原始记录。
 
 Responses 模型显式开启 `nativeCompaction` 时优先处理全部未归档记录，并保留同源旧窗口或旧文字摘要。原生请求仅使用历史段。没有有效新记录时跳过。原生成功时用同一次租约写入保存校验后的完整窗口、换模用的文字备份和原始末条记录的锚点。能力不可用、服务错误、坏窗口或必保文字超出备份容量时可回退一次文本摘要。失租、取消、超时、运行预算耗尽或写入失败时结束本次压缩。
 
-预防性压缩的一般失败会提示原因，并用旧状态继续基础打包。失租、运行预算耗尽或本轮取消会结束本轮。服务端报上下文溢出且尚未返回正文或思考时，本轮可尝试一次压缩，锚点推进后才重试推理。手动压缩独立于轮次预算。每次压缩请求的期限为 90 秒。
+预防性压缩的一般失败会提示原因，并用旧状态继续基础打包。失租、运行预算耗尽或本轮取消会结束本轮。服务端报上下文溢出且尚未返回正文或思考时，本轮可尝试一次压缩，锚点推进后才重试推理。每次压缩请求的期限为 90 秒。
 
 ## 错误与取消
 
@@ -433,12 +442,14 @@ Responses 模型显式开启 `nativeCompaction` 时优先处理全部未归档�
 
 持久 CLI 收到 SIGINT、SIGTERM、连接 EOF 或输出写入失败时关闭连接，活动轮继续由 Core 执行。临时 CLI 在同样的情况下关闭进程内 Core。输出通道失效时，CLI 返回首次写入错误。写请求丢失回执时仅向同一 `instance_id` 重发相同请求 ID 和参数，换代后返回 `run_unresolved`。[CLI 使用说明](usage.md#cli) · [命令回执](../../cmd/starscode/turn_ipc.go)
 
+持久 TUI 收到 `Ctrl+C`、`/quit` 或可捕获的关窗信号时释放客户端与订阅。存在已知活动轮且 stderr 可写时，在恢复终端后输出含完整 ID 的 `starscode attach T R` 和 `starscode cancel T R`。`/new` 和切换会话只离开当前视图。在运行视图中，Esc 先收起面板或补全候选，随后须发起并确认取消才提交 `cancel_run`。[TUI 退出与取消](usage.md#退出与取消) · [退出实现](../../cmd/starscode/tui.go)
+
 Core 的 `cancel_run(tree_id, run_id)` 取消整轮。进程内的 `Core.CancelSubtree(driver.ParentRef)` 按树、轮次、节点和准入序号取消当次子树。取消、到期和 Core 关停会封住对应范围的建项、消费和派发，移除待派项并通知非终态后代。确认 `task.cancel_requested` 后，同一次投影原子关闭该范围的全部人工待项。已消费但尚未交付的应答停止交付，日志保留已确认的消费记录。单支取消或失败时，父任务收到该支的工具错误，健康的兄弟任务继续。取消与自然完成在同一次调用上裁决一次。[级联取消](../../internal/core/scheduler.go) · [取消投影](../../internal/core/tree.go)
 
 取消、预算到期或关停后，收尾使用首次有效触发时刻加 3 秒作为共享截止 `D`。墙钟到期以约定的截止时刻为触发时间。受影响的进程终止、取消标记、结果和终态补写、提交确认及句柄和租约释放共用 `D` 或已有的更早截止。到期仍有执行者或写者时，Core 报告 `deadline_exceeded`，保留正在使用的资源及已确认的提交边界。Core 关停负责并发关闭共享 Engine。单次工具超时约束当次调用，每次提交重新计量。[Core 关停](../../internal/core/core.go)
 
-文件会话的 `io.lock` 等待遵循调用的取消与截止时间。写者在跨进程等锁期间释放 Store 的内部互斥锁，取得 `io.lock` 后在落盘前再次检查上下文、租约与 Store 状态。即使 `io.lock` 仍被占用，会话操作结束时也会释放自己的 `turn.lock`。主循环与手动压缩都在持有租约时恢复未归档的尾批结果。[会话存储](database.md)
+文件会话的 `io.lock` 等待遵循调用的取消与截止时间。写者在跨进程等锁期间释放 Store 的内部互斥锁，取得 `io.lock` 后在落盘前再次检查上下文、租约与 Store 状态。即使 `io.lock` 仍被占用，会话操作结束时也会释放自己的 `turn.lock`。主循环在持有租约时恢复未归档的尾批结果。[会话存储](database.md)
 
 Engine 关闭先封住新运行和 MCP 连接发布，通知正在运行的任务树，并在缓存锁外并发关闭已缓存的连接。`Engine.CloseBy(D)` 接收绝对截止时间，每个任务树使用自身收尾截止与 `D` 中较早的时间。Engine 确认全部写入者在宽限内退出后才关闭 Store。若截止时仍有写入者，返回收尾超时并保留 Store。并发和重复关闭共享同一次结果。[Engine 生命周期](../../internal/agent/engine.go)
 
-TUI 将子 task 事件与主回复分开显示，问题按队列处理，流式重绘最多每 50 毫秒合并一次。主调用、子任务和自动压缩通过事件上报 token 用量。手动 `/compact` 当前不回传用量事件。显示的用量以服务返回为准。源码见[执行与重试](../../internal/agent/execution.go)和 [MCP 生命周期](../../internal/agent/mcp.go)。
+Core TUI 将已提交的事件投影为根输出块、任务树状态和人工待项。`Ctrl+O` 浏览根输出，`F5` 查看多级任务树，`F6` 查看人工待项。运行中的输入作为所属树的下一轮草稿，终态后由用户按 Enter 发送。[TUI 快捷键](usage.md#快捷键与命令) · [流事件投影](../../internal/tui/core_stream.go)
