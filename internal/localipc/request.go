@@ -40,7 +40,8 @@ type Request struct {
 
 // For encoding, Result.Value accepts Empty, StatusResult, StartTurnResult,
 // SubscribeResult, TurnRulesResult, InteractionResult, PrepareHandoffResult,
-// TurnHandoffResult, LatestRootResult, RootViewResult, ListRootsResult or non-nil pointers.
+// TurnHandoffResult, LatestRootResult, RootViewResult, ListRootsResult,
+// RootHistoryResult or non-nil pointers to these types.
 type Result struct {
 	RequestID string `json:"request_id"`
 	Value     any    `json:"value"`
@@ -177,7 +178,7 @@ func decodeRequest(o object, deferGatedParams bool) (Frame, error) {
 		return nil, err
 	}
 	envelope := map[string]any{"instance_id": &req.InstanceID, "request_id": &req.RequestID}
-	deferRootQuery := deferGatedParams && (req.Method == RootView || req.Method == ListRoots)
+	deferRootQuery := deferGatedParams && (req.Method == RootView || req.Method == ListRoots || req.Method == RootHistory)
 	if deferRootQuery {
 		// The instance and capability gates run before interpreting the query.
 		raw = o["params"]
@@ -224,6 +225,8 @@ func decodeParams(method string, o object, raw json.RawMessage) (any, error) {
 		return decodeRootViewParams(o)
 	case ListRoots:
 		return decodeListRootsParams(o)
+	case RootHistory:
+		return decodeRootHistoryParams(o)
 	case methodStatus, methodCancelRun, GetTurnHandoff:
 		var p RunParams
 		err := o.decode(map[string]any{"tree_id": &p.TreeID, "run_id": &p.RunID}, nil)
@@ -327,7 +330,7 @@ func checkTreeID(id string) error {
 	return nil
 }
 
-func decodeResult(o object) (Frame, error) {
+func decodeResult(o object, frameBytes int) (Frame, error) {
 	var result Result
 	var raw json.RawMessage
 	if err := o.decode(map[string]any{"request_id": &result.RequestID, "value": &raw}, nil); err != nil {
@@ -360,6 +363,13 @@ func decodeResult(o object) (Frame, error) {
 	case value[RootView] != nil:
 		var root RootViewResult
 		err = value.decode(map[string]any{RootView: &root.RootView}, nil)
+		result.Value = root
+	case value[RootHistory] != nil:
+		if frameBytes > RootHistoryFrameBytes {
+			return nil, ErrFrameSize
+		}
+		var root RootHistoryResult
+		err = value.decode(map[string]any{RootHistory: &root.RootHistory}, nil)
 		result.Value = root
 	case value["interaction"] != nil:
 		var detail InteractionResult

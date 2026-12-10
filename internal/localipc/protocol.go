@@ -21,6 +21,7 @@ const (
 	LatestRoot        = "latest_root"
 	RootView          = "root_view"
 	ListRoots         = "list_roots"
+	RootHistory       = "root_history"
 	frameTimeout      = 5 * time.Second
 	maxControlReplies = 32
 )
@@ -70,6 +71,10 @@ func (h HelloAck) supportsRootView() bool {
 
 func (h HelloAck) supportsListRoots() bool {
 	return h.Minor >= 7 && slices.Contains(h.Capabilities, ListRoots)
+}
+
+func (h HelloAck) supportsRootHistory() bool {
+	return h.Minor >= 7 && slices.Contains(h.Capabilities, RootHistory)
 }
 
 func (Hello) frameKind() string    { return "hello" }
@@ -165,6 +170,7 @@ type Server struct {
 	latestRoot   latestRootHost
 	rootView     rootViewHost
 	listRoots    listRootsHost
+	rootHistory  rootHistoryHost
 	now          func() time.Time
 
 	writeMu sync.Mutex
@@ -207,6 +213,10 @@ func NewServer(instanceID string, capabilities []string, host Host) (*Server, er
 	if slices.Contains(capabilities, ListRoots) && !hasListRoots {
 		return nil, errors.New("localipc: list_roots requires a root list query host")
 	}
+	rootHistory, hasRootHistory := host.(rootHistoryHost)
+	if slices.Contains(capabilities, RootHistory) && !hasRootHistory {
+		return nil, errors.New("localipc: root_history requires a root history query host")
+	}
 	// The host's advertised set must fit even when the peer offers all of it.
 	if _, err := EncodeFrame(HelloAck{
 		Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: capabilities, InstanceID: instanceID,
@@ -215,7 +225,7 @@ func NewServer(instanceID string, capabilities []string, host Host) (*Server, er
 	}
 	return &Server{
 		instanceID: instanceID, capabilities: capabilities, host: host, rules: rules, interactions: interactions,
-		handoffs: handoffs, latestRoot: latestRoot, rootView: rootView, listRoots: listRoots, now: time.Now,
+		handoffs: handoffs, latestRoot: latestRoot, rootView: rootView, listRoots: listRoots, rootHistory: rootHistory, now: time.Now,
 		writes: make(map[string]*receipt),
 	}, nil
 }
@@ -273,6 +283,7 @@ func (s *Server) Serve(conn net.Conn) error {
 		server: s, wire: wire, selection: ack.supportsTurnSelection(), rules: ack.supportsTurnRules(),
 		deadline: ack.supportsTurnDeadline(), interactions: ack.supportsHumanInteractions(), handoff: ack.supportsTurnHandoff(),
 		latestRoot: ack.supportsLatestRoot(), rootView: ack.supportsRootView(), listRoots: ack.supportsListRoots(),
+		rootHistory:   ack.supportsRootHistory(),
 		subscriptions: make(map[string]*tree), requests: make(map[string]localReceipt),
 		wake: make(chan struct{}, 1), done: make(chan struct{}),
 	}
@@ -302,7 +313,7 @@ func (s *Server) handshake(wire frameConn) (HelloAck, error) {
 			return name == TurnSelection && ack.Minor < 1 || name == TurnRules && ack.Minor < 2 ||
 				name == TurnDeadline && ack.Minor < 3 || name == HumanInteractions && ack.Minor < 4 ||
 				name == TurnHandoff && ack.Minor < 5 || name == LatestRoot && ack.Minor < 6 ||
-				(name == RootView || name == ListRoots) && ack.Minor < 7
+				(name == RootView || name == ListRoots || name == RootHistory) && ack.Minor < 7
 		})
 		return ack, wire.write(fixedFrame(ack), deadline)
 	}
@@ -339,6 +350,7 @@ type serverConn struct {
 	latestRoot   bool
 	rootView     bool
 	listRoots    bool
+	rootHistory  bool
 
 	// Only the reader changes the connection's subscription and request maps.
 	subscriptions map[string]*tree
@@ -358,9 +370,11 @@ type serverConn struct {
 }
 
 func (c *serverConn) serveReady() error {
+	ctx, cancel := context.WithCancel(context.Background())
 	transportClosed := make(chan struct{})
 	go func() {
 		<-c.done
+		cancel()
 		_ = c.wire.Close()
 		close(transportClosed)
 	}()
@@ -383,7 +397,7 @@ func (c *serverConn) serveReady() error {
 		select {
 		case <-c.done:
 		default:
-			if err := c.dispatch(req); err == nil {
+			if err := c.dispatch(ctx, req); err == nil {
 				continue
 			}
 			c.reject()
@@ -398,7 +412,7 @@ func (c *serverConn) serveReady() error {
 	return c.endErr
 }
 
-func (c *serverConn) dispatch(req Request) error {
+func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 	if req.Method == TurnRules && c.rules {
 		params, err := decodeTurnRulesParams(req.Params.(object))
 		if err != nil {
@@ -486,6 +500,27 @@ func (c *serverConn) dispatch(req Request) error {
 		}
 		c.readCommand(req.RequestID, func() (any, error) {
 			return c.server.listRoots.ListRoots(context.Background(), params)
+		})
+	case RootHistory:
+		if !c.rootHistory {
+			c.reply(errorReply(req.RequestID, "unsupported_command"))
+			return nil
+		}
+		o, err := parseObject(req.Params.(json.RawMessage))
+		if err != nil {
+			return err
+		}
+		params, err := decodeRootHistoryParams(o)
+		if err != nil {
+			return err
+		}
+		c.readCommand(req.RequestID, func() (any, error) {
+			result, err := c.server.rootHistory.RootHistory(ctx, params)
+			page := result.RootHistory
+			if err == nil && (page.TreeID != params.TreeID || page.HeadSeq != params.HeadSeq || page.RunID != params.RunID) {
+				return nil, CommandError("invalid_result")
+			}
+			return result, err
 		})
 	case TurnRules:
 		if !c.rules {
@@ -812,6 +847,9 @@ func (c *Client) Send(id, method string, params any) error {
 	if method == ListRoots && !c.ack.supportsListRoots() {
 		return Error{RequestID: id, Code: "unsupported_command"}
 	}
+	if method == RootHistory && !c.ack.supportsRootHistory() {
+		return Error{RequestID: id, Code: "unsupported_command"}
+	}
 	if method == TurnRules && !c.ack.supportsTurnRules() {
 		return Error{RequestID: id, Code: "unsupported_command"}
 	}
@@ -858,6 +896,11 @@ func (c *Client) RootView(id string, params RootViewParams) error {
 // ListRoots sends a read-only workspace query. Read returns its result or error.
 func (c *Client) ListRoots(id string, params ListRootsParams) error {
 	return c.Send(id, ListRoots, params)
+}
+
+// RootHistory sends a read-only page query. Read returns its result or error.
+func (c *Client) RootHistory(id string, params RootHistoryParams) error {
+	return c.Send(id, RootHistory, params)
 }
 
 func (c *Client) Subscribe(id, treeID string, afterSeq int64) (*Cursor, error) {

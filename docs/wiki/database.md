@@ -73,6 +73,12 @@ IPC 1.7 的 `root_view` 按工作区身份和树 ID 查询同一已提交边界�
 
 确认后，Core 用 `Seed` 建立冷树的订阅起点，或用 `Publish` 发布空闲树新增的已确认事件。后续订阅可从查询返回的 `head_seq` 开始。查询只读日志与已有目录，不追加事件，也无需打开 Native Engine 或后端会话。临时 Core 在独立的内存树日志上提供同一查询。[确认实现](../../internal/session/tree_log.go) · [Core 查询实现](../../internal/core/root_view.go)
 
+### 根历史寻址
+
+IPC 1.7 的可选能力 `root_history` 从已提交的 v2 树事件投影根历史。Core 先用首条 `run.started` 核对工作区身份。冷树使用首屏的回放、确认和订阅发布路径。确认后的固定树头可连续翻页，查询期间提交的新轮留给更新的树头。[历史协议](architecture.md#根线程历史查询) · [Core 历史查询](../../internal/core/root_history.go)
+
+磁盘后端在完整校验前缀时建立进程内稀疏索引，记录第 1、65、129 行等行首字节偏移。追加成功后推进索引边界，进入新段时添加行首偏移。已确认树头的每页读取在共享 `io.lock` 下获取只读句柄和提交边界 `(N, B)`，随后从最近索引项定位，在锁外校验事件行的 CRC32C、序号和 LF。最多跨过 63 条定位行并读取 64 条候选事件，固定树头的后续翻页无需全前缀扫描。损坏或取消使整页失败，提交标记后的尾部不可见。内存后端在短锁内取得不可变日志切片，释放锁后按序号直接寻址，临时模式全程在内存中完成。[稀疏索引与分页](../../internal/session/tree_page.go) · [磁盘提交](../../internal/session/tree_file.go) · [内存快照](../../internal/session/tree_memory.go)
+
 ### 轮次绑定与规则记录
 
 Core 在根节点的 `run.started` 和子任务的 `driver.event`（`event.type` 为 `task_start`）载荷中写入非敏感 `selection`。它记录 `driver`、`provider`、`model`（完整引用）、`role`、`requested_mode`、`effective_mode`、`effective_permission`（数值掩码）和 `backend_ref`（续接标识）。[选择记录](../../internal/driver/selection.go)

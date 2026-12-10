@@ -42,7 +42,7 @@ func (c *Core) RootView(params localipc.RootViewParams) (localipc.RootViewResult
 		return result, t.problem
 	}
 	if t.lease.Load() == nil {
-		state, err = c.syncTree(t, matchWorkspace)
+		state, err = c.syncTree(c.life, t, matchWorkspace)
 		if c.life.Err() != nil {
 			return result, errClosing
 		}

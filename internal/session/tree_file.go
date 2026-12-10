@@ -39,7 +39,7 @@ func (l *TreeLog) appendFile(ctx context.Context, id string, expected int64, typ
 		return TreeEvent{}, err
 	}
 	for retry := false; ; retry = true {
-		_, err := l.scanPrefix(ctx, file, id, head, 0)
+		_, err := l.validateFilePrefix(ctx, file, id, head, 0)
 		_ = file.Close()
 		if err != nil {
 			return TreeEvent{}, err
@@ -141,6 +141,7 @@ func (l *TreeLog) createFileTree(ctx context.Context, dir, id, typ string, paylo
 	if err := l.syncDirectory(l.dir); err != nil {
 		return event, fmt.Errorf("%w: publish tree %q: %w", ErrTreeCommitUnknown, id, err)
 	}
+	l.recordIndexedAppend(id, treeHead{}, head)
 	return event, nil
 }
 
@@ -207,6 +208,7 @@ func (l *TreeLog) commitTreeLine(ctx context.Context, dir, id string, old, next 
 	if err := l.syncDirectory(dir); err != nil {
 		return event, fmt.Errorf("%w: publish commit for tree %q: %w", ErrTreeCommitUnknown, id, err)
 	}
+	l.recordIndexedAppend(id, old, next)
 	return event, nil
 }
 
@@ -219,7 +221,7 @@ func (l *TreeLog) replayFile(ctx context.Context, id string, after int64) (*Tree
 	if err != nil {
 		return nil, err
 	}
-	offset, err := scanTreePrefix(ctx, file, id, head, after)
+	offset, err := l.validateFilePrefix(ctx, file, id, head, after)
 	if err == nil {
 		err = checkTreeCursor(after, head.Seq)
 	}
@@ -387,20 +389,31 @@ func readTreeHead(dir, id string) (treeHead, error) {
 	return head, nil
 }
 
-func scanTreePrefix(ctx context.Context, file *os.File, id string, head treeHead, after int64) (int64, error) {
+func checkTreeEnd(file *os.File, id string, head treeHead) error {
 	info, err := file.Stat()
 	if err != nil {
-		return 0, treeCorrupt(id, 0, err)
+		return treeCorrupt(id, 0, err)
 	}
 	if head.End > info.Size() {
-		return 0, treeCorrupt(id, head.End, errors.New("committed offset is past EOF"))
+		return treeCorrupt(id, head.End, errors.New("committed offset is past EOF"))
 	}
+	return checkTreeLF(file, id, head.End-1)
+}
+
+func checkTreeLF(file *os.File, id string, offset int64) error {
 	var last [1]byte
-	if _, err := file.ReadAt(last[:], head.End-1); err != nil {
-		return 0, treeCorrupt(id, head.End-1, err)
+	if _, err := file.ReadAt(last[:], offset); err != nil {
+		return treeCorrupt(id, offset, err)
 	}
 	if last[0] != '\n' {
-		return 0, treeCorrupt(id, head.End-1, errors.New("committed offset does not follow LF"))
+		return treeCorrupt(id, offset, errors.New("committed offset does not follow LF"))
+	}
+	return nil
+}
+
+func scanTreePrefix(ctx context.Context, file *os.File, id string, head treeHead, after int64, offsets *[]int64) (int64, error) {
+	if err := checkTreeEnd(file, id, head); err != nil {
+		return 0, err
 	}
 	reader := newTreeLineReader(file, 0, head.End)
 	var seq, offset, cursor int64
@@ -418,6 +431,9 @@ func scanTreePrefix(ctx context.Context, file *os.File, id string, head treeHead
 		event, err := decodeTreeEvent(line, seq+1)
 		if err != nil {
 			return 0, treeCorrupt(id, offset, err)
+		}
+		if offsets != nil && seq%treeIndexStride == 0 {
+			*offsets = append(*offsets, offset)
 		}
 		offset += int64(len(line))
 		seq = event.Seq

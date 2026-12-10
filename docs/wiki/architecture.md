@@ -68,7 +68,7 @@ providers 不依赖 tools，tools 不依赖 providerconfig。session 负责会�
 
 持久 TUI 和轮次 CLI 通过 `STARSCODE_HOME`（默认 `~/.starscode`）选择本机端点。首次拨号遇到 `ErrNotRunning` 时，只读检查已有配置，再通过当前二进制的内部入口 `core serve --config-dir` 启动后台 Core。缺少配置时提示在目标目录执行 `starscode config validate`。监听胜者由操作系统用户和规范化配置目录确定，每次启动生成独立实例 ID。Core 与启动方终端的生命周期独立。[连接入口](../../cmd/starscode/core_connection.go) · [按需启动](../../cmd/starscode/core.go)
 
-启动、握手、`ping`、`status`、`latest_root`、`list_roots` 和 `root_view` 无需 Engine。首次需要解析轮次选择的操作（包括 `start_turn` 与 `prepare_handoff` 交接预览）会从现有配置只读加载并缓存快照，同一代的 Engine 共用该快照（即使预览后放弃交接）。实际目录相同的工作区路径共用一次 Engine 装配。缺少配置或凭证时，对应操作返回错误。会话 Store 保持在 Engine 内部，持久 Core 的 Native 会话存入 `<config>/platform/v2/native-sessions/`。[工作区装配](../../internal/core/workspace.go)
+启动、握手、`ping`、`status`、`latest_root`、`list_roots`、`root_view` 和 `root_history` 无需 Engine。首次需要解析轮次选择的操作（包括 `start_turn` 与 `prepare_handoff` 交接预览）会从现有配置只读加载并缓存快照，同一代的 Engine 共用该快照（即使预览后放弃交接）。实际目录相同的工作区路径共用一次 Engine 装配。缺少配置或凭证时，对应操作返回错误。会话 Store 保持在 Engine 内部，持久 Core 的 Native 会话存入 `<config>/platform/v2/native-sessions/`。[工作区装配](../../internal/core/workspace.go)
 
 每棵树同一时间持有一份运行租约。`start_turn` 提交并发布 `run.started` 后返回树 ID 和运行 ID。Driver 事件和 `run.finished` 按树序号追加，IPC 使用已提交事件的时间戳、序号和对应快照。快照按任务投影状态及截短正文。`status` 和 `root_view` 可装载冷树并建立订阅边界。新一代看到旧轮次尚无终态时返回 `run_unresolved`，后续查询重新读取日志。取消整轮须匹配树 ID 和运行 ID，轮次在 Driver 退出且终态发布后归还租约。[运行租约](../../internal/core/turn.go) · [树发布与重放](../../internal/core/tree.go)
 
@@ -357,6 +357,18 @@ TUI 用 `root_view` 打开已提交的根轮首屏，从 `head_seq` 订阅后续
 查询缺树、非根记录或目录身份失配均返回无详情的 `not_found`。缺少已记录绑定的过渡树返回 `unsupported_session`。已提交的活动轮缺少本代匹配租约时返回 `run_unresolved`，包括 Core 换代后仍无终态的旧轮。日志、提交标记或目录确认失败以及已封树返回 `storage_error`。关停返回 `core_closing`。[Core 首屏查询](../../internal/core/root_view.go) · [冷树确认](database.md#首屏回放与确认)
 
 首屏查询确认冷树并建立订阅头，客户端可直接调用 `subscribe` 并令 `after_seq=head_seq`，从下一条事件开始接收。游标超出 64 帧或 4 MiB 的历史窗口后，订阅返回快照，客户端可再次查询 `root_view` 以关联轮次与绑定。查询可复用请求 ID 读取新提交，且无需写回执。服务端在编码中计入 JSON 转义，最终结果载荷最多 1 MiB。宿主结果非法返回 `invalid_result`，超出载荷上限返回 `receipt_too_large`。[发布与订阅](../../internal/localipc/subscription.go) · [结果帧](../../internal/localipc/frame.go)
+
+### 根线程历史查询
+
+持久和临时 Core 均提供 IPC 1.7 独立可选能力 `root_history`。客户端在写帧前、服务端在解析专属参数前核对双方能力。缺少能力返回 `unsupported_command`，旧实例优先返回 `instance_changed`。查询可复用请求 ID，且无需登记写回执。[能力门控](../../internal/localipc/protocol.go) · [类型化查询](../../internal/coreclient/commands.go)
+
+`params` 必含现有绝对目录 `workspace`、`tree_id` 和固定树头 `head_seq`。可选 `run_id` 限制为单轮。ID 使用 32 位小写十六进制。所有序号使用无前导零的十进制字符串。未知、重复、缺失必填字段和同时传入 `before_seq`、`after_seq` 均返回 `protocol_error`。[查询格式](../../internal/localipc/root_history.go)
+
+默认从 `head_seq` 本条向旧读取，`before_seq` 取严格较旧的事件，`after_seq` 取严格较新的事件。可用 `after_seq="0"` 从最早事件开始。方向游标取 0 至 `head_seq`，每页只覆盖固定树头内、所选轮次中的最多 64 条物理事件。Core 先确认根的工作区归属。缺树、非根、工作区失配和固定树头内未知轮次返回无详情的 `not_found`。缺少已记录绑定的过渡树返回 `unsupported_session`，旧实例遗留且无终态的活动轮返回 `run_unresolved`。非法目录返回 `invalid_workspace`，归属核对后的越界返回 `invalid_cursor`，日志或确认失败返回 `storage_error`。[Core 查询](../../internal/core/root_history.go) · [存储与寻址](database.md#根历史寻址)
+
+成功结果的 `value` 仅含 `root_history`，带回 `tree_id`、`head_seq`、查询指定的 `run_id`（如有）、升序 `records` 和 `has_more`。两条续页游标 `next_before_seq`、`next_after_seq` 分别取本页实际覆盖的最小和最大物理序号。若这一段全是内部或子任务记录，`records` 为 `[]`，仍返回游标。`has_more` 表示请求方向仍有物理事件。到达空端点时返回 `records: []`、`has_more: false`，并省略两条游标。Core 从离游标最近的一端加入连续记录，首条放不下的事件留待下一页。按最长 64 字节请求 ID、实际游标和 JSON 转义计量，含 4 字节头的整帧最多 1 MiB。[结果格式](../../internal/localipc/root_history.go) · [分页预算](../../internal/core/root_history.go)
+
+记录含 `seq`、UTC RFC3339Nano `at`、`run_id` 和 `type`。投影 `run.started`、带终态 `state` 的 `run.finished`，以及根任务 `delta`、`thinking`、`assistant_end`、`tool_start`、`tool_progress` 和 `tool_end` 的展示字段。工具名 `tool` 取自本条已提交事件，缺名时省略。`ask_user` 工具记录投影类型与工具名，问答详情由人工交互 IPC 按其生命周期提供。用户原始提问不在 `run.started` 的持久记录中。[历史投影](../../internal/core/root_history.go) · [人工交互账本](database.md#人工交互账本)
 
 ### 轮次交接请求
 

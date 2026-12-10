@@ -65,6 +65,8 @@ type treeLog interface {
 	AppendEvent(context.Context, string, int64, string, json.RawMessage) (session.TreeEvent, error)
 	ConfirmEvent(context.Context, string, session.TreeEvent) (session.TreeEvent, error)
 	OpenReplay(context.Context, string, int64) (*session.TreeReplay, error)
+	FirstEvent(context.Context, string) (session.TreeEvent, error)
+	ReadPage(context.Context, string, int64, int64, int) ([]session.TreeEvent, error)
 	LatestTreeID(context.Context, func(session.TreeEvent) (bool, error)) (string, bool, error)
 	ListTrees(context.Context, func(session.TreeEvent) (bool, error)) (session.TreeList, error)
 }
@@ -105,6 +107,7 @@ type treeState struct {
 	instance           string
 	lastRun            string
 	runs               map[string]string
+	runEnds            map[string]int64
 	selection          driver.Selection
 	selectionSeq       int64
 	firstRoot          driver.Selection
@@ -215,7 +218,7 @@ func emptyTree(id string) *treeState {
 	return &treeState{
 		view: localipc.TreeView{TreeID: id}, runs: make(map[string]string), nodes: make(map[string]taskNode),
 		ruleStarts: make(map[string][]turnRuleStart), rootBackends: make(map[backendIdentity]rootBackend),
-		handoffs: make(map[string]handoffAttempt),
+		handoffs: make(map[string]handoffAttempt), runEnds: make(map[string]int64),
 	}
 }
 
@@ -225,18 +228,18 @@ func (c *Core) loadTree(t *turnTree) (*treeState, error) {
 	if t.lease.Load() != nil {
 		return t.state, nil
 	}
-	return c.syncTree(t, nil)
+	return c.syncTree(c.life, t, nil)
 }
 
 // syncTree validates and confirms the whole new boundary before publishing
 // any part of it. matchWorkspace, when supplied, gates the first cold event.
 // The caller holds t.mu.
-func (c *Core) syncTree(t *turnTree, matchWorkspace func(path, id string) bool) (*treeState, error) {
+func (c *Core) syncTree(ctx context.Context, t *turnTree, matchWorkspace func(path, id string) bool) (*treeState, error) {
 	state := t.state
 	if !t.seeded {
 		state = emptyTree(t.id)
 	}
-	replay, err := c.log.OpenReplay(c.life, t.id, state.view.Seq)
+	replay, err := c.log.OpenReplay(ctx, t.id, state.view.Seq)
 	if !t.seeded && errors.Is(err, fs.ErrNotExist) {
 		return nil, errNotFound
 	}
@@ -253,7 +256,7 @@ func (c *Core) syncTree(t *turnTree, matchWorkspace func(path, id string) bool) 
 	var pending []publication
 	var last session.TreeEvent
 	for {
-		page, err := replay.Next(c.life, 64)
+		page, err := replay.Next(ctx, 64)
 		if err != nil {
 			return nil, commandError(errStorage, err)
 		}
@@ -263,6 +266,7 @@ func (c *Core) syncTree(t *turnTree, matchWorkspace func(path, id string) bool) 
 		if t.seeded && len(pending) == 0 {
 			draft := *state
 			draft.runs = maps.Clone(state.runs)
+			draft.runEnds = maps.Clone(state.runEnds)
 			draft.nodes = maps.Clone(state.nodes)
 			draft.calls = maps.Clone(state.calls)
 			draft.ruleStarts = maps.Clone(state.ruleStarts)
@@ -305,7 +309,10 @@ func (c *Core) syncTree(t *turnTree, matchWorkspace func(path, id string) bool) 
 	if last.Seq == 0 {
 		return state, nil
 	}
-	if _, err := c.log.ConfirmEvent(c.life, t.id, last); err != nil {
+	if _, err := c.log.ConfirmEvent(ctx, t.id, last); err != nil {
+		return nil, commandError(errStorage, err)
+	}
+	if err := context.Cause(ctx); err != nil {
 		return nil, commandError(errStorage, err)
 	}
 	if t.seeded {
@@ -994,6 +1001,7 @@ func (s *treeState) apply(view localipc.TreeView, record any) {
 		}
 		s.active = ""
 		s.runs[row.RunID] = row.State
+		s.runEnds[row.RunID] = view.Seq
 		if s.schedulerVersion != 0 {
 			s.applyTaskStates(view.TreeState)
 		} else {

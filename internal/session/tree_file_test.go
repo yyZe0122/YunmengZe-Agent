@@ -68,9 +68,9 @@ func TestTreeFileProcessHelper(t *testing.T) {
 			}
 		} else {
 			var ready sync.Once
-			log.scanPrefix = func(ctx context.Context, file *os.File, id string, head treeHead, after int64) (int64, error) {
+			log.scanPrefix = func(ctx context.Context, file *os.File, id string, head treeHead, after int64, offsets *[]int64) (int64, error) {
 				ready.Do(func() { waitForStart(fmt.Sprintf("ready %d %d", head.Seq, head.End)) })
-				return scanTreePrefix(ctx, file, id, head, after)
+				return scanTreePrefix(ctx, file, id, head, after, offsets)
 			}
 		}
 	case "exit-before-create":
@@ -276,7 +276,7 @@ func TestTreeFileRescansChangedHeadOutsideLock(t *testing.T) {
 			defer cancel()
 			scanning := make(chan treeHead)
 			resume := make(chan struct{}, 1)
-			stale.scanPrefix = func(ctx context.Context, file *os.File, id string, head treeHead, after int64) (int64, error) {
+			stale.scanPrefix = func(ctx context.Context, file *os.File, id string, head treeHead, after int64, offsets *[]int64) (int64, error) {
 				select {
 				case scanning <- head:
 				case <-ctx.Done():
@@ -287,7 +287,7 @@ func TestTreeFileRescansChangedHeadOutsideLock(t *testing.T) {
 				case <-ctx.Done():
 					return 0, context.Cause(ctx)
 				}
-				return scanTreePrefix(ctx, file, id, head, after)
+				return scanTreePrefix(ctx, file, id, head, after, offsets)
 			}
 			done := make(chan testTreeAppendResult, 1)
 			go func() {

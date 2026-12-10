@@ -196,6 +196,10 @@ func checkRequestParams(method string, params any) error {
 		})
 	case ListRoots:
 		return checkTypedRequestParams(params, func(p ListRootsParams) error { return checkFrameStrings(p.Workspace) })
+	case RootHistory:
+		return checkTypedRequestParams(params, func(p RootHistoryParams) error {
+			return checkFrameStrings(p.Workspace, p.TreeID, p.RunID)
+		})
 	case methodStatus, methodCancelRun, GetTurnHandoff:
 		return checkTypedRequestParams(params, func(p RunParams) error {
 			return checkFrameStrings(p.TreeID, p.RunID)
@@ -318,6 +322,12 @@ func checkResultValue(value any) error {
 		if v != nil {
 			return checkResultValue(*v)
 		}
+	case RootHistoryResult:
+		return v.RootHistory.validate()
+	case *RootHistoryResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
 	case SubscribeResult:
 		return checkFrameStrings(v.Mode)
 	case *SubscribeResult:
@@ -424,7 +434,7 @@ func decodeWireFrame(payload []byte, deferGatedParams bool) (Frame, error) {
 	case "request":
 		return decodeRequest(fields, deferGatedParams)
 	case "result":
-		return decodeResult(fields)
+		return decodeResult(fields, len(payload)+frameHeaderSize)
 	case "error":
 		return decodeError(fields)
 	case "snapshot":

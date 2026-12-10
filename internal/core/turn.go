@@ -182,7 +182,7 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (_ localipc.StartTurnR
 		if t.problem != nil {
 			return noRun, t.problem
 		}
-		state, err := c.syncTree(t, nil)
+		state, err := c.syncTree(c.life, t, nil)
 		if err != nil {
 			return noRun, err
 		}

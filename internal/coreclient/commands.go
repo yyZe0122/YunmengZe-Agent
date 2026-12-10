@@ -29,6 +29,11 @@ func (c *Client) ListRoots(ctx context.Context, params localipc.ListRootsParams)
 	return value, err
 }
 
+func (c *Client) RootHistory(ctx context.Context, params localipc.RootHistoryParams) (localipc.RootHistoryResult, error) {
+	value, _, err := query[localipc.RootHistoryResult](ctx, c, localipc.RootHistory, params)
+	return value, err
+}
+
 func (c *Client) TurnRules(ctx context.Context, params localipc.TurnRulesParams) (localipc.TurnRulesResult, error) {
 	value, _, err := query[localipc.TurnRulesResult](ctx, c, localipc.TurnRules, params)
 	return value, err

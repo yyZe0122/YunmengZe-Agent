@@ -23,7 +23,6 @@ const (
 	treeFormatVersion = 2
 	treeMaxLineBytes  = 256 * 1024
 	treeMaxPageEvents = 64
-	treeMaxPageBytes  = 16 * 1024 * 1024
 	treeLockTimeout   = 3 * time.Second
 	maxListedTrees    = 50
 )
@@ -44,8 +43,10 @@ var (
 type TreeLog struct {
 	dir           string
 	memory        sync.Map
+	fileIndexes   sync.Map // tree ID -> *treeLineIndex
 	lockTimeout   time.Duration
-	scanPrefix    func(context.Context, *os.File, string, treeHead, int64) (int64, error)
+	scanPrefix    func(context.Context, *os.File, string, treeHead, int64, *[]int64) (int64, error)
+	onDecode      func(skipped bool)
 	writeLine     func(*os.File, []byte, int64) error
 	replaceCommit func(string, string) error
 	syncDirectory func(string) error
@@ -278,13 +279,14 @@ func matchTreeFirst(id string, line []byte, matchFirst func(TreeEvent) (bool, er
 // TreeReplay is a cursor over a fixed committed boundary. Close releases the
 // file handle of a persistent snapshot.
 type TreeReplay struct {
-	id     string
-	head   treeHead
-	file   *os.File
-	lines  [][]byte
-	after  int64
-	offset int64
-	closed bool
+	id       string
+	head     treeHead
+	file     *os.File
+	lines    [][]byte
+	after    int64
+	offset   int64
+	closed   bool
+	onDecode func(skipped bool)
 }
 
 // Next reads a page in sequence order. Errors leave the cursor at the start
@@ -293,14 +295,19 @@ func (r *TreeReplay) Next(ctx context.Context, limit int) ([]TreeEvent, error) {
 	if limit < 1 || limit > treeMaxPageEvents {
 		return nil, fmt.Errorf("%w: page limit must be between 1 and %d", ErrInvalidTreeInput, treeMaxPageEvents)
 	}
+	return r.next(ctx, limit, 0)
+}
+
+// next also validates the rows skipped when starting from a file index entry.
+func (r *TreeReplay) next(ctx context.Context, limit, skip int) ([]TreeEvent, error) {
 	if r.closed {
 		return nil, os.ErrClosed
 	}
 	if err := ioContextErr(ctx); err != nil {
 		return nil, err
 	}
-	count := min(int64(limit), r.head.Seq-r.after)
-	page := make([]TreeEvent, 0, count)
+	count := min(int64(limit+skip), r.head.Seq-r.after)
+	page := make([]TreeEvent, 0, count-int64(skip))
 	if count == 0 {
 		return page, nil
 	}
@@ -308,11 +315,10 @@ func (r *TreeReplay) Next(ctx context.Context, limit int) ([]TreeEvent, error) {
 	offset := r.offset
 	var reader *bufio.Reader
 	if r.file != nil {
-		end := offset + min(r.head.End-offset, treeMaxPageBytes)
+		end := offset + min(r.head.End-offset, count*treeMaxLineBytes)
 		reader = newTreeLineReader(r.file, offset, end)
 	}
-	remaining := treeMaxPageBytes
-	for seq := r.after; int64(len(page)) < count && remaining > 0; seq++ {
+	for i := int64(0); i < count; i++ {
 		if err := ioContextErr(ctx); err != nil {
 			return nil, err
 		}
@@ -324,23 +330,24 @@ func (r *TreeReplay) Next(ctx context.Context, limit int) ([]TreeEvent, error) {
 				return nil, treeCorrupt(r.id, offset, err)
 			}
 		} else {
-			line = r.lines[seq]
+			line = r.lines[r.after+i]
 		}
-		if len(line) > remaining {
-			break
-		}
-		event, err := decodeTreeEvent(line, seq+1)
+		event, err := decodeTreeEvent(line, r.after+i+1)
 		if err != nil {
 			return nil, treeCorrupt(r.id, offset, err)
 		}
-		page = append(page, event)
-		remaining -= len(line)
+		if r.onDecode != nil {
+			r.onDecode(i < int64(skip))
+		}
+		if i >= int64(skip) {
+			page = append(page, event)
+		}
 		offset += int64(len(line))
 	}
 	if err := ioContextErr(ctx); err != nil {
 		return nil, err
 	}
-	r.after += int64(len(page))
+	r.after += count
 	r.offset = offset
 	return page, nil
 }
