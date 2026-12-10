@@ -195,7 +195,7 @@ func (m *coreModel) handoffKey(p *coreHandoffPanel, msg tea.KeyPressMsg) tea.Cmd
 			p.prepared, p.confirm, p.scroll = nil, false, 0
 		}
 	default:
-		m.scrollHandoff(&p.scroll, pressed, m.handoffRows(p), m.handoffActions(p))
+		m.scrollPanel(&p.scroll, pressed, m.handoffRows(p), m.handoffActions(p))
 		return nil
 	}
 	m.refresh(false)

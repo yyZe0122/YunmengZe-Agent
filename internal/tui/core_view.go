@@ -16,6 +16,7 @@ const (
 	coreTasksPanel
 	coreOutputPanel
 	coreInteractionPanel
+	coreSkillsPanel
 )
 
 func (m *coreModel) setPanel(mode corePanelMode) {
@@ -26,6 +27,7 @@ func (m *coreModel) setPanel(mode corePanelMode) {
 		m.handoff = nil
 	}
 	m.stopHandoffInfo()
+	m.slash.selected = ""
 	m.panel, m.panelMode, m.confirm = "", mode, coreRunView{}
 }
 
@@ -63,13 +65,16 @@ func (m *coreModel) closePanel() bool {
 
 func (m *coreModel) panelText() string {
 	if p := m.handoff; p != nil {
-		return m.pagedHandoff(m.handoffRows(p), p.scroll, m.handoffActions(p))
+		return m.pagedPanel(m.handoffRows(p), p.scroll, m.handoffActions(p))
 	}
 	if p := m.handoffInfo; p != nil {
-		return m.pagedHandoff(m.handoffInfoRows(p), p.scroll, nil)
+		return m.pagedPanel(m.handoffInfoRows(p), p.scroll, nil)
 	}
 	if m.panelMode == coreInteractionPanel {
 		return m.interactionText()
+	}
+	if m.panelMode == coreSkillsPanel {
+		return m.pagedPanel(m.skillsRows(), m.slash.scroll, nil)
 	}
 	var lines []string
 	if m.sessions != nil {
@@ -87,6 +92,9 @@ func (m *coreModel) panelText() string {
 	if m.confirm.gen != 0 && m.confirm == m.turnView() {
 		lines = append(lines, "取消当前轮？再按 Esc 或 Enter 确认")
 	}
+	if text := m.slashCompletionText(m.outputAndPanelHeight() - len(lines) - 1); text != "" {
+		lines = append(lines, text)
+	}
 	panel := ansi.Wrap(strings.Join(lines, "\n"), m.width, "")
 	if m.panelMode != coreTasksPanel {
 		return panel
@@ -101,6 +109,44 @@ func (m *coreModel) panelText() string {
 func (m *coreModel) outputAndPanelHeight() int {
 	// The separator, turn state and key hints each take one row.
 	return m.height - m.input.Height() - 3 - lipgloss.Height(m.selectionText())
+}
+
+func (m *coreModel) panelPage(actions []string) int {
+	return max(1, m.outputAndPanelHeight()-len(actions)-1)
+}
+
+func (m *coreModel) pagedPanel(rows []string, scroll int, actions []string) string {
+	page := m.panelPage(actions)
+	start := min(scroll, max(0, len(rows)-page))
+	text := strings.Join(rows[start:min(len(rows), start+page)], "\n")
+	if len(actions) != 0 {
+		text += "\n" + strings.Join(actions, "\n")
+	}
+	return text
+}
+
+func (m *coreModel) scrollPanel(scroll *int, pressed string, rows, actions []string) {
+	page := m.panelPage(actions)
+	end := max(0, len(rows)-page)
+	at := min(*scroll, end)
+	switch pressed {
+	case "up":
+		at--
+	case "down":
+		at++
+	case "pgup":
+		at -= page
+	case "pgdown":
+		at += page
+	case "home":
+		at = 0
+	case "end":
+		at = end
+	default:
+		return
+	}
+	*scroll = min(end, max(0, at))
+	m.refresh(false)
 }
 
 func (m *coreModel) selectionText() string {
@@ -246,6 +292,8 @@ func (m *coreModel) keyHints() string {
 		return "PgUp/PgDn 滚动 · Esc/F7 收起"
 	case m.panelMode == coreInteractionPanel:
 		return m.interactionHints()
+	case m.panelMode == coreSkillsPanel:
+		return "↑↓ / PgUp/PgDn 滚动 · Esc 收起"
 	case m.sessions != nil:
 		return "↑↓ 选择 · Enter 打开 · Esc 收起 · F5 任务树"
 	case m.modelPicker != nil:
@@ -261,6 +309,12 @@ func (m *coreModel) keyHints() string {
 		return "↑↓ 选择 · Enter 展开/折叠 · Esc 返回 · PgUp/PgDn 滚动"
 	case m.panel != "":
 		return "Esc 收起面板"
+	}
+	if matches, notice := m.slashMatches(); len(matches) != 0 || notice != "" {
+		if len(matches) != 0 {
+			return "↑↓ 选择 · 选中后 Enter 补全 · Esc 收起 · Tab 模式"
+		}
+		return "Esc 收起候选 · Tab 模式"
 	}
 	hints := "Ctrl+L 模型 · Tab 模式 · F5 任务树 · F6 待项 · Ctrl+O 输出 · Ctrl+S 会话"
 	if m.canCancel() {

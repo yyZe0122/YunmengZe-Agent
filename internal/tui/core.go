@@ -30,7 +30,7 @@ type CoreTarget struct {
 type CoreConfig struct {
 	Client     *coreclient.Client
 	Workspace  string
-	ConfigDir  string // optional, read when looking up local model candidates
+	ConfigDir  string // optional, used for local model and slash candidates
 	Persistent bool
 	Target     CoreTarget
 	Redial     coreclient.Redial
@@ -134,6 +134,7 @@ type coreModel struct {
 	panelMode   corePanelMode
 	sessions    *coreSessionPicker
 	modelPicker *coreModelPicker
+	slash       coreSlashState
 	handoff     *coreHandoffPanel
 	handoffInfo *coreHandoffInfo
 	tasks       coreTaskTree
@@ -205,6 +206,7 @@ func (m *coreModel) resetView(target CoreTarget) {
 	hadHandoff := m.handoff != nil
 	m.setPanel(coreNoPanel)
 	m.gen++
+	m.slash = coreSlashState{}
 	if target.TreeID == "" && !target.Continue {
 		m.blankGen = m.gen
 	}
@@ -299,6 +301,8 @@ func (m *coreModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.applyHandoffPrepared(msg)
 	case coreHandoffInfoReply:
 		m.applyHandoffInfo(msg)
+	case coreSlashReply:
+		m.applySlashCatalog(msg)
 	case tea.PasteMsg:
 		if card := m.currentInteraction(); card != nil {
 			if m.canEditInteraction(card) && card.manuallyFocused() {
@@ -319,16 +323,16 @@ func (m *coreModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.refresh(false)
 			}
 		} else if !m.hasPanel() {
-			m.input, cmd = m.input.Update(msg)
+			cmd = m.updateChatInput(msg)
 		}
 	case tea.KeyPressMsg:
 		cmd = m.coreKey(msg)
 	default:
 		if !m.hasPanel() {
-			m.input, cmd = m.input.Update(msg)
+			cmd = m.updateChatInput(msg)
 		}
 	}
-	return m, tea.Batch(cmd, m.checkInteraction())
+	return m, tea.Batch(cmd, m.checkInteraction(), m.updateSlash())
 }
 
 func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
@@ -364,7 +368,7 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 		m.togglePanel(coreOutputPanel)
 		return nil
 	case "esc":
-		if m.closePanel() {
+		if m.closePanel() || m.dismissSlash() {
 			return nil
 		}
 		if m.canCancel() {
@@ -387,7 +391,7 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 		return m.handoffKey(p, msg)
 	}
 	if p := m.handoffInfo; p != nil {
-		m.scrollHandoff(&p.scroll, pressed, m.handoffInfoRows(p), nil)
+		m.scrollPanel(&p.scroll, pressed, m.handoffInfoRows(p), nil)
 		return nil
 	}
 	switch m.panelMode {
@@ -395,6 +399,9 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 		return m.interactionKey(msg)
 	case coreTasksPanel:
 		m.tasksKey(pressed)
+		return nil
+	case coreSkillsPanel:
+		m.scrollPanel(&m.slash.scroll, pressed, m.skillsRows(), nil)
 		return nil
 	case coreOutputPanel:
 		if pressed == "pgup" || pressed == "pgdown" {
@@ -414,36 +421,38 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 	case "tab":
 		m.toggleMode()
 		return nil
+	case "up", "down":
+		if m.moveSlash(pressed) {
+			return nil
+		}
 	case "enter":
+		if m.acceptSlash() {
+			return nil
+		}
 		input := m.input.Value()
 		command := strings.TrimSpace(input)
-		if strings.HasPrefix(command, "/") && !strings.ContainsAny(command, "\r\n") {
-			name, _, _ := strings.Cut(command, " ")
-			switch name {
-			case "/quit":
-				return tea.Quit
-			case "/new":
-				m.input.Reset()
-				return m.enterView(CoreTarget{})
-			case "/compact":
-				m.input.Reset()
-				m.confirm = coreRunView{}
-				m.notice = "仅使用自动压缩"
-				m.refresh(true)
-				return nil
-			default:
-				args := strings.Fields(command)
-				switch args[0] {
-				case "/sessions", "/resume":
-					return m.resumeCommand(args)
-				case "/model":
-					m.modelCommand(strings.TrimLeftFunc(input, unicode.IsSpace)[len(args[0]):])
-					return nil
-				case "/mode":
-					m.modeCommand(args[1:])
-					return nil
-				}
-			}
+		switch coreBuiltinSlashName(command) {
+		case "/quit":
+			m.hideSlash()
+			return tea.Quit
+		case "/new":
+			m.input.Reset()
+			return m.enterView(CoreTarget{})
+		case "/compact":
+			m.input.Reset()
+			m.selectionNotice("仅使用自动压缩")
+			return nil
+		case "/skills":
+			m.openSkills()
+			return nil
+		case "/sessions", "/resume":
+			return m.resumeCommand(strings.Fields(command))
+		case "/model":
+			m.modelCommand(strings.TrimLeftFunc(input, unicode.IsSpace)[len("/model"):])
+			return nil
+		case "/mode":
+			m.modeCommand(strings.Fields(command)[1:])
+			return nil
 		}
 		if m.canCancel() && m.confirm == m.turnView() {
 			return m.cancelRun()
@@ -457,6 +466,10 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 		m.viewport, cmd = m.viewport.Update(msg)
 		return cmd
 	}
+	return m.updateChatInput(msg)
+}
+
+func (m *coreModel) updateChatInput(msg tea.Msg) tea.Cmd {
 	var cmd tea.Cmd
 	before := m.input.Value()
 	m.input, cmd = m.input.Update(msg)
