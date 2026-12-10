@@ -163,7 +163,7 @@ The built-in `write` and `edit` tools check existing files against a SHA-256 fro
 
 | Key or command | Action |
 | --- | --- |
-| `Ctrl+S` / `/sessions` / `/resume` | List and switch between workspace sessions |
+| `Ctrl+S` / `/sessions` / `/resume` | Browse and open v2 roots in the current workspace |
 | `Ctrl+L` / `/model` | Choose a backend and model for the next turn, including manual `provider/model` entry |
 | `Tab` / `/mode` | Stage `agent` or `plan` for the next turn |
 | `Ctrl+O` | Browse and expand root output blocks |
@@ -199,7 +199,7 @@ Double-click `docs/wiki/index.html` to read the wiki offline, or run `start-wiki
 
 The Core TUI negotiates IPC 1.7 with required `tree` and `root_view` capabilities. It requests `latest_root`, `list_roots`, `turn_selection`, `human_interactions`, `turn_handoff` and `root_history` as optional capabilities. `run`, `attach`, `cancel` and the ephemeral CLI use IPC 1.6 and require all five capabilities `tree`, `turn_selection`, `turn_rules`, `human_interactions` and `latest_root`. [Local IPC protocol](docs/wiki/architecture.md#本机-ipc-线协议) · [Current backlog](docs/backlog/current.md)
 
-Persistent CLI and TUI sessions use trees under `platform/v2/trees/` and the Core's private Native store under `platform/v2/native-sessions/`. Use the TUI session picker to browse v2 roots. The legacy `starscode sessions` and `starscode sessions check` commands read v1 files under `sessions/`. [Session storage](docs/wiki/database.md)
+Persistent CLI and TUI sessions use trees under `<config>/platform/v2/trees/`. The `sessions` key in `starscode paths` points to this directory. Core keeps Native model context in its private store under `<config>/platform/v2/native-sessions/`. [Session storage](docs/wiki/database.md)
 
 Core supports local IPC 1.7, including bounded JSON frames, version negotiation, idempotent commands and resumable tree subscriptions. A connection that negotiates `turn_deadline` can set a server-side wall-clock deadline with the optional `start_turn.timeout_ms` (1–86,400,000 ms). `turn_rules` allows paged queries of committed rule summaries and delivery states. [Local IPC protocol](docs/wiki/architecture.md#本机-ipc-线协议)
 

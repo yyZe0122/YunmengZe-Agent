@@ -17,7 +17,7 @@
 | [internal/localipc/endpoint](../../internal/localipc/endpoint/endpoint.go) | Windows 命名管道与 Linux、macOS Unix 域套接字的单实例监听、双方身份校验与拨号启动协调 |
 | [internal/tui](../../internal/tui/core.go) | Core 客户端、输入草稿、会话和模型选择、输出及交互面板 |
 | [internal/agent](../../internal/agent/) | 装配、模型循环、可选功能、子会话与压缩 |
-| [internal/session](../../internal/session/store.go) | 会话、消息、摘要、会话锁、v1 历史读取与 v2 树事件存储 |
+| [internal/session](../../internal/session/store.go) | Native 私有会话、消息、摘要、会话锁与 v2 树事件存储 |
 | [internal/tools](../../internal/tools/) | 工具注册、权限检查、文件、shell、web |
 | [internal/providers](../../internal/providers/)、[pkg/providerapi](../../pkg/providerapi/) | 协议适配、统一消息、流事件、用量和错误 |
 | [internal/providerconfig](../../internal/providerconfig/) | 配置、密钥、角色、规则和模板 |
@@ -32,11 +32,9 @@
 
 ## 模块边界与可选能力
 
-Engine 的会话 Store 为私有成员，Core 通过 Engine 管理 Native 会话。TUI 通过本机 IPC 查询和订阅 v2 根树。`starscode sessions` 与 `starscode sessions check` 只读打开 `sessions/` 下的 v1 Store，无需模型密钥。[会话操作](../../internal/agent/sessions.go) · [会话存储](database.md)
+Core 通过 Engine 管理 Native 会话，`session.Store` 由 Engine 私有持有。轮次 CLI 和 TUI 通过本机 IPC 操作 v2 根树。[Native 会话操作](../../internal/agent/sessions.go) · [会话存储](database.md)
 
 同包的 `session.TreeLog` 提供 v2 树事件的单条提交与快照分页。磁盘后端按树持有 `io.lock`，以 `commit.json` 确定 `events.jsonl` 的已提交范围。读者取得标记和文件句柄后在锁外扫描。内存后端按树校验预期序号，并保留快照打开时的提交边界。[v2 树事件日志](database.md#v2-树事件日志)
-
-仓库保留 `session.History` 的旧日志读取与续写实现。当前 Core TUI 和轮次 CLI 使用 v2 根树。[v1 历史与续写分支](database.md#v1-历史与续写分支)
 
 [features.go](../../internal/agent/features.go)是显式装配入口；文件和 shell 是基础工具，其余能力分别装配。关闭开关时仍保留已保存会话与 plan 的执行限制。
 

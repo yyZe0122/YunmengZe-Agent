@@ -10,15 +10,13 @@
 | `starscode run [参数] "任务"` | 在本机 Core 发起一轮并跟随输出 |
 | `starscode attach [--json] T R` | 跟随树 `T` 的活动轮 `R`，或直接报告该轮已提交的终态 |
 | `starscode cancel T R` | 显式请求取消指定轮次，受理后可用 `attach` 查看最终状态 |
-| `starscode sessions` | 以 JSON 数组列出 `sessions/` 中匹配启动目录的 v1 主会话，最近优先，最多 200 条 |
 | `starscode models [refresh]` | JSON 列出主模型、角色模型及 provider 目录模型，去重后按 ID 排序；refresh 先刷新模型元数据缓存 |
 | `starscode config validate` | 补齐缺失模板，校验主模型与已启用功能依赖，报告其他模型不可用原因，检查在本地完成 |
-| `starscode sessions check` | 只读检查 `sessions/` 中的 v1 日志和缓存，成功时输出 `sessions OK` |
-| `starscode paths` | JSON 输出 config、sessions、workspace 路径 |
+| `starscode paths` | 返回 JSON，`config` 是配置目录，`sessions` 是 `<config>/platform/v2/trees`，`workspace` 是当前工作目录 |
 | `starscode version` | 版本、提交、构建日期 |
 | `starscode help` / `starscode --help` / `starscode -h` | 帮助 |
 
-会话列表和完整性检查为只读操作，无需模型凭证。会话目录缺失或为空时，列表输出 `[]`，检查通过。`starscode db check` 是检查命令的旧别名，弃用提示写入 stderr。`config validate` 不验证远端凭证、模型能力或逐个实例化适配器；主模型和已启用功能依赖通过时返回成功，其他不可用模型的原因写入 stderr。
+`config validate` 在本地校验配置。主模型和已启用功能依赖通过时返回成功，其他不可用模型的原因写入 stderr。此命令不验证远端凭证和模型能力，也不逐个实例化适配器。
 
 ### 持久轮次
 
@@ -97,7 +95,7 @@ Native 任务文本可使用技能或模板，例如 `starscode run "/review 当
 
 ### 历史与实时输出
 
-打开根树时，TUI 先用 `root_view` 返回的最多 8 KiB 根回复节选占位，并从首屏树头订阅实时事件。协商到 `root_history` 时，TUI 异步读取截至该树头的首个历史页，成功后原位替换节选。缺少该能力或首次读取失败时，保留节选及其截断提示，实时输出继续。首次读取报错后，可用 `PgUp` 滚到顶部重试。
+打开根树时，TUI 先用 `root_view` 返回的最多 8 KiB 根回复节选占位，并从首屏树头订阅实时事件。协商到 `root_history` 时，TUI 异步读取截至该树头的首个历史页，成功后原位替换节选。缺少该能力或首次读取失败时，保留该轮已有的节选及其截断提示，实时输出继续。首次读取报错后，可用 `PgUp` 滚到顶部重试。
 
 可以逐页浏览同一棵树各轮已提交的根回复、思考和工具记录。用 `/resume T R` 指定轮次时，历史限定在该轮。窗口最多驻留 3 页历史，淘汰时同步释放该页的原始记录和渲染行。插页时保留当前阅读位置和输出块的折叠态。停在旧页时，后台收到的新输出只保留有界尾部。原先位于最新输出底部时，视图才会随新输出滚底。
 

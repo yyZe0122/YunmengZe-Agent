@@ -163,7 +163,7 @@ Core 在首次需要解析轮次选择的操作（包括发起轮次或交接预
 
 | 按键或命令 | 行为 |
 | --- | --- |
-| `Ctrl+S` / `/sessions` / `/resume` | 列出工作区会话并切换 |
+| `Ctrl+S` / `/sessions` / `/resume` | 浏览并打开当前工作区的 v2 根树 |
 | `Ctrl+L` / `/model` | 选择下一轮的后端和模型，支持手输 `provider/model` |
 | `Tab` / `/mode` | 暂存下一轮的 `agent` 或 `plan` 模式 |
 | `Ctrl+O` | 浏览并展开根输出块 |
@@ -199,7 +199,7 @@ CLI 在 stderr 打印启动收据中的树 ID `T` 和轮次 ID `R`。持久模�
 
 Core TUI 协商 IPC 1.7，必需 `tree` 和 `root_view`，可选 `latest_root`、`list_roots`、`turn_selection`、`human_interactions`、`turn_handoff` 和 `root_history`。`run`、`attach`、`cancel` 和临时 CLI 使用 IPC 1.6，五项必需能力为 `tree`、`turn_selection`、`turn_rules`、`human_interactions` 和 `latest_root`。[本机 IPC 线协议](docs/wiki/architecture.md#本机-ipc-线协议) · [当前待办](docs/backlog/current.md)
 
-持久 TUI 和 CLI 会话都使用 `platform/v2/trees/` 下的树和 `platform/v2/native-sessions/` 下的 Core 私有 Native Store。TUI 的会话选择器可浏览 v2 根树。旧命令 `starscode sessions` 和 `starscode sessions check` 读取 `sessions/` 下的 v1 文件。[会话存储](docs/wiki/database.md)
+持久 TUI 和 CLI 会话都使用 `<config>/platform/v2/trees/` 下的树。`starscode paths` 输出中的 `sessions` 键指向该目录。Core 将 Native 模型上下文保存在 `<config>/platform/v2/native-sessions/` 下的私有 Store 中。[会话存储](docs/wiki/database.md)
 
 Core 支持本机 IPC 1.7，提供有界 JSON 帧、版本协商、幂等命令以及可恢复的树订阅。协商 `turn_deadline` 后可用可选的 `start_turn.timeout_ms`（1–86400000 毫秒）设置服务端墙钟截止。`turn_rules` 支持分页查询已提交的规则摘要和投递状态。[本机 IPC 线协议](docs/wiki/architecture.md#本机-ipc-线协议)
 

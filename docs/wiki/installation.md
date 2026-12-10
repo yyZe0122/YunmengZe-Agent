@@ -84,14 +84,14 @@ irm https://raw.githubusercontent.com/yyZe0122/StarsCode/main/packaging/scripts/
 
 StarsCode 默认使用 `~/.starscode`，可用 `STARSCODE_HOME` 指定配置目录。项目规则和技能从 `<workspace>/.starscode/` 加载。旧版 `YunmengZe-Agent`（`ymz`）的 `~/.yunmengze` 仅在显式指定时使用。
 
-升级前，先退出所有使用旧配置目录或目标目录的客户端，等待活动轮结束和持久 Core 空闲退出，再备份整个旧配置目录。下列两种方式均保留原配置和 `sessions/` 中的 v1 会话。Core TUI 的会话选择器使用当前工作区的 v2 根树。[会话存储](database.md#从旧版迁移)
+升级前，先退出所有使用旧配置目录或目标目录的客户端，等待活动轮结束和持久 Core 空闲退出，再备份整个旧配置目录，包括已有的 `platform/v2/` 数据和历史数据。Core TUI 与轮次 CLI 查询和续接当前工作区的 v2 根树。[会话备份](database.md#备份)
 
 - **沿用旧目录**。安装和运行前将 `STARSCODE_HOME` 指向旧配置目录。Linux / macOS 用 `export STARSCODE_HOME="$HOME/.yunmengze"`，Windows PowerShell 用 `$env:STARSCODE_HOME = Join-Path $env:USERPROFILE '.yunmengze'`。
 - **迁移到默认目录**。将整个旧配置目录迁到 `~/.starscode`。如果安装器或新版已创建该目录，先备份并移开现有目标目录。
 
 `{file:...}` 的相对路径以生效的配置目录为基准。迁移后检查这些引用能否找到文件，并将指向已搬迁文件的绝对路径更新为新路径。把项目中的旧 `.yunmengze/` 迁到 `<workspace>/.starscode/`，继续加载项目规则和技能。
 
-工作区目录也改名时，参阅[会话存储的迁移说明](database.md#从旧版迁移)。
+续接按树记录的工作区身份匹配。工作区搬迁或在原址重建后，Core 将新目录识别为不同的工作区。[工作区匹配](database.md#最近树查询)
 
 旧 `core.db` 可用对应旧版程序读取。若生效的 `agent.local.json` 或 `agent.json` 仍含旧版 `chat.vision`、`models.vision` 或 `provider.<id>.models.<key>.supportsImages`，升级前先删除这些字段。更新后运行 `starscode config validate` 检查配置，并按报错处理其他已移除的字段或角色。见[配置示例](../../configs/agent.json.example)。
 

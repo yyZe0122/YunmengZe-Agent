@@ -24,9 +24,10 @@ M1.9 通过本机 IPC 1.6 提供按工作区查询最近活跃 v2 根线程的�
 
 M1.4 已实现 CLI 的 Core 接入，包括按需后台启动、`run` 的 v2 最近根续接、`attach`、`cancel` 和 Native 临时内存 Core。CLI 可观察人工待项。[CLI 使用说明](../wiki/usage.md#cli)
 
+阶段 3 遗留清理已完成，移除了旧直连 TUI、旧会话 CLI 命令与 v1 会话桥接。[CLI 与 TUI 使用说明](../wiki/usage.md)
+
 | 范围 | 待实现 |
 | --- | --- |
-| 阶段 3 遗留清理（M3.6 后） | 移除旧 `sessions`、`sessions check` 和 `db check` 命令、旧直连 TUI 实现，以及 `v1_bridge.go` 与 `v1_history.go`。 |
 | ACP 交接（M4.3H） | 接入 ACP 根轮双向交接，包括转出、转入、同实例换模与跨实例切换。 |
 | ACP 宿主子任务 MCP（M4.3T） | 接入 ACP 宿主子任务 MCP，核验任务派发及 ACP 子节点准入。 |
 | Windows 桌面端 | 用 Tauri 2 提供桌面薄壳，通过本机 IPC 查看活动轮次并应答人工待项。桌面端与 TUI 可接管同一轮次。 |
