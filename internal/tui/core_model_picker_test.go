@@ -225,11 +225,16 @@ func TestCoreTUIModelsUnavailableKeepsCoreAndManualInputUsable(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			w := tuiOpenSelectionWire(t, CoreTarget{TreeID: tuiTreeA}, dir, false, localipc.TurnSelection, localipc.HumanInteractions)
+			w := tuiOpenSelectionWire(t, CoreTarget{TreeID: tuiTreeA}, dir, kind == "damaged", localipc.TurnSelection, localipc.HumanInteractions)
 			m := w.coreModel
 			root := tuiRoot(tuiTreeA, tuiRun1, "running", "", 1, 9)
 			stream := tuiReplyRoot(t, m, w.peer, m.Init(), root)
 			sub := tuiSubscribe(t, w.peer, tuiTreeA, 9, 9)
+			if kind == "damaged" {
+				tuiStep(t, m, tuiSelectionSlash(m, "/skills"))
+				tuiViewContains(t, m, coreSlashUnavailable)
+				tuiPress(m, tea.KeyEscape)
+			}
 			m.input.SetValue("normal draft")
 			tuiSelectionCtrl(m, 'l')
 			tuiViewContains(t, m, "本地候选不可用", "手输 provider/model", "指定 native")

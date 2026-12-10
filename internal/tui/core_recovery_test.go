@@ -287,6 +287,57 @@ func TestCoreTUISubscriptionReconnect(t *testing.T) {
 	}
 }
 
+func TestCoreTUISubscriptionReconnectRefreshesOptionalCapabilities(t *testing.T) {
+	ctx := tuiTestContext(t)
+	conn, peer := tuiPipe(t, ctx)
+	nextConn, nextPeer := tuiPipe(t, ctx)
+	redial := func(context.Context) (net.Conn, error) { return nextConn, nil }
+	opened := make(chan *coreclient.Client, 1)
+	go func() {
+		client, err := coreclient.Open(ctx, conn, coreclient.Handshake{
+			MaxMinor: 7, MinMinor: 7,
+			Capabilities: []string{localipc.RootView, "tree"}, OptionalCapabilities: []string{localipc.HumanInteractions},
+		}, redial)
+		if err != nil {
+			t.Error(err)
+		}
+		opened <- client
+	}()
+	hello := localipc.Hello{Major: 1, Minor: 7, Capabilities: []string{localipc.HumanInteractions, localipc.RootView, "tree"}}
+	if got := tuiRead(t, peer); !reflect.DeepEqual(got, hello) {
+		t.Fatalf("first hello = %+v, want %+v", got, hello)
+	}
+	tuiSend(t, peer, localipc.HelloAck{Major: 1, Minor: 7, InstanceID: tuiInstance, Capabilities: hello.Capabilities})
+	client := <-opened
+	if client == nil {
+		t.Fatal("first handshake failed")
+	}
+	m := tuiTestModel(t, ctx, tuiConfig(t, client, CoreTarget{TreeID: tuiTreeA}, redial))
+	pending := localipc.Pending{TaskID: tuiTreeA, Kind: localipc.QuestionKind, ID: "9"}
+	root := tuiInteractionRoot(pending)
+	stream, detail := tuiSplitInteraction(t, tuiReplyRoot(t, m, peer, m.Init(), root))
+	tuiSubscribe(t, peer, tuiTreeA, root.HeadSeq, root.HeadSeq)
+	answer := tuiInteractionDetail(pending)
+	m.Update(tuiInteractionReply(t, peer, detail, answer.InteractionParams, answer))
+	tuiViewContains(t, m, answer.Question)
+	_ = peer.Close()
+	recover := tuiStep(t, m, stream)
+	if got := tuiRead(t, nextPeer); !reflect.DeepEqual(got, hello) {
+		t.Fatalf("second hello = %+v, want the original offer %+v", got, hello)
+	}
+	tuiSend(t, nextPeer, localipc.HelloAck{Major: 1, Minor: 7, InstanceID: tuiInstance, Capabilities: []string{localipc.RootView, "tree"}})
+	stream = tuiStep(t, m, recover)
+	sub := tuiSubscribe(t, nextPeer, tuiTreeA, root.HeadSeq, root.HeadSeq+1)
+	if m.client == client || m.supportsInteractions() || m.currentInteraction() != nil || tuiPress(m, tea.KeyF6) != nil {
+		t.Fatal("reconnected view kept the unavailable interaction action")
+	}
+	tuiViewContains(t, m, "unsupported_command", "human_interactions")
+	tuiSend(t, nextPeer, localipc.Event{SubscriptionID: sub, Event: tuiDriverEvent(t, tuiTreeA, tuiRun1, root.HeadSeq+1,
+		driver.Event{Type: "delta", Text: " after reconnect"})})
+	tuiStep(t, m, stream)
+	tuiViewContains(t, m, "after reconnect")
+}
+
 func TestCoreTUIRetriesCancelAfterConfirmedFailure(t *testing.T) {
 	for _, name := range []string{"closed before send", "business rejection"} {
 		t.Run(name, func(t *testing.T) {

@@ -150,6 +150,11 @@ func (m *coreModel) updateSlash() tea.Cmd {
 	}
 	s.query = &scope
 	return func() tea.Msg {
+		m.slashReads.RLock()
+		defer m.slashReads.RUnlock()
+		if m.ctx.Err() != nil {
+			return nil
+		}
 		return coreSlashReply{query: &scope, catalog: readCoreSlashCatalog(scope.configDir, scope.workspace, skillcatalog.Discover)}
 	}
 }

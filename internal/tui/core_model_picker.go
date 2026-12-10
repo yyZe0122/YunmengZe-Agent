@@ -18,6 +18,7 @@ type coreModelRow struct {
 	driverID   string
 	ref        string
 	instanceID string
+	clear      bool
 }
 
 type coreModelPicker struct {
@@ -58,6 +59,7 @@ func (m *coreModel) openModelPicker() {
 	for _, id := range coreModelDrivers {
 		picker.rows = append(picker.rows, coreModelRow{driverID: id})
 	}
+	picker.rows = append(picker.rows, coreModelRow{clear: true})
 	m.setPanel(coreNoPanel)
 	m.modelPicker = picker
 	m.refresh(false)
@@ -76,19 +78,23 @@ func (m *coreModel) modelCommand(tail string) {
 		_, n := utf8.DecodeRuneInString(ref[i:])
 		driverID, ref = ref[:i], ref[i+n:]
 	}
-	var declared []providerconfig.ProviderInstance
-	if driverID == "" {
-		if snapshot := m.loadModelSnapshot(); snapshot != nil {
-			declared = snapshot.ProviderInstances()
-		}
-	}
-	notice, err := m.stageModel(ref, driverID, declared)
+	notice, err := m.stageModelFromConfig(ref, driverID)
 	if err != nil {
 		m.selectionNotice(err.Error())
 		return
 	}
 	m.input.Reset()
 	m.selectionNotice(notice)
+}
+
+func (m *coreModel) stageModelFromConfig(ref, driverID string) (string, error) {
+	var declared []providerconfig.ProviderInstance
+	if driverID == "" {
+		if snapshot := m.loadModelSnapshot(); snapshot != nil {
+			declared = snapshot.ProviderInstances()
+		}
+	}
+	return m.stageModel(ref, driverID, declared)
 }
 
 func (m *coreModel) modelPickerKey(msg tea.KeyPressMsg) {
@@ -118,6 +124,12 @@ func (m *coreModel) modelPickerKey(msg tea.KeyPressMsg) {
 	case "down":
 		p.focus = min(len(p.rows)-1, p.focus+1)
 	case "enter":
+		if row.clear {
+			m.setModelSelection(nil)
+			m.modelPicker = nil
+			m.selectionNotice("")
+			return
+		}
 		if m.needsPersistentDriver(row.driverID) {
 			p.notice = row.driverID + " 需要持久 Core"
 			m.refresh(false)
@@ -181,6 +193,8 @@ func (m *coreModel) modelPickerText() string {
 func (m *coreModel) modelPickerLabel(row coreModelRow) string {
 	label := "手输 provider/model"
 	switch {
+	case row.clear:
+		label = "清除模型选择"
 	case row.ref != "":
 		label = row.ref
 		if row.driverID != "" {

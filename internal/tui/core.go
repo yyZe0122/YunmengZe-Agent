@@ -3,10 +3,12 @@ package tui
 import (
 	"context"
 	"errors"
+	"io"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"unicode"
 
 	"charm.land/bubbles/v2/key"
@@ -14,6 +16,7 @@ import (
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"github.com/yyZe0122/starscode/v2/internal/coreclient"
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 )
 
@@ -28,12 +31,16 @@ type CoreTarget struct {
 // For a persistent Core, pass the same dial-only Redial to coreclient.Open and
 // here. The former recovers write receipts, the latter resumes subscriptions.
 type CoreConfig struct {
-	Client     *coreclient.Client
-	Workspace  string
-	ConfigDir  string // optional, used for local model and slash candidates
-	Persistent bool
-	Target     CoreTarget
-	Redial     coreclient.Redial
+	Client       *coreclient.Client
+	Workspace    string
+	ConfigDir    string // optional, used for local model and slash candidates
+	Persistent   bool
+	Target       CoreTarget
+	Redial       coreclient.Redial
+	InitialModel string      // empty leaves the model unset
+	InitialMode  driver.Mode // empty leaves the mode unset
+	Input        io.Reader
+	Output       io.Writer
 }
 
 // CoreExit contains the full active turn identity in the final persistent view,
@@ -47,7 +54,8 @@ type CoreExit struct {
 func RunCore(ctx context.Context, cfg CoreConfig) (CoreExit, error) {
 	hangup, stop := notifyCoreHangup()
 	defer stop()
-	return runCore(ctx, cfg, hangup)
+	// The caller's context handles interrupts and termination signals.
+	return runCore(ctx, cfg, hangup, tea.WithoutSignalHandler())
 }
 
 var coreID = regexp.MustCompile(`^[0-9a-f]{32}$`)
@@ -62,12 +70,16 @@ func runCore(ctx context.Context, cfg CoreConfig, hangup <-chan struct{}, option
 		return CoreExit{}, errors.New("tui: an absolute workspace and a valid Core target are required")
 	}
 	ack := cfg.Client.Negotiated()
-	if ack.Minor < 7 || !slices.Contains(ack.Capabilities, localipc.RootView) {
+	if ack.Minor < 7 || !slices.Contains(ack.Capabilities, "tree") || !slices.Contains(ack.Capabilities, localipc.RootView) {
 		_ = cfg.Client.Close()
-		return CoreExit{}, localipc.Error{Code: "unsupported_command", Detail: "Core TUI requires IPC 1.7 and root_view"}
+		return CoreExit{}, localipc.Error{Code: "unsupported_command", Detail: "Core TUI requires IPC 1.7 with tree and root_view"}
 	}
 	m := newCoreModel(ctx, cfg)
-	p := tea.NewProgram(m, append([]tea.ProgramOption{tea.WithContext(ctx)}, options...)...)
+	programOptions := []tea.ProgramOption{tea.WithContext(ctx), tea.WithOutput(cfg.Output)}
+	if cfg.Input != nil {
+		programOptions = append(programOptions, tea.WithInput(cfg.Input))
+	}
+	p := tea.NewProgram(m, append(programOptions, options...)...)
 	if hangup != nil {
 		go func() {
 			select {
@@ -78,7 +90,9 @@ func runCore(ctx context.Context, cfg CoreConfig, hangup <-chan struct{}, option
 		}()
 	}
 	_, err := p.Run()
-	m.close()
+	if closeErr := m.close(); err == nil {
+		err = closeErr
+	}
 	return m.exitResult(), err
 }
 
@@ -116,6 +130,8 @@ type coreModel struct {
 	stream *coreStream
 	phase  corePhase
 
+	initialModelError string
+
 	gen         uint64
 	blankGen    uint64
 	target      CoreTarget
@@ -135,6 +151,7 @@ type coreModel struct {
 	sessions    *coreSessionPicker
 	modelPicker *coreModelPicker
 	slash       coreSlashState
+	slashReads  sync.RWMutex
 	handoff     *coreHandoffPanel
 	handoffInfo *coreHandoffInfo
 	tasks       coreTaskTree
@@ -169,25 +186,44 @@ func newCoreModel(ctx context.Context, cfg CoreConfig) *coreModel {
 	}
 }
 
-func (m *coreModel) Init() tea.Cmd { return m.enterView(m.cfg.Target) }
+func (m *coreModel) Init() tea.Cmd {
+	next := m.enterView(m.cfg.Target)
+	if mode := m.cfg.InitialMode; mode != "" {
+		m.stageMode(mode)
+	}
+	if ref := m.cfg.InitialModel; ref != "" {
+		notice, err := m.stageModelFromConfig(ref, "")
+		if err != nil {
+			m.initialModelError = err.Error()
+		}
+		m.selectionNotice(notice)
+	}
+	return next
+}
 
-func (m *coreModel) close() {
+func (m *coreModel) close() error {
 	m.stop()
 	c := m.client
-	_ = c.Close()
+	err := c.Close()
 	// Bubble Tea can exit before dispatching a completed command. Join the
 	// worker and settle its receipt without starting more work.
 	if w := m.work; w != nil {
 		<-w.done
 		m.finishWork(w)
 		if m.client != c {
-			_ = m.client.Close()
+			if closeErr := m.client.Close(); err == nil {
+				err = closeErr
+			}
 		}
 	}
+	// Local reads can outlive Bubble Tea. Wait before the host restores logging.
+	m.slashReads.Lock()
+	m.slashReads.Unlock()
+	return err
 }
 
 func (m *coreModel) exitResult() CoreExit {
-	if runID := m.activeRun(); m.cfg.Persistent && runID != "" {
+	if runID := m.activeRun(); m.cfg.Persistent && coreID.MatchString(m.root.TreeID) && coreID.MatchString(runID) {
 		return CoreExit{TreeID: m.root.TreeID, RunID: runID}
 	}
 	return CoreExit{}
@@ -220,6 +256,7 @@ func (m *coreModel) resetView(target CoreTarget) {
 	m.binding = coreRootBinding{}
 	m.replaceRoot(localipc.RootViewSnapshot{})
 	m.cancelSent = false
+	m.initialModelError = ""
 	m.notice, m.partial, m.truncated = "", false, false
 	if hadHandoff {
 		m.notice = coreHandoffStale
@@ -507,6 +544,10 @@ func (m *coreModel) advance() tea.Cmd {
 }
 
 func (m *coreModel) startTurn(input string) tea.Cmd {
+	if m.initialModelError != "" {
+		m.refresh(true)
+		return nil
+	}
 	c := m.client
 	selection := m.selections[m.draftKey]
 	if selection.needsHandoff(m.binding.selection) {

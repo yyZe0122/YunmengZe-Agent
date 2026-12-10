@@ -123,7 +123,12 @@ func (m *coreModel) finishWork(w *coreWork) tea.Cmd {
 			}
 		}
 		if card := m.currentInteraction(); card != nil {
-			card.retryDetail()
+			if m.supportsInteractions() {
+				card.retryDetail()
+			} else {
+				m.closePanel()
+				m.notice = coreInteractionsUnsupported
+			}
 		}
 		if w.kind != coreLoad && m.phase == coreReconnecting {
 			m.phase = coreReady
@@ -256,7 +261,7 @@ func (m *coreModel) writeError(err error) {
 }
 
 func (m *coreModel) loadView() tea.Cmd {
-	phase, cfg, c, life := m.phase, m.cfg, m.client, m.ctx
+	phase, cfg, c := m.phase, m.cfg, m.client
 	target, prior := m.target, m.root
 	return m.begin(&coreWork{kind: coreLoad}, func(ctx context.Context) coreWorkResult {
 		var r coreWorkResult
@@ -270,7 +275,7 @@ func (m *coreModel) loadView() tea.Cmd {
 				return r
 			}
 		}
-		next, changed, err := redialCore(ctx, life, c, cfg.Redial)
+		next, changed, err := redialCore(ctx, c, cfg.Redial)
 		if err != nil {
 			r.err = err
 			return r
@@ -290,25 +295,16 @@ func (m *coreModel) loadView() tea.Cmd {
 	})
 }
 
-func redialCore(ctx, life context.Context, c *coreclient.Client, redial coreclient.Redial) (*coreclient.Client, bool, error) {
-	conn, err := redial(ctx)
+func redialCore(ctx context.Context, c *coreclient.Client, redial coreclient.Redial) (*coreclient.Client, bool, error) {
+	next, err := c.Reconnect(ctx, redial)
 	if err != nil {
 		return nil, false, fmt.Errorf("重新连接 Core: %w", err)
-	}
-	ack := c.Negotiated()
-	stopHandshake := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	next, err := coreclient.Open(life, conn, coreclient.Handshake{
-		MinMinor: ack.Minor, MaxMinor: ack.Minor, Capabilities: ack.Capabilities,
-	}, redial)
-	stopHandshake()
-	if err != nil {
-		return nil, false, err
 	}
 	if err := ctx.Err(); err != nil {
 		_ = next.Close()
 		return nil, false, err
 	}
-	return next, next.Negotiated().InstanceID != ack.InstanceID, nil
+	return next, next.Negotiated().InstanceID != c.Negotiated().InstanceID, nil
 }
 
 func (m *coreModel) finishLoad(r coreWorkResult, priorOutput []coreOutputBlock) {

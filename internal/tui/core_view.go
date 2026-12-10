@@ -206,6 +206,9 @@ func (m *coreModel) refresh(bottom bool) {
 	if m.notice != "" {
 		notices = append(notices, cleanCoreText(m.notice))
 	}
+	if m.initialModelError != "" {
+		notices = append(notices, "--model · "+cleanCoreText(m.initialModelError)+" · 使用 /model 或 Ctrl+L 改选或清除模型")
+	}
 	if len(notices) != 0 {
 		lines = append(lines, ansi.Wrap(strings.Join(notices, "\n"), m.width, ""))
 	}
@@ -320,7 +323,7 @@ func (m *coreModel) keyHints() string {
 	if m.canCancel() {
 		return hints + " · Esc 取消 · Ctrl+C 退出"
 	}
-	if m.readyToWrite() && !m.busy() {
+	if m.readyToWrite() && !m.busy() && m.initialModelError == "" {
 		return hints + " · Enter 发送 · Shift+Enter 换行 · Ctrl+C 退出"
 	}
 	return hints + " · PgUp/PgDn 滚动 · Ctrl+C 退出"

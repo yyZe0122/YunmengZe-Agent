@@ -135,6 +135,8 @@ func (m *coreModel) currentInteraction() *coreInteractionCard {
 	return nil
 }
 
+const coreInteractionsUnsupported = "unsupported_command · Core 未启用 human_interactions"
+
 func (m *coreModel) toggleInteractions() {
 	q := &m.interactions
 	switch {
@@ -142,7 +144,7 @@ func (m *coreModel) toggleInteractions() {
 		m.closePanel()
 		return
 	case !m.supportsInteractions():
-		m.notice = "unsupported_command · Core 未启用 human_interactions"
+		m.notice = coreInteractionsUnsupported
 	case len(q.cards) == 0:
 		m.notice = "暂无人工待项"
 	default:

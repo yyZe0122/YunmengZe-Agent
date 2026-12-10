@@ -7,8 +7,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"log"
-	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -16,7 +14,6 @@ import (
 	"syscall"
 
 	"github.com/mattn/go-isatty"
-	"github.com/yyZe0122/starscode/v2/internal/agent"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/modelcatalog"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
@@ -29,16 +26,18 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	var out, diagnostics io.Writer = os.Stdout, os.Stderr
-	if len(os.Args) > 1 {
-		switch os.Args[1] {
-		case "run", "attach", "cancel":
-			// Let writes to broken stdout/stderr pipes return errors on Unix.
-			brokenPipe := make(chan os.Signal, 1)
-			signal.Notify(brokenPipe, syscall.SIGPIPE)
-			defer signal.Stop(brokenPipe)
-			out = newTurnOutput(ctx, out)
-			diagnostics = newTurnOutput(ctx, diagnostics)
-		}
+	command, _ := splitCommand(os.Args[1:])
+	switch command {
+	case "tui", "run", "attach", "cancel":
+		// Let writes to broken stdout/stderr pipes return errors on Unix.
+		brokenPipe := make(chan os.Signal, 1)
+		signal.Notify(brokenPipe, syscall.SIGPIPE)
+		defer signal.Stop(brokenPipe)
+	}
+	switch command {
+	case "run", "attach", "cancel":
+		out = newTurnOutput(ctx, out)
+		diagnostics = newTurnOutput(ctx, diagnostics)
 	}
 	if err := run(ctx, os.Args[1:], out, diagnostics); err != nil {
 		if output, ok := diagnostics.(*turnOutput); ok {
@@ -74,15 +73,18 @@ const usage = `starscode — local coding agent
   starscode version
 
 Configuration: $STARSCODE_HOME or ~/.starscode. No daemon is required.
-agent executes tools directly; plan is read-only. /help lists TUI commands.
+Agent mode executes tools directly. Plan mode is read-only. Type / in the TUI to browse commands.
 `
 
-func run(ctx context.Context, args []string, out, errOut io.Writer) error {
-	command := "tui"
+func splitCommand(args []string) (string, []string) {
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		command = args[0]
-		args = args[1:]
+		return args[0], args[1:]
 	}
+	return "tui", args
+}
+
+func run(ctx context.Context, args []string, out, errOut io.Writer) error {
+	command, args := splitCommand(args)
 	if command == "core" {
 		return runCore(ctx, args)
 	}
@@ -96,7 +98,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 	}
 	switch command {
 	case "tui":
-		return runTUI(ctx, args, out, errOut, isTerminal)
+		return runTUI(ctx, args, out, errOut, isTerminal, defaultCoreConnector(), tui.RunCore)
 	case "run", "attach", "cancel":
 		return runTurnCommand(ctx, command, args, out, errOut, openCoreConnection)
 	}
@@ -193,6 +195,9 @@ func parseAgentOptions(command string, args []string, errOut io.Writer) (agentRu
 	options := agentRunOptions{mode: session.Agent}
 	flags := flag.NewFlagSet("starscode "+command, flag.ContinueOnError)
 	flags.SetOutput(errOut)
+	if command == "tui" {
+		flags.Usage = func() {} // runTUI writes help to stdout before the terminal check.
+	}
 	var valueErr error
 	rejectValue := func(err error) error {
 		// Keep the validation error verbatim and let the caller report it.
@@ -212,6 +217,9 @@ func parseAgentOptions(command string, args []string, errOut io.Writer) (agentRu
 		})
 	}
 	flags.Func("mode", "agent or plan", func(value string) error {
+		if command == "tui" && !driver.Mode(value).Valid() {
+			return rejectValue(errors.New("mode must be plan or agent"))
+		}
 		mode, err := session.ParseMode(value)
 		if err != nil {
 			return rejectValue(err)
@@ -223,11 +231,10 @@ func parseAgentOptions(command string, args []string, errOut io.Writer) (agentRu
 		return nil
 	})
 	flags.Func("model", "provider/model", func(value string) error {
-		value = strings.TrimSpace(value)
-		valid := providerconfig.ValidModelRef(value)
 		if command == "run" {
-			_, _, valid = driver.SplitModelRef(value)
+			value = strings.TrimSpace(value)
 		}
+		_, _, valid := driver.SplitModelRef(value)
 		if (command == "run" || value != "") && (!valid || strings.HasPrefix(value, "-")) {
 			return rejectValue(errors.New("model must use provider/model format"))
 		}
@@ -243,7 +250,7 @@ func parseAgentOptions(command string, args []string, errOut io.Writer) (agentRu
 		if strings.HasPrefix(sessionID, "-") {
 			return rejectValue(errors.New("--session requires a session ID, not a flag"))
 		}
-		if command == "run" && !validTurnID(value) {
+		if !validTurnID(value) {
 			return rejectValue(errors.New("--session requires a v2 tree ID (32 lowercase hexadecimal characters)"))
 		}
 		options.sessionID, explicitSession = sessionID, true
@@ -269,102 +276,7 @@ func parseAgentOptions(command string, args []string, errOut io.Writer) (agentRu
 		return agentRunOptions{}, errors.New("usage: starscode run [flags] objective")
 	}
 	if command == "tui" && flags.NArg() != 0 {
-		return agentRunOptions{}, errors.New("use starscode run for a command-line objective")
+		return agentRunOptions{}, errors.New("usage: starscode tui [flags]\nUse starscode run for a command-line objective")
 	}
 	return options, nil
-}
-
-func runTUI(ctx context.Context, args []string, out, errOut io.Writer, isTerminal func(*os.File) bool) error {
-	options, err := parseAgentOptions("tui", args, errOut)
-	if err != nil {
-		return err
-	}
-	output, ok := out.(*os.File)
-	if !ok || !isTerminal(os.Stdin) || !isTerminal(output) {
-		return errors.New("TUI requires an interactive terminal; use starscode run for scripts")
-	}
-	dir, err := homeDir()
-	if err != nil {
-		return err
-	}
-	cwd, err := os.Getwd()
-	if err != nil {
-		return err
-	}
-	engine, err := agent.Open(ctx, dir, cwd, agent.OpenOptions{Ephemeral: options.ephemeral})
-	if err != nil {
-		return err
-	}
-	defer engine.Close()
-	var s session.Session
-	mode, sessionID := options.mode, options.sessionID
-	if options.resume {
-		items, err := engine.ListSessions(ctx, cwd)
-		if err != nil {
-			return err
-		}
-		if len(items) > 0 {
-			sessionID = items[0].ID
-		}
-	}
-	if sessionID != "" {
-		s, err = engine.GetSession(ctx, sessionID)
-		if err != nil {
-			return err
-		}
-		if s.ParentID != "" {
-			return errors.New("child session must be resumed through task")
-		}
-		if !options.explicitMode {
-			mode = s.Mode
-		}
-		model := s.Model
-		if options.modelRef != "" {
-			model = options.modelRef
-		}
-		s.Mode = mode
-		if err = engine.SetModel(ctx, s, model); err != nil {
-			return err
-		}
-		s.Model = model
-	}
-	ref := options.modelRef
-	if ref == "" {
-		ref = engine.Main
-	}
-	if s.ID != "" {
-		ref = s.Model
-	}
-	return withTUILogging(dir, options.ephemeral, func() error {
-		return tui.Run(ctx, engine, s, mode, ref)
-	})
-}
-
-func withTUILogging(dir string, ephemeral bool, run func() error) error {
-	handler := slog.DiscardHandler
-	if ephemeral {
-		// Bubble Tea opens trace and panic logs independently of the Go loggers.
-		// Its command goroutines can outlive Run.
-		for _, key := range []string{"TEA_TRACE", "TEA_DEBUG"} {
-			if err := os.Unsetenv(key); err != nil {
-				return err
-			}
-		}
-	} else {
-		logFile, err := os.OpenFile(filepath.Join(dir, "starscode.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-		if err != nil {
-			return err
-		}
-		defer logFile.Close()
-		handler = slog.NewJSONHandler(logFile, nil)
-	}
-	previous := slog.Default()
-	prevLogOut, prevLogFlags := log.Writer(), log.Flags()
-	slog.SetDefault(slog.New(handler))
-	defer func() {
-		slog.SetDefault(previous)
-		log.SetOutput(prevLogOut)
-		log.SetFlags(prevLogFlags)
-	}()
-	return run()
 }

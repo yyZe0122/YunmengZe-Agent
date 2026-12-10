@@ -93,10 +93,15 @@ func (m *coreModel) stageModel(ref, driverID string, declared []providerconfig.P
 	if m.needsPersistentDriver(driverID) {
 		return "", fmt.Errorf("%s 需要持久 Core", driverID)
 	}
-	selection := m.selections[m.draftKey]
-	selection.model = &coreModelTarget{ref: ref, driverID: driverID, explicitDriver: explicit}
-	m.saveSelection(m.draftKey, selection)
+	m.setModelSelection(&coreModelTarget{ref: ref, driverID: driverID, explicitDriver: explicit})
 	return notice, nil
+}
+
+func (m *coreModel) setModelSelection(target *coreModelTarget) {
+	selection := m.selections[m.draftKey]
+	selection.model = target
+	m.saveSelection(m.draftKey, selection)
+	m.initialModelError = ""
 }
 
 func (m *coreModel) needsPersistentDriver(driverID string) bool {

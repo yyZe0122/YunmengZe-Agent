@@ -107,6 +107,130 @@ func TestCoreTUISelectionNeedsNegotiatedCapability(t *testing.T) {
 	tuiViewContains(t, m, "unsupported_command", "turn_selection")
 }
 
+func TestCoreTUIInitialSelectionBelongsToTheOpeningDraft(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		target      CoreTarget
+		resolved    string
+		model, mode string
+	}{
+		{name: "blank", model: "router/vendor/model", mode: "plan"},
+		{name: "explicit tree", target: CoreTarget{TreeID: tuiTreeA}, resolved: tuiTreeA, mode: "agent"},
+		{name: "continued tree", target: CoreTarget{Continue: true}, resolved: tuiTreeA, model: "router/vendor/model", mode: "agent"},
+		{name: "no recent root", target: CoreTarget{Continue: true}, model: "router/vendor/model"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := tuiOpenSelectionWire(t, tc.target, tuiPickerConfig(t), true, localipc.TurnSelection, localipc.LatestRoot)
+			m := w.coreModel
+			m.cfg.InitialModel, m.cfg.InitialMode = tc.model, driver.Mode(tc.mode)
+			load := m.Init()
+			if tc.target.Continue {
+				req := tuiRequest(t, w.peer, localipc.LatestRoot)
+				tuiSend(t, w.peer, localipc.Result{RequestID: req.RequestID, Value: localipc.LatestRootResult{RootID: tc.resolved}})
+				if tc.resolved == "" {
+					tuiStep(t, m, load)
+				}
+			}
+			if tc.resolved != "" {
+				tuiReplyRoot(t, m, w.peer, load, tuiRoot(tuiTreeA, tuiRun1, "completed", "", 1, 3))
+				tuiSubscribe(t, w.peer, tuiTreeA, 3, 3)
+			}
+			if w.starts.Load() != 0 || m.draftKey != tc.resolved || m.phase != coreReady {
+				t.Fatalf("initial view = %q, phase = %v, starts = %d", m.draftKey, m.phase, w.starts.Load())
+			}
+			want := localipc.StartTurnParams{Input: "explicit send"}
+			if tc.resolved != "" {
+				want.SessionID = new(tc.resolved)
+			}
+			if tc.model != "" {
+				want.Model = new(tc.model)
+			}
+			if tc.mode != "" {
+				want.Mode = new(tc.mode)
+			}
+			m.input.SetValue(want.Input)
+			write := tuiPress(m, tea.KeyEnter)
+			req := w.startRequest(t, want)
+			tuiSend(t, w.peer, localipc.Result{RequestID: req.RequestID, Value: localipc.StartTurnResult{TreeID: tuiTreeA, RunID: tuiRun2}})
+			tuiStep(t, m, write)
+			if w.starts.Load() != 1 || m.selections[m.draftKey] != (coreTurnSelection{}) {
+				t.Fatalf("next-turn selection remained staged: %+v", m.selections)
+			}
+		})
+	}
+}
+
+func TestCoreTUIRejectedEphemeralInitialModelBlocksSend(t *testing.T) {
+	dir := tuiPickerConfig(t)
+	const draft = "keep this draft"
+	const model = "other/another"
+	const rejection = "codex 需要持久 Core"
+	for _, action := range []string{"/model", "Ctrl+L", "clear model", "/new"} {
+		t.Run(action, func(t *testing.T) {
+			w := tuiOpenSelectionWire(t, CoreTarget{}, dir, false, localipc.TurnSelection)
+			m := w.coreModel
+			m.cfg.InitialModel = "build-room/shared"
+			m.Init()
+			tuiViewContains(t, m, rejection)
+
+			tuiPress(m, tea.KeyTab)
+			m.input.SetValue(draft)
+			if tuiPress(m, tea.KeyEnter) != nil || m.work != nil || w.starts.Load() != 0 || m.input.Value() != draft {
+				t.Fatal("the rejected initial model sent a turn or consumed the draft")
+			}
+			tuiViewContains(t, m, rejection)
+
+			want := localipc.StartTurnParams{Input: draft, Mode: new("plan")}
+			switch action {
+			case "/model":
+				tuiSelectionSlash(m, "/model "+model)
+				m.input.SetValue(draft)
+				want.Model = new(model)
+			case "Ctrl+L", "clear model":
+				tuiSelectionCtrl(m, 'l')
+				row := coreModelRow{clear: true}
+				if action == "Ctrl+L" {
+					row = coreModelRow{ref: model, driverID: driver.NativeID}
+					want.Model = new(model)
+				}
+				tuiSelectionRow(t, m, row)
+				tuiPress(m, tea.KeyEnter)
+			case "/new":
+				tuiSelectionSlash(m, "/new")
+				m.input.SetValue(draft)
+			}
+			if w.starts.Load() != 0 || m.input.Value() != draft || strings.Contains(m.View().Content, rejection) {
+				t.Fatal("resolving the model started a turn, lost the draft, or left the rejection visible")
+			}
+			tuiPress(m, tea.KeyEnter)
+			w.startRequest(t, want)
+			if w.starts.Load() != 1 {
+				t.Fatal("the resolved view did not send exactly one turn")
+			}
+		})
+	}
+}
+
+func TestCoreTUIInitialCrossDriverModelRequiresHandoffConfirmation(t *testing.T) {
+	root := tuiHandoffRoot()
+	w := &tuiHandoffWire{tuiSelectionWire: tuiOpenSelectionWire(t, CoreTarget{TreeID: root.TreeID},
+		tuiPickerConfig(t), true, localipc.TurnSelection, localipc.TurnHandoff)}
+	m := w.coreModel
+	m.cfg.InitialModel = "build-room/shared"
+	w.stream = tuiReplyRoot(t, m, w.peer, m.Init(), root)
+	w.sub = tuiSubscribe(t, w.peer, root.TreeID, root.HeadSeq, root.HeadSeq)
+	m.input.SetValue("continue with handoff")
+	preview := tuiHandoffResult(root, "codex", m.cfg.InitialModel, "summary")
+	m.Update(w.prepare(t, preview, nil, nil))
+	if w.starts.Load() != 0 || m.handoff == nil || m.handoff.prepared == nil {
+		t.Fatal("initial model bypassed the handoff preview")
+	}
+	tuiViewContains(t, m, "→ codex · build-room/shared", "› 放弃")
+	if tuiPress(m, tea.KeyEnter) != nil || w.starts.Load() != 0 || m.input.Value() != "continue with handoff" {
+		t.Fatal("handoff started without confirmation")
+	}
+}
+
 func TestCoreTUIBindingMismatchRechecksCurrentRoot(t *testing.T) {
 	w := tuiOpenSelectionWire(t, CoreTarget{TreeID: tuiTreeA}, tuiPickerConfig(t), true, localipc.TurnSelection)
 	m := w.coreModel

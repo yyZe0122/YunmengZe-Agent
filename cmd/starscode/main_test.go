@@ -63,7 +63,7 @@ func TestTUIRejectsEitherNonTerminalStream(t *testing.T) {
 			t.Setenv("STARSCODE_HOME", home)
 			err := runTUI(t.Context(), nil, writer, io.Discard, func(file *os.File) bool {
 				return file == test.terminal
-			})
+			}, rejectPersistentCoreCalls(t), nil)
 			if err == nil || err.Error() != "TUI requires an interactive terminal; use starscode run for scripts" {
 				t.Fatalf("TUI error = %v", err)
 			}
@@ -87,7 +87,7 @@ func TestRunAgentRejectsInvalidFlagsBeforePreparingConfig(t *testing.T) {
 	}{
 		{[]string{"run", "--ephemeral", "--session", fixtureTree, "objective"}, ephemeralConflict},
 		{[]string{"run", "--ephemeral", "--continue", "objective"}, ephemeralConflict},
-		{[]string{"tui", "--ephemeral", "--session", "saved"}, ephemeralConflict},
+		{[]string{"tui", "--ephemeral", "--session", fixtureTree}, ephemeralConflict},
 		{[]string{"--ephemeral", "--continue"}, ephemeralConflict},
 		{[]string{"run", "--continue", "--session", fixtureTree, "objective"}, "use only one of --session and --continue"},
 		{[]string{"run", "--session", "saved", "objective"}, v2ID},
@@ -112,7 +112,7 @@ func TestRunAgentRejectsInvalidFlagsBeforePreparingConfig(t *testing.T) {
 		{[]string{"run", "--driver", "unsupported", "objective"}, "driver must be native, codex, claude or acp"},
 		{[]string{"tui", "--driver", "native"}, "flag provided but not defined: -driver"},
 		{[]string{"run", "--mode", "plan", " \t"}, "usage: starscode run [flags] objective"},
-		{[]string{"tui", "--", "-objective"}, "use starscode run for a command-line objective"},
+		{[]string{"tui", "--", "-objective"}, "usage: starscode tui [flags]\nUse starscode run for a command-line objective"},
 	} {
 		t.Run(fmt.Sprintf("%q", test.args), func(t *testing.T) {
 			home := filepath.Join(t.TempDir(), "uninitialized")

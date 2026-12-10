@@ -139,11 +139,7 @@ func write[T any](ctx context.Context, c *Client, method string, params any) (T,
 	if dialCtx.Err() != nil || c.ctx.Err() != nil || c.discarded.Err() != nil {
 		return unresolved(reply.err.Error())
 	}
-	conn, err := c.redial(dialCtx)
-	if err != nil {
-		return unresolved(err.Error())
-	}
-	next, err := open(c.ctx, dialCtx, conn, c.handshake, c.redial)
+	next, err := c.Reconnect(dialCtx, c.redial)
 	if err != nil {
 		return unresolved(err.Error())
 	}

@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -51,7 +52,7 @@ func tuiConfig(t *testing.T, c *coreclient.Client, target CoreTarget, redial cor
 func tuiTestModel(t *testing.T, ctx context.Context, cfg CoreConfig) *coreModel {
 	t.Helper()
 	m := newCoreModel(ctx, cfg)
-	t.Cleanup(m.close)
+	t.Cleanup(func() { _ = m.close() })
 	return m
 }
 
@@ -516,6 +517,9 @@ func TestCoreTUIUnresolvedBlankStartKeepsItsDraft(t *testing.T) {
 	if m.input.Value() != "submitted from blank" || !strings.Contains(m.notice, "run_unresolved") {
 		t.Fatalf("returning to blank restored draft %q, notice %q", m.input.Value(), m.notice)
 	}
+	if got := m.exitResult(); got != (CoreExit{}) {
+		t.Fatalf("unknown receipt produced an exit identity: %+v", got)
+	}
 }
 
 func TestCoreTUIFollowsNewerRunAfterConfirmingStartReceipt(t *testing.T) {
@@ -577,8 +581,9 @@ func TestRunCorePersistentExit(t *testing.T) {
 			tuiPublish(t, server, tuiDriverEvent(t, tuiTreeA, tuiRun1, 2, driver.Event{Type: "delta", Text: "live"}))
 			c := tuiOpenServer(t, ctx, tuiServePipe(t, ctx, server, nil, ""), nil)
 			hangup := make(chan struct{})
+			var terminal bytes.Buffer
 			result, err := runCore(ctx, tuiConfig(t, c, CoreTarget{TreeID: tuiTreeA}, nil), hangup,
-				tea.WithInput(nil), tea.WithOutput(io.Discard), tea.WithoutRenderer(), tea.WithoutSignalHandler(),
+				tea.WithInput(nil), tea.WithOutput(&terminal), tea.WithWindowSize(80, 24), tea.WithoutSignalHandler(),
 				tea.WithFilter(func(model tea.Model, msg tea.Msg) tea.Msg {
 					if msg, ok := msg.(coreStreamMsg); ok && msg.frame != nil {
 						switch name {
@@ -600,6 +605,27 @@ func TestRunCorePersistentExit(t *testing.T) {
 			}
 			if _, _, err := c.Status(ctx, localipc.RunParams{TreeID: tuiTreeA, RunID: tuiRun1}); err == nil {
 				t.Fatal("exit left its client open")
+			}
+			if !strings.Contains(terminal.String(), ansi.ResetModeAltScreenSaveCursor) {
+				t.Fatalf("exit did not restore the alternate screen: %q", &terminal)
+			}
+			other := tuiOpenServer(t, ctx, tuiServePipe(t, ctx, server, nil, ""), nil)
+			status, _, err := other.Status(ctx, localipc.RunParams{TreeID: tuiTreeA, RunID: tuiRun1})
+			if err != nil || status.State != "running" {
+				t.Fatalf("another client could not attach to the active run: %+v, %v", status, err)
+			}
+			sub, err := other.Subscribe(ctx, localipc.SubscribeParams{TreeID: tuiTreeA, AfterSeq: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			applied, err := sub.Next(ctx, nil, func(frame localipc.Frame) error {
+				if event, ok := frame.(localipc.Event); !ok || event.Event.Seq != 2 {
+					t.Errorf("takeover frame = %+v, want live output at seq 2", frame)
+				}
+				return nil
+			})
+			if err != nil || !applied {
+				t.Fatalf("takeover replay = %t, %v", applied, err)
 			}
 		})
 	}

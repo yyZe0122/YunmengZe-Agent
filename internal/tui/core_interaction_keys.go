@@ -253,4 +253,7 @@ func (m *coreModel) interactionUnknown(card *coreInteractionCard) {
 	m.notice = "run_unresolved · 应答结果未知，请重新打开会话核实"
 	m.detach()
 	m.phase = coreBlocked
+	// Keep the unknown card visible until the user reopens the view.
+	m.root.State = "run_unresolved"
+	m.binding.running = false
 }

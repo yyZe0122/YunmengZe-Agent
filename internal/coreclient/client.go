@@ -14,11 +14,12 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 )
 
-// Handshake specifies the offered minor and the minimum required minor and capabilities.
+// Handshake specifies the offered minor, required minimum and capability policy.
 type Handshake struct {
-	MaxMinor     uint32
-	MinMinor     uint32
-	Capabilities []string
+	MaxMinor             uint32
+	MinMinor             uint32
+	Capabilities         []string
+	OptionalCapabilities []string
 }
 
 // Redial opens an authenticated transport to the existing endpoint without launching Core.
@@ -63,7 +64,18 @@ type frameAt struct {
 // ctx closes the connection and wakes its waiters.
 func Open(ctx context.Context, conn net.Conn, handshake Handshake, redial Redial) (*Client, error) {
 	handshake.Capabilities = slices.Clone(handshake.Capabilities)
+	handshake.OptionalCapabilities = slices.Clone(handshake.OptionalCapabilities)
 	return open(ctx, ctx, conn, handshake, redial)
+}
+
+// Reconnect uses a dial-only transport and the original handshake policy.
+// ctx bounds the dial and handshake. The new client inherits the old lifetime.
+func (c *Client) Reconnect(ctx context.Context, redial Redial) (*Client, error) {
+	conn, err := redial(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return open(c.ctx, ctx, conn, c.handshake, redial)
 }
 
 type ownedConn struct {
@@ -86,7 +98,9 @@ func open(ctx, handshakeCtx context.Context, conn net.Conn, handshake Handshake,
 	}
 	stopHandshake := context.AfterFunc(handshakeCtx, func() { _ = transport.Close() })
 	wire, err := localipc.NewClient(transport, localipc.Hello{
-		Major: localipc.ProtocolMajor, Minor: handshake.MaxMinor, Capabilities: handshake.Capabilities,
+		Major: localipc.ProtocolMajor, Minor: handshake.MaxMinor,
+		// The IPC encoder sorts and deduplicates the offered union.
+		Capabilities: slices.Concat(handshake.Capabilities, handshake.OptionalCapabilities),
 	})
 	stopHandshake()
 	transport.reader = conn

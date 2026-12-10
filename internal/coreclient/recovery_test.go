@@ -246,6 +246,79 @@ func TestCancelledWriteDoesNotRedial(t *testing.T) {
 	}
 }
 
+func TestWriteRecoveryKeepsOptionalHandshakePolicy(t *testing.T) {
+	ctx := testContext(t)
+	conn, peer := pipePair(t, ctx)
+	retryConn, retryPeer := pipePair(t, ctx)
+	h := coreclient.Handshake{
+		MinMinor: 7, MaxMinor: 7,
+		Capabilities:         []string{localipc.RootView, "tree", "tree"},
+		OptionalCapabilities: []string{localipc.LatestRoot, localipc.ListRoots, localipc.RootView, localipc.LatestRoot},
+	}
+	var dials int
+	opening := async(func() (*coreclient.Client, error) {
+		return coreclient.Open(ctx, conn, h, func(context.Context) (net.Conn, error) {
+			dials++
+			return retryConn, nil
+		})
+	})
+	offer := localipc.Hello{Major: 1, Minor: 7, Capabilities: []string{localipc.LatestRoot, localipc.ListRoots, localipc.RootView, "tree"}}
+	if got := readFrame(t, peer); !reflect.DeepEqual(got, offer) {
+		t.Fatalf("hello = %+v, want %+v", got, offer)
+	}
+	firstAck := localipc.HelloAck{Major: 1, Minor: 7, InstanceID: instance, Capabilities: []string{localipc.LatestRoot, localipc.RootView, "tree"}}
+	sendFrame(t, peer, firstAck)
+	ready := wait(t, ctx, opening)
+	if ready.err != nil {
+		t.Fatal(ready.err)
+	}
+	client := ready.value
+	defer client.Close()
+	if got := client.Negotiated(); !reflect.DeepEqual(got, firstAck) {
+		t.Fatalf("first negotiated = %+v, want %+v", got, firstAck)
+	}
+	h.Capabilities[0], h.OptionalCapabilities[0] = "changed_required", "changed_optional"
+
+	writing := async(func() (*coreclient.Client, error) { return client.CancelRun(ctx, target) })
+	original := readRequest(t, peer, "cancel_run")
+	_ = peer.Close()
+	if got := readFrame(t, retryPeer); !reflect.DeepEqual(got, offer) {
+		t.Fatalf("recovery hello = %+v, want %+v", got, offer)
+	}
+	secondAck := localipc.HelloAck{Major: 1, Minor: 7, InstanceID: instance, Capabilities: []string{localipc.ListRoots, localipc.RootView, "tree"}}
+	sendFrame(t, retryPeer, secondAck)
+	if retried := readRequest(t, retryPeer, "cancel_run"); !reflect.DeepEqual(retried, original) {
+		t.Fatalf("recovery request = %+v, want %+v", retried, original)
+	}
+	sendFrame(t, retryPeer, localipc.Result{RequestID: original.RequestID, Value: localipc.Empty{}})
+	recovered := wait(t, ctx, writing)
+	if recovered.err != nil || recovered.value == client || dials != 1 {
+		t.Fatalf("recovery = %+v, redials = %d", recovered, dials)
+	}
+	next := recovered.value
+	defer next.Close()
+	if got := next.Negotiated(); !reflect.DeepEqual(got, secondAck) {
+		t.Fatalf("recovery negotiated = %+v, want %+v", got, secondAck)
+	}
+	workspace := t.TempDir()
+	check := async(func() (localipc.ListRootsResult, error) {
+		if _, err := next.LatestRoot(ctx, localipc.LatestRootParams{Workspace: workspace}); err != nil {
+			var ipcErr localipc.Error
+			if !errors.As(err, &ipcErr) || ipcErr.Code != "unsupported_command" {
+				return localipc.ListRootsResult{}, err
+			}
+		} else {
+			return localipc.ListRootsResult{}, errors.New("latest_root still available after removal")
+		}
+		return next.ListRoots(ctx, localipc.ListRootsParams{Workspace: workspace})
+	})
+	list := readRequest(t, retryPeer, localipc.ListRoots)
+	sendFrame(t, retryPeer, localipc.Result{RequestID: list.RequestID, Value: localipc.ListRootsResult{}})
+	if got := wait(t, ctx, check); got.err != nil {
+		t.Fatal(got.err)
+	}
+}
+
 type waitContext struct {
 	context.Context
 	checked atomic.Bool

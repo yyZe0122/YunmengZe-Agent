@@ -45,11 +45,15 @@ func openCoreConnection(ctx context.Context, configDir string, ephemeral bool) (
 }
 
 func (o coreConnector) open(ctx context.Context, configDir string, ephemeral bool) (*coreConnection, error) {
+	return o.openCoreConnection(ctx, configDir, ephemeral, core.EphemeralOptions{})
+}
+
+func (o coreConnector) openCoreConnection(ctx context.Context, configDir string, ephemeral bool, options core.EphemeralOptions) (*coreConnection, error) {
 	if ephemeral {
 		if err := requireCoreConfig(configDir); err != nil {
 			return nil, err
 		}
-		memory, conn, err := core.StartEphemeral(ctx, configDir)
+		memory, conn, err := core.StartEphemeralWithOptions(ctx, configDir, options)
 		if err != nil {
 			return nil, err
 		}

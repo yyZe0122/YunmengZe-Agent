@@ -77,10 +77,10 @@ func (m *coreModel) retrySessions() tea.Cmd {
 		return nil
 	}
 	p.redial = false
-	client, life, cfg := p.client, m.ctx, m.cfg
+	client, cfg := p.client, m.cfg
 	w := &coreWork{kind: coreListSessions, picker: p}
 	cmd := m.begin(w, func(ctx context.Context) coreWorkResult {
-		next, changed, err := redialCore(ctx, life, client, cfg.Redial)
+		next, changed, err := redialCore(ctx, client, cfg.Redial)
 		r := coreWorkResult{client: next, instanceChanged: changed, err: err}
 		if err == nil {
 			r.list, r.err = next.ListRoots(ctx, localipc.ListRootsParams{Workspace: cfg.Workspace})
@@ -156,13 +156,13 @@ func (m *coreModel) resumeView(target CoreTarget) tea.Cmd {
 }
 
 func (m *coreModel) lookupResume(w *coreWork) tea.Cmd {
-	c, life, cfg, prior := m.client, m.ctx, m.cfg, m.root
+	c, cfg, prior := m.client, m.cfg, m.root
 	prior.TreeState = slices.Clone(prior.TreeState) // The current stream can still update its nodes.
 	target, canRedial := w.target, m.work == nil && cfg.Persistent && cfg.Redial != nil
 	return m.begin(w, func(ctx context.Context) coreWorkResult {
 		r := locateCoreView(ctx, c, cfg.Workspace, target, prior, "")
 		if canRedial && coreTransportLost(r.err) && ctx.Err() == nil {
-			next, changed, err := redialCore(ctx, life, c, cfg.Redial)
+			next, changed, err := redialCore(ctx, c, cfg.Redial)
 			if err != nil {
 				r.err = err
 				return r

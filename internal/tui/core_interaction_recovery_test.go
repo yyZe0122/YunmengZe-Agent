@@ -389,6 +389,9 @@ func TestCoreTUIInteractionExplicitReopenAfterUnknownAnswer(t *testing.T) {
 				t.Fatal("lost receipt across a Core restart did not leave the original view blocked")
 			}
 			tuiViewContains(t, m, "run_unresolved", "应答结果未知")
+			if exit := m.exitResult(); exit != (CoreExit{}) {
+				t.Fatalf("unknown answer produced a takeover identity before verification: %+v", exit)
+			}
 			turn := localipc.RunParams{TreeID: root.TreeID, RunID: root.RunID}
 			if picker {
 				retry := tuiStep(t, m, tuiToggleSessions(m))
