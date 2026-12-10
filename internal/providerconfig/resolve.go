@@ -48,7 +48,7 @@ func validateModelRoles(config File) error {
 		if role == RoleMain {
 			return errors.New(`models.main is not allowed; use top-level "model"`)
 		}
-		if _, ok := AllowedModelRoles[role]; !ok {
+		if _, ok := allowedModelRoles[role]; !ok {
 			return fmt.Errorf("models.%s is not a supported role (allowed: %s)", role, allowedModelRoleList())
 		}
 		ref = strings.TrimSpace(ref)

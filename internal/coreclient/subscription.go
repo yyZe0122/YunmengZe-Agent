@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
-	"github.com/yyZe0122/starscode/v2/internal/session"
 )
 
 // Subscription consumes one tree in wire order. Its cursor can be read while
@@ -36,7 +35,7 @@ func (c *Client) Subscribe(ctx context.Context, params localipc.SubscribeParams)
 	if err := c.ctx.Err(); err != nil {
 		return nil, err
 	}
-	id := session.NewID()
+	id := newID()
 	cursor, err := localipc.NewCursor(id, params.TreeID, params.AfterSeq)
 	if err != nil {
 		return nil, err

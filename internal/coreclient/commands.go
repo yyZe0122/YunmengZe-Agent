@@ -2,10 +2,11 @@ package coreclient
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
-	"github.com/yyZe0122/starscode/v2/internal/session"
 )
 
 // Status returns the status and the position of its reply in the stream.
@@ -55,7 +56,7 @@ func (c *Client) GetTurnHandoff(ctx context.Context, params localipc.RunParams) 
 }
 
 func query[T any](ctx context.Context, c *Client, method string, params any) (T, Receipt, error) {
-	reply := c.exchange(ctx, session.NewID(), method, params)
+	reply := c.exchange(ctx, newID(), method, params)
 	value, err := commandResult[T](method, reply)
 	return value, reply.at, err
 }
@@ -119,7 +120,7 @@ func copyOptional[T any](p *T) *T {
 
 func write[T any](ctx context.Context, c *Client, method string, params any) (T, *Client, error) {
 	var zero T
-	id := session.NewID()
+	id := newID()
 	reply := c.exchange(ctx, id, method, params)
 	if !reply.unknown {
 		value, err := commandResult[T](method, reply)
@@ -167,4 +168,10 @@ func write[T any](ctx context.Context, c *Client, method string, params any) (T,
 		return unresolved(err.Error())
 	}
 	return zero, nil, err
+}
+
+func newID() string {
+	var b [16]byte
+	rand.Read(b[:])
+	return hex.EncodeToString(b[:])
 }

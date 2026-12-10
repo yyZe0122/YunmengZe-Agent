@@ -39,7 +39,6 @@ type Engine struct {
 	Main         string
 	Roles        map[string]string
 	taskRoles    []string
-	Models       []providerconfig.ModelRef
 	appendResult func(context.Context, string, string, providerapi.Message, providerapi.Usage) (int64, error)
 	mcp          providerconfig.MCPConfig
 	mu           sync.Mutex
@@ -122,7 +121,7 @@ func Open(ctx context.Context, configDir, workspace string, options OpenOptions)
 			cancel()
 		}
 	}()
-	e := &Engine{Config: config, ConfigDir: dir, Workspace: workspace, Main: main, Roles: snapshot.Roles, taskRoles: snapshot.TaskRoles(), Models: snapshot.Models, mcp: snapshot.MCP, providers: map[string]binding{}, snapshot: snapshot, life: life, cancel: cancel, mcpClients: map[string]*mcpConnection{}}
+	e := &Engine{Config: config, ConfigDir: dir, Workspace: workspace, Main: main, Roles: snapshot.Roles, taskRoles: snapshot.TaskRoles(), mcp: snapshot.MCP, providers: map[string]binding{}, snapshot: snapshot, life: life, cancel: cancel, mcpClients: map[string]*mcpConnection{}}
 	if options.Snapshot == nil {
 		if _, err := e.resolve(main); err != nil {
 			return nil, err

@@ -36,10 +36,9 @@ type catalogModel struct {
 }
 
 type entry struct {
-	id      string
-	segment string
-	folded  string
-	limits  Limits
+	id     string
+	folded string
+	limits Limits
 }
 
 type catalog struct {
@@ -96,10 +95,9 @@ func parse(raw []byte) (*catalog, error) {
 		}
 		seg := lastSegment(id)
 		e := entry{
-			id:      id,
-			segment: seg,
-			folded:  fold(seg),
-			limits:  Limits{Context: m.Limit.Context, Output: m.Limit.Output},
+			id:     id,
+			folded: fold(seg),
+			limits: Limits{Context: m.Limit.Context, Output: m.Limit.Output},
 		}
 		c.byID[id] = e
 		c.bySegment[seg] = append(c.bySegment[seg], e)

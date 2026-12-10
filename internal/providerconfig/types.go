@@ -41,16 +41,16 @@ const (
 	RoleWeb      = "web"
 )
 
-// AllowedModelRoles are keys permitted under top-level "models" (excluding main).
-var AllowedModelRoles = map[string]struct{}{
+// allowedModelRoles are keys permitted under top-level "models" (excluding main).
+var allowedModelRoles = map[string]struct{}{
 	RoleSubagent: {},
 	RoleCompact:  {},
 	RoleWeb:      {},
 }
 
 func allowedModelRoleList() string {
-	names := make([]string, 0, len(AllowedModelRoles))
-	for role := range AllowedModelRoles {
+	names := make([]string, 0, len(allowedModelRoles))
+	for role := range allowedModelRoles {
 		names = append(names, role)
 	}
 	slices.Sort(names)
