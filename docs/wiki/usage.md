@@ -59,7 +59,7 @@ Native 任务文本可使用技能或模板，例如 `starscode run "/review 当
 
 `starscode`、`starscode [TUI flags]` 和 `starscode tui [flags]` 使用相同的 Core TUI 入口。stdin 和 stdout 都须连接终端。任一重定向时会在探测 Core 端点或创建日志前报错，并提示脚本使用 `starscode run`。帮助可以重定向，TUI 参数后多传位置参数会报用法错误。
 
-持久模式连接同一 `STARSCODE_HOME`（默认 `~/.starscode`）的本机 Core，需要时启动后台进程。`--config-dir` 是内部 `core serve` 的专用参数。Core TUI 协商 IPC 1.7，必需 `tree` 和 `root_view`。`latest_root`、`list_roots`、`turn_selection`、`human_interactions` 和 `turn_handoff` 按功能协商。缺少某项可选能力时，对应操作提示 `unsupported_command`。[能力矩阵](architecture.md#本机-ipc-线协议)
+持久模式连接同一 `STARSCODE_HOME`（默认 `~/.starscode`）的本机 Core，需要时启动后台进程。`--config-dir` 是内部 `core serve` 的专用参数。Core TUI 协商 IPC 1.7，必需 `tree` 和 `root_view`，可选 `latest_root`、`list_roots`、`turn_selection`、`human_interactions`、`turn_handoff` 和 `root_history`。缺少 `root_history` 时保留回复节选和实时订阅。其他可选操作缺少所需能力时提示 `unsupported_command`。[能力矩阵](architecture.md#本机-ipc-线协议)
 
 | 参数 | 行为 |
 | --- | --- |
@@ -84,7 +84,7 @@ Native 任务文本可使用技能或模板，例如 `starscode run "/review 当
 | `F6` | 打开审批或提问卡片，用 `←` / `→` 切卡 |
 | `F7` | 查看当前视图中该轮的交接详情 |
 | `Enter` / `Shift+Enter` 或 `Ctrl+J` | 在输入区发送消息或插入换行 |
-| `PgUp` / `PgDn` | 翻页滚动 |
+| `PgUp` / `PgDn` | 翻页滚动，滚到顶时加载更早的历史，滚到底时重取已淘汰的较新历史 |
 | `/new` | 打开空白草稿 |
 | `/skills` | 查看 Native 文件技能和发现诊断。[规则、技能与模板](skills.md) |
 | `/compact` | 只显示使用自动压缩的提示 |
@@ -94,6 +94,14 @@ Native 任务文本可使用技能或模板，例如 `starscode run "/review 当
 活动轮期间的文本保留为所属树的下一轮草稿。收到终态后，按 Enter 发送。模型和模式也按树暂存，由下一次提交使用。在空闲根轮边界发送时，切换后端或变更官方实例、模型会打开交接确认面板。Native、Codex 与 Claude 支持交接，ACP 的交接请求返回 `handoff_unsupported`。在交接预览中按 `e` 编辑摘要，按 Enter 重新准备，再用 `←` / `→` 选择是否确认并按 Enter 执行。[根轮交接与后端切换](architecture.md#根轮交接与后端切换)
 
 审批和提问来自根轮或子任务。用 `↑` / `↓` 选择审批决定、问题选项或手输答案行，多选时按 Space 勾选，按 Enter 提交。已输入的答案优先于选项。[人工交互](architecture.md#core-人工交互)
+
+### 历史与实时输出
+
+打开根树时，TUI 先用 `root_view` 返回的最多 8 KiB 根回复节选占位，并从首屏树头订阅实时事件。协商到 `root_history` 时，TUI 异步读取截至该树头的首个历史页，成功后原位替换节选。缺少该能力或首次读取失败时，保留节选及其截断提示，实时输出继续。首次读取报错后，可用 `PgUp` 滚到顶部重试。
+
+可以逐页浏览同一棵树各轮已提交的根回复、思考和工具记录。用 `/resume T R` 指定轮次时，历史限定在该轮。窗口最多驻留 3 页历史，淘汰时同步释放该页的原始记录和渲染行。插页时保留当前阅读位置和输出块的折叠态。停在旧页时，后台收到的新输出只保留有界尾部。原先位于最新输出底部时，视图才会随新输出滚底。
+
+流式正文和思考通过 50 ms 定时器合并刷新，增量绘制变化的尾部和可见区域。收到 `assistant_end` 时，TUI 将当前回复段定稿为 Markdown。[TUI 历史窗口与流式绘制](architecture.md#tui-历史窗口与流式绘制)
 
 ### 退出与取消
 

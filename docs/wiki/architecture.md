@@ -295,10 +295,10 @@ Core 通过 `StartTrackedWithCleanup` 启动全部自有 Git 命令，包括探�
 
 | 客户端 | IPC 版本 | 必需能力 | 可选能力 |
 | --- | --- | --- | --- |
-| Core TUI（含临时 TUI） | 1.7 | `tree`、`root_view` | `latest_root`、`list_roots`、`turn_selection`、`human_interactions`、`turn_handoff` |
+| Core TUI（含临时 TUI） | 1.7 | `tree`、`root_view` | `latest_root`、`list_roots`、`turn_selection`、`human_interactions`、`turn_handoff`、`root_history` |
 | `run`、`attach`、`cancel` 及临时 CLI | 1.6 | `tree`、`turn_selection`、`turn_rules`、`human_interactions`、`latest_root` | — |
 
-`hello` 提交必需和可选能力的并集。主版本不符时返回 `version_mismatch`，次版本过低或缺少任一必需能力时返回 `unsupported_command`，握手失败后不发业务帧。缺少可选能力时，TUI 仍可观察根树和发送不带显式选择的轮次，使用相应可选功能时在发帧前提示 `unsupported_command`。[TUI 握手](../../cmd/starscode/tui.go) · [CLI 握手](../../cmd/starscode/turn_ipc.go) · [握手校验](../../internal/coreclient/client.go)
+`hello` 提交必需和可选能力的并集。主版本不符时返回 `version_mismatch`，次版本过低或缺少任一必需能力时返回 `unsupported_command`，握手失败后不发业务帧。缺少可选能力时，TUI 仍可观察根树和发送不带显式选择的轮次。缺少 `root_history` 时保留节选与实时订阅。其他可选操作缺少所需能力时在发帧前提示 `unsupported_command`。[TUI 握手](../../cmd/starscode/tui.go) · [CLI 握手](../../cmd/starscode/turn_ipc.go) · [握手校验](../../internal/coreclient/client.go)
 
 TUI 的 `--continue` 使用 `latest_root`，会话列表使用 `list_roots`，显式模型和模式使用 `turn_selection`，待项详情和应答使用 `human_interactions`。准备交接与带确认的提交要求 `turn_selection` 和 `turn_handoff`，`F7` 查询当轮交接详情只要求 `turn_handoff`。订阅和写回执恢复都只重拨已有端点，沿用原握手要求并以新 `hello_ack` 更新能力。写回执仅在同一实例以相同的请求 ID 和参数重取一次。[Core 连接](../../cmd/starscode/core_connection.go) · [交接面板](../../internal/tui/core_handoff.go)
 
@@ -369,6 +369,16 @@ TUI 用 `root_view` 打开已提交的根轮首屏，从 `head_seq` 订阅后续
 成功结果的 `value` 仅含 `root_history`，带回 `tree_id`、`head_seq`、查询指定的 `run_id`（如有）、升序 `records` 和 `has_more`。两条续页游标 `next_before_seq`、`next_after_seq` 分别取本页实际覆盖的最小和最大物理序号。若这一段全是内部或子任务记录，`records` 为 `[]`，仍返回游标。`has_more` 表示请求方向仍有物理事件。到达空端点时返回 `records: []`、`has_more: false`，并省略两条游标。Core 从离游标最近的一端加入连续记录，首条放不下的事件留待下一页。按最长 64 字节请求 ID、实际游标和 JSON 转义计量，含 4 字节头的整帧最多 1 MiB。[结果格式](../../internal/localipc/root_history.go) · [分页预算](../../internal/core/root_history.go)
 
 记录含 `seq`、UTC RFC3339Nano `at`、`run_id` 和 `type`。投影 `run.started`、带终态 `state` 的 `run.finished`，以及根任务 `delta`、`thinking`、`assistant_end`、`tool_start`、`tool_progress` 和 `tool_end` 的展示字段。工具名 `tool` 取自本条已提交事件，缺名时省略。`ask_user` 工具记录投影类型与工具名，问答详情由人工交互 IPC 按其生命周期提供。用户原始提问不在 `run.started` 的持久记录中。[历史投影](../../internal/core/root_history.go) · [人工交互账本](database.md#人工交互账本)
+
+#### TUI 历史窗口与流式绘制
+
+TUI 以 `root_view` 返回的 `head_seq` 为历史树头，从该序号发起订阅，随后异步读取截至该树头的首个历史页。最多 8 KiB 的 `root_reply` 先占位，历史页返回后原位替换。实时流按树序号应用 `seq > head_seq` 的事件，与历史页接合。缺少 `root_history` 或首读失败时保留节选、截断提示和实时订阅。历史页只更新展示，订阅进度 `LastApplied`、根绑定和待项沿用各自的更新路径。[订阅接合](../../internal/tui/core_stream.go) · [历史请求与应用](../../internal/tui/core_history.go)
+
+默认跨轮分页，显式指定旧轮时用 `run_id` 限定。向上滚到顶部时，`PgUp` 用 `before_seq` 加载旧页。向下滚到底部时，`PgDn` 用 `after_seq` 重取已淘汰的新页。窗口最多驻留 3 页、另有最多 1 页在途。窗口已满时从插入方向的另一端淘汰，同步释放该页原始记录与渲染行。回包以当时首个可见内容的树、轮次、源序号和块内位置为滚动锚点，保留输出块的折叠态。视图原先贴底时才随新输出滚底，停在旧页时只保留有界的实时尾部和最新序号。[历史分页](../../internal/tui/core_history.go) · [视口锚点](../../internal/tui/core_viewport.go)
+
+历史回包须匹配 Core 实例、视图代次、树、轮次、固定树头、请求号和方向游标。切换树、`/new`、Core 换代或重新确定树头都会使旧请求失效。读取失败时保留当前页、锚点和可重试游标。[历史请求与应用](../../internal/tui/core_history.go)
+
+实时正文和思考追加到活动缓冲，每个视图代次最多有一个待执行的 50 ms 绘制计时器。普通绘制只处理新增字节、受影响的尾行和可见区域，复用已定稿的 Markdown 渲染缓存。`assistant_end` 将当前回复段定稿为 Markdown，终态或中断收束余段。终端改宽、折叠和插页按影响范围更新缓存。[增量绘制](../../internal/tui/core_output_stream.go) · [输出块定稿](../../internal/tui/core_output.go) · [TUI 使用说明](usage.md#历史与实时输出)
 
 ### 轮次交接请求
 

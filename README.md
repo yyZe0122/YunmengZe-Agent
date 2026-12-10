@@ -167,9 +167,14 @@ The built-in `write` and `edit` tools check existing files against a SHA-256 fro
 | `Ctrl+L` / `/model` | Choose a backend and model for the next turn, including manual `provider/model` entry |
 | `Tab` / `/mode` | Stage `agent` or `plan` for the next turn |
 | `Ctrl+O` | Browse and expand root output blocks |
+| `PgUp` / `PgDn` | Scroll root output. At the top, `PgUp` loads older pages. At the bottom, `PgDn` reloads evicted newer pages |
 | `F5` | Browse the nested task tree |
 | `F6` | Open approval and question cards. Use `←` / `→` to switch cards |
 | `F7` | View handoff details for the displayed turn |
+
+When opening a tree, the Core TUI shows the `root_view` excerpt of up to 8 KiB while subscribing to live output. If `root_history` is available, the first history page replaces the excerpt in place. If the capability is unavailable or the first read fails, the excerpt and any truncation notice stay visible and the live subscription continues.
+
+You can page through committed root output with up to three history pages in memory. Evicting a page releases its source records and rendered lines. Loading pages preserves your scroll position and the expanded or collapsed state of output blocks. The view follows new output only when you are already at the bottom. The TUI paints streaming reply and thinking text incrementally on a 50 ms timer and finalizes the current reply segment as Markdown at `assistant_end`. [History and live output](docs/wiki/usage.md#历史与实时输出)
 
 While a turn runs, text stays in the editor as a draft for that tree. Press Enter after the turn reaches a terminal state to send it. `/new` and session switching leave the current view while the running turn continues. On an idle tree, submitting a backend change or a change to an official instance or model opens the handoff confirmation panel. Press `e` in the preview to edit the summary. Supported handoffs are among Native, Codex and Claude. [Root turn handoff](docs/wiki/architecture.md#根轮交接与后端切换)
 
@@ -192,7 +197,7 @@ Double-click `docs/wiki/index.html` to read the wiki offline, or run `start-wiki
 - [Architecture](docs/wiki/architecture.md), [provider adapters](docs/wiki/provider-protocols.md) and [session storage](docs/wiki/database.md)
 - [Contributing](CONTRIBUTING.md) and [release process](docs/release.md)
 
-The Core TUI negotiates IPC 1.7 with required `tree` and `root_view` capabilities. It requests `latest_root`, `list_roots`, `turn_selection`, `human_interactions` and `turn_handoff` as optional capabilities. `run`, `attach`, `cancel` and the ephemeral CLI use IPC 1.6 and require all five capabilities `tree`, `turn_selection`, `turn_rules`, `human_interactions` and `latest_root`. [Local IPC protocol](docs/wiki/architecture.md#本机-ipc-线协议) · [Current backlog](docs/backlog/current.md)
+The Core TUI negotiates IPC 1.7 with required `tree` and `root_view` capabilities. It requests `latest_root`, `list_roots`, `turn_selection`, `human_interactions`, `turn_handoff` and `root_history` as optional capabilities. `run`, `attach`, `cancel` and the ephemeral CLI use IPC 1.6 and require all five capabilities `tree`, `turn_selection`, `turn_rules`, `human_interactions` and `latest_root`. [Local IPC protocol](docs/wiki/architecture.md#本机-ipc-线协议) · [Current backlog](docs/backlog/current.md)
 
 Persistent CLI and TUI sessions use trees under `platform/v2/trees/` and the Core's private Native store under `platform/v2/native-sessions/`. Use the TUI session picker to browse v2 roots. The legacy `starscode sessions` and `starscode sessions check` commands read v1 files under `sessions/`. [Session storage](docs/wiki/database.md)
 

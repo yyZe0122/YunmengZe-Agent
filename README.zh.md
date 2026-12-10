@@ -167,9 +167,14 @@ Core 在首次需要解析轮次选择的操作（包括发起轮次或交接预
 | `Ctrl+L` / `/model` | 选择下一轮的后端和模型，支持手输 `provider/model` |
 | `Tab` / `/mode` | 暂存下一轮的 `agent` 或 `plan` 模式 |
 | `Ctrl+O` | 浏览并展开根输出块 |
+| `PgUp` / `PgDn` | 翻页滚动，滚到顶时加载更早的历史，滚到底时重取已淘汰的较新历史 |
 | `F5` | 浏览多级任务树 |
 | `F6` | 打开审批与提问卡片，按 `←` / `→` 切卡 |
 | `F7` | 查看当前视图中该轮的交接详情 |
+
+打开根树时，Core TUI 先用 `root_view` 返回的最多 8 KiB 根回复节选占位，同时订阅实时输出。协商到 `root_history` 时，首个历史页取回后原位替换节选。缺少该能力或首次读取失败时，保留节选及其截断提示，实时订阅继续。
+
+可以逐页浏览已提交的根输出，窗口最多驻留 3 页。淘汰时同步释放该页的原始记录与渲染行，加载历史时保留滚动位置和输出块的折叠态。视图原先贴底时才随新输出滚底。流式正文和思考按 50 ms 定时增量绘制，收到 `assistant_end` 时将当前回复段定稿为 Markdown。[历史与实时输出](docs/wiki/usage.md#历史与实时输出)
 
 运行期间输入保留为所属树的草稿。轮次进入终态后，按 Enter 发出草稿。`/new` 和切换会话只离开当前视图，活动轮继续运行。在空闲树上提交暂存的后端变更或官方实例、模型变更时，会打开交接确认面板。在预览中按 `e` 编辑摘要。Native、Codex 和 Claude 支持交接。[根轮交接与后端切换](docs/wiki/architecture.md#根轮交接与后端切换)
 
@@ -192,7 +197,7 @@ CLI 在 stderr 打印启动收据中的树 ID `T` 和轮次 ID `R`。持久模�
 - [架构](docs/wiki/architecture.md)、[Provider 适配](docs/wiki/provider-protocols.md)、[会话存储](docs/wiki/database.md)
 - [贡献指南](CONTRIBUTING.md)、[发布流程](docs/release.md)
 
-Core TUI 协商 IPC 1.7，必需 `tree` 和 `root_view`，可选 `latest_root`、`list_roots`、`turn_selection`、`human_interactions` 和 `turn_handoff`。`run`、`attach`、`cancel` 和临时 CLI 使用 IPC 1.6，五项必需能力为 `tree`、`turn_selection`、`turn_rules`、`human_interactions` 和 `latest_root`。[本机 IPC 线协议](docs/wiki/architecture.md#本机-ipc-线协议) · [当前待办](docs/backlog/current.md)
+Core TUI 协商 IPC 1.7，必需 `tree` 和 `root_view`，可选 `latest_root`、`list_roots`、`turn_selection`、`human_interactions`、`turn_handoff` 和 `root_history`。`run`、`attach`、`cancel` 和临时 CLI 使用 IPC 1.6，五项必需能力为 `tree`、`turn_selection`、`turn_rules`、`human_interactions` 和 `latest_root`。[本机 IPC 线协议](docs/wiki/architecture.md#本机-ipc-线协议) · [当前待办](docs/backlog/current.md)
 
 持久 TUI 和 CLI 会话都使用 `platform/v2/trees/` 下的树和 `platform/v2/native-sessions/` 下的 Core 私有 Native Store。TUI 的会话选择器可浏览 v2 根树。旧命令 `starscode sessions` 和 `starscode sessions check` 读取 `sessions/` 下的 v1 文件。[会话存储](docs/wiki/database.md)
 

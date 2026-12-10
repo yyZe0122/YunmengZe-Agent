@@ -4,13 +4,15 @@
 
 ## 本机平台演进
 
-M3.1–M3.5、M4.1–M4.2 已交付，M4.3 根轮接入已实现。生产 Driver 为 `native`（默认）、`codex`、`claude` 和 `acp`。
+M3.1–M3.6、M4.1–M4.2 已交付，M4.3 根轮接入已实现。生产 Driver 为 `native`（默认）、`codex`、`claude` 和 `acp`。
 
 M3.1 增加官方实例声明、认证目录和最小子进程环境装配。M3.2 增加交互式 stdio 托管和 Core 自有 Git 命令的整树回收。M3.3 支持 Codex app-server 生命周期、版本与策略核验、官方线程绑定、规则投递和事件投影。[官方实例环境与认证隔离](../wiki/architecture.md#官方实例环境与认证隔离) · [受管子进程启动与回收](../wiki/architecture.md#受管子进程启动与回收) · [Codex app-server 驱动](../wiki/architecture.md#codex-app-server-驱动)
 
 M3.4A 将 Codex 原生审批和提问接入 Core 账本与 IPC 1.4，并在新建和续接时核验完整沙箱策略。[Codex 原生审批与提问](../wiki/architecture.md#codex-原生审批与提问) · [Core 人工交互](../wiki/architecture.md#core-人工交互)
 
 M3.4T 接入 Codex 宿主子任务和等待让槽，支持原节点续接及单槽 `Native → Codex → Native` 三层混合任务树。[Codex 宿主子任务](../wiki/architecture.md#codex-宿主子任务) · [Core 执行槽调度](../wiki/architecture.md#core-执行槽调度)
+
+M3.6 交付 IPC 1.7 可选能力 `root_history`、TUI 三页历史窗口和 50 ms 增量流式绘制。[根线程历史查询](../wiki/architecture.md#根线程历史查询) · [历史与实时输出](../wiki/usage.md#历史与实时输出)
 
 M4.1 通过本机 IPC 1.5 支持在空闲根轮边界确认交接摘要并切换后端。[根轮交接与后端切换](../wiki/architecture.md#根轮交接与后端切换)
 
@@ -24,7 +26,6 @@ M1.4 已实现 CLI 的 Core 接入，包括按需后台启动、`run` 的 v2 最
 
 | 范围 | 待实现 |
 | --- | --- |
-| TUI 完整历史（M3.6） | 按游标分页加载完整的会话历史，提供有界滚动窗口，保留消息、思考和工具结果的顺序及折叠行为。 |
 | 阶段 3 遗留清理（M3.6 后） | 移除旧 `sessions`、`sessions check` 和 `db check` 命令、旧直连 TUI 实现，以及 `v1_bridge.go` 与 `v1_history.go`。 |
 | ACP 交接（M4.3H） | 接入 ACP 根轮双向交接，包括转出、转入、同实例换模与跨实例切换。 |
 | ACP 宿主子任务 MCP（M4.3T） | 接入 ACP 宿主子任务 MCP，核验任务派发及 ACP 子节点准入。 |
