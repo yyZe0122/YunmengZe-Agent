@@ -143,6 +143,11 @@ func tuiStep(t *testing.T, m *coreModel, cmd tea.Cmd) tea.Cmd {
 		t.Fatal("command produced no message")
 	}
 	_, next := m.Update(msg)
+	// The wire tests step frames synchronously. Deliver the pending draw
+	// before assertions instead of waiting 50 ms between fixture frames.
+	if _, ok := msg.(coreStreamMsg); ok && m.output.tick != nil {
+		m.applyPaint(corePaintTick{stream: m.stream, timer: m.output.tick})
+	}
 	return next
 }
 

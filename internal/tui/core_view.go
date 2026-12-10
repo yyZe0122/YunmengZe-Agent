@@ -43,7 +43,9 @@ func (m *coreModel) togglePanel(mode corePanelMode) {
 		return
 	}
 	m.setPanel(mode)
-	m.output.reveal = mode == coreOutputPanel
+	if mode == coreOutputPanel {
+		m.outputKey("")
+	}
 	m.refresh(false)
 }
 
@@ -184,49 +186,18 @@ func (m *coreModel) selectionText() string {
 }
 
 func (m *coreModel) refresh(bottom bool) {
-	bottom = bottom || m.viewport.AtBottom()
-	var lines []string
-	if m.root.RunID != "" && m.target.RunID == m.root.RunID {
-		lines = append(lines, ansi.Hardwrap("轮次 "+m.root.RunID, m.width, true))
-	}
-	output, focus := m.outputText()
-	if output != "" {
-		if focus >= 0 && len(lines) != 0 {
-			focus += strings.Count(lines[0], "\n") + 1
-		}
-		lines = append(lines, output)
-	}
-	var notices []string
-	if m.partial {
-		notices = append(notices, "部分会话无法读取，最近会话结果可能不完整")
-	}
-	if m.truncated {
-		notices = append(notices, "事件历史已截断")
-	}
-	if m.notice != "" {
-		notices = append(notices, cleanCoreText(m.notice))
-	}
-	if m.initialModelError != "" {
-		notices = append(notices, "--model · "+cleanCoreText(m.initialModelError)+" · 使用 /model 或 Ctrl+L 改选或清除模型")
-	}
-	if len(notices) != 0 {
-		lines = append(lines, ansi.Wrap(strings.Join(notices, "\n"), m.width, ""))
-	}
-	panelHeight := 0
-	if panel := m.panelText(); panel != "" {
-		panelHeight = lipgloss.Height(panel)
-	}
-	m.viewport.SetWidth(m.width)
-	m.viewport.SetHeight(max(1, m.outputAndPanelHeight()-panelHeight))
-	m.viewport.SetContent(strings.Join(lines, "\n"))
-	if focus >= 0 {
+	bottom = bottom || m.atOutputBottom()
+	m.refreshOutputFrame()
+	if m.panelMode == coreOutputPanel {
+		bottom = false
 		if m.output.reveal {
-			m.viewport.SetYOffset(focus)
 			m.output.reveal = false
+			if row, ok := m.outputPosition(m.output.focus, 0); ok {
+				m.viewport.offset = row
+			}
 		}
-	} else if bottom {
-		m.viewport.GotoBottom()
 	}
+	m.placeOutput(bottom)
 }
 
 func (m *coreModel) View() tea.View {
@@ -260,7 +231,7 @@ func (m *coreModel) View() tea.View {
 	if id := m.root.RunID; id != "" {
 		footer = append(footer, "轮次 "+id[:min(8, len(id))], "F7 交接详情")
 	}
-	before := m.viewport.View() + "\n"
+	before := m.viewportView() + "\n"
 	if panel := m.panelText(); panel != "" {
 		before += accent.Render(panel) + "\n"
 	}

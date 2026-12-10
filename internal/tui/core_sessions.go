@@ -227,7 +227,7 @@ func (m *coreModel) finishResume(w *coreWork) {
 		return
 	}
 	priorOutput := w.priorOutput
-	if w.turn == m.turnView() {
+	if w.turn == m.turnView() && !m.supportsRootHistory() {
 		priorOutput = m.output.blocks
 	}
 	recovering := m.phase == coreReconnecting && m.work != nil && m.work.allowsResume()

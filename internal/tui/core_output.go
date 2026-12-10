@@ -2,7 +2,9 @@ package tui
 
 import (
 	"slices"
+	"sort"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/charmbracelet/x/ansi"
@@ -15,98 +17,260 @@ type coreBlockID struct {
 	seq int64
 }
 
+type coreOutputSource struct {
+	seq   int64
+	start int
+}
+
 type coreOutputBlock struct {
 	id               coreBlockID
+	lastSeq          int64
 	kind, tool, text string
 	sealed, expanded bool
-	width            int
-	rendered         string
+	dirty            bool
+	truncated        bool
+	stream           *coreTextStream
+	lines            []string
+	lineStarts       []int
+	sources          []coreOutputSource
+	width, end       int
+	first            int // first nonblank thinking row
+	prefix           *coreOutputBlock
+	prefixLines      int // complete history rows borrowed by the live block
+	prefixBytes      int // bytes of the history tail row in the live body buffer
+}
+
+// Each block's end includes a separating blank row. The index lets the view
+// seek directly to a scroll offset even when one reply has thousands of rows.
+type coreOutputSection struct {
+	blocks     []coreOutputBlock
+	hiddenLast bool
+}
+
+func (s *coreOutputSection) tail() *coreOutputBlock {
+	if len(s.blocks) == 0 {
+		return nil
+	}
+	return &s.blocks[len(s.blocks)-1]
+}
+
+func (s *coreOutputSection) rows() int {
+	blocks := s.visibleBlocks()
+	if len(blocks) != 0 {
+		return max(0, blocks[len(blocks)-1].end-1)
+	}
+	return 0
+}
+
+func (s *coreOutputSection) visibleBlocks() []coreOutputBlock {
+	if s.hiddenLast {
+		return s.blocks[:len(s.blocks)-1]
+	}
+	return s.blocks
+}
+
+func (s *coreOutputSection) indexFrom(index int) {
+	end := 0
+	if index > 0 {
+		end = s.blocks[index-1].end
+	}
+	for i := index; i < len(s.blocks); i++ {
+		b := &s.blocks[i]
+		if rows := b.rows(); rows > 0 {
+			end += rows + 1
+		}
+		b.end = end
+	}
+}
+
+func (s *coreOutputSection) blockAt(row int) (*coreOutputBlock, int) {
+	blocks := s.visibleBlocks()
+	i := sort.Search(len(blocks), func(i int) bool { return blocks[i].end > row })
+	b := &blocks[i]
+	return b, row - (b.end - b.rows() - 1)
 }
 
 type coreOutput struct {
-	blocks []coreOutputBlock
+	coreOutputSection
+	// Older peers can only restore a known pinned run from its local projection.
 	reply  strings.Builder
 	ended  bool
 	focus  coreBlockID
 	reveal bool
+	tick   *time.Timer
+
+	bytes      int
+	tailLost   bool
+	seamClosed bool // a boundary separates the history from the first live block
+	seamSealed bool // a boundary has finalized the open history segment
+}
+
+func (o *coreOutput) firstLive() int {
+	if len(o.blocks) != 0 && o.blocks[0].kind == "excerpt" {
+		return 1
+	}
+	return 0
 }
 
 func (m *coreModel) resetOutput() {
+	m.stopPaint()
 	m.output = coreOutput{}
+	m.addReplyExcerpt()
+}
+
+func (m *coreModel) addReplyExcerpt() {
+	o := &m.output
 	reply := m.root.RootReply
-	m.output.reply.WriteString(reply.Text)
+	if !m.supportsRootHistory() {
+		o.reply.Reset()
+		o.reply.WriteString(reply.Text)
+	}
 	if reply.Text != "" || reply.Truncated {
 		// The excerpt has a head but carries no original block boundaries.
-		m.addOutput(m.root.HeadSeq, "excerpt", "", reply.Text)
+		b := coreOutputBlock{
+			id: coreBlockID{m.turnView().RunParams, m.root.HeadSeq}, lastSeq: m.root.HeadSeq,
+			kind: "excerpt", text: reply.Text, sealed: true, truncated: reply.Truncated,
+		}
+		b.layout(m.width, &m.paintStats)
+		o.bytes += len(b.text)
+		o.blocks = slices.Insert(o.blocks, 0, b)
+		o.indexFrom(0)
 	}
 }
 
-func (m *coreModel) addOutput(seq int64, kind, tool, text string) *coreOutputBlock {
+func (m *coreModel) addOutput(seq int64, kind, tool, text string, sealed bool) *coreOutputBlock {
 	o := &m.output
-	o.sealTail()
-	o.blocks = append(o.blocks, coreOutputBlock{
-		id: coreBlockID{m.turnView().RunParams, seq}, kind: kind, tool: tool, text: text,
-	})
-	return &o.blocks[len(o.blocks)-1]
-}
-
-func (o *coreOutput) tail() *coreOutputBlock {
-	if len(o.blocks) == 0 {
-		return nil
+	streaming := kind == "delta" || kind == "thinking"
+	switch kind {
+	case "run.started":
+		m.sealOutput()
+	case "tool_start", "tool_progress", "tool_end":
+		// Keep the dirty blocks contiguous when inserting a tool row.
+		if tail := o.tail(); tail != nil && tail.dirty {
+			m.paintTail()
+		}
 	}
-	return &o.blocks[len(o.blocks)-1]
+	b := coreOutputBlock{
+		id: coreBlockID{m.turnView().RunParams, seq}, lastSeq: seq,
+		kind: kind, tool: tool, text: text, sealed: sealed,
+	}
+	if streaming {
+		b.stream = &coreTextStream{}
+	} else {
+		b.layout(m.width, &m.paintStats)
+	}
+	o.bytes += len(text) + len(tool)
+	o.blocks = append(o.blocks, b)
+	o.indexFrom(len(o.blocks) - 1)
+	if m.panelMode == coreOutputPanel && o.focus == (coreBlockID{}) && o.tail().foldable() {
+		o.focus = o.tail().id
+	}
+	return o.tail()
 }
 
-func (o *coreOutput) sealTail() {
-	if b := o.tail(); b != nil && !b.sealed {
-		b.sealed, b.width = true, 0
+func (o *coreOutput) sealTail(width int, stats *corePaintStats) {
+	if start := sealOutputBlocks(o.blocks, width, stats); start != len(o.blocks) {
+		o.indexFrom(start)
 	}
 }
 
-func (m *coreModel) projectRootOutput(seq int64, event driver.Event) {
+func closesOutputSegment(kind string) bool {
+	return kind == "assistant_end" || kind == "run.started" || kind == "run.finished"
+}
+
+func sealOutputBlocks(blocks []coreOutputBlock, width int, stats *corePaintStats) int {
+	start := len(blocks)
+	for i := len(blocks) - 1; i >= 0; i-- {
+		b := &blocks[i]
+		if closesOutputSegment(b.kind) || b.stream != nil && b.sealed {
+			break
+		}
+		if b.stream != nil {
+			start = i
+		}
+	}
+	for i := start; i < len(blocks); i++ {
+		b := &blocks[i]
+		if b.stream == nil {
+			continue
+		}
+		b.sealed = true
+		if b.kind == "delta" {
+			b.width = 0
+		}
+		b.paint(width, stats)
+	}
+	return start
+}
+
+func (m *coreModel) projectRootOutput(seq int64, event driver.Event) bool {
 	o := &m.output
 	b := o.tail()
+	history := m.supportsRootHistory()
 	switch event.Type {
-	case "delta":
+	case "delta", "thinking":
 		if event.Text == "" {
-			return
+			return false
 		}
-		if o.ended && o.reply.Len() != 0 {
-			o.reply.WriteString("\n\n")
+		if b == nil || b.kind != event.Type || b.sealed {
+			b = m.addOutput(seq, event.Type, "", "", false)
 		}
-		start := o.reply.Len()
-		if b != nil && b.kind == "delta" && !b.sealed {
-			start -= len(b.text)
-		} else {
-			b = m.addOutput(seq, event.Type, "", "")
+		b.lastSeq = seq
+		b.dirty = true
+		b.stream.raw = append(b.stream.raw, event.Text...)
+		o.bytes += len(event.Text)
+		if !history && event.Type == "delta" {
+			if o.ended && o.reply.Len() != 0 {
+				o.reply.WriteString("\n\n")
+			}
+			o.reply.WriteString(event.Text)
+			m.root.RootReply.Text = o.reply.String()
 		}
-		o.reply.WriteString(event.Text)
-		// Keep the reply projection for D's exact-run recovery. Live blocks
-		// refer to slices of the same backing text.
-		m.root.RootReply.Text = o.reply.String()
-		b.text, b.width = m.root.RootReply.Text[start:], 0
-		o.ended = false
+		if event.Type == "delta" {
+			o.ended = false
+		}
+		return true
 	case "assistant_end":
-		o.sealTail()
+		m.sealOutput()
 		o.ended = true
-	case "thinking":
-		if event.Text == "" {
-			return
+	case "tool_start", "tool_progress", "tool_end":
+		if event.Tool == "ask_user" {
+			event.Text = ""
 		}
-		if b != nil && b.kind == event.Type && !b.sealed {
-			b.text += event.Text
-			b.width = 0
-		} else {
-			m.addOutput(seq, event.Type, "", event.Text)
-		}
-	case "tool_progress":
-		if b != nil && b.kind == event.Type && b.tool == event.Tool && !b.sealed {
+		if !history && event.Type == "tool_progress" && b != nil && !b.sealed && b.kind == event.Type && b.tool == event.Tool {
+			o.bytes += len(event.Text) - len(b.text)
 			b.text, b.width = event.Text, 0
+			b.layout(m.width, &m.paintStats)
+			o.indexFrom(len(o.blocks) - 1)
 		} else {
-			m.addOutput(seq, event.Type, event.Tool, event.Text)
+			m.addOutput(seq, event.Type, event.Tool, event.Text, event.Type != "tool_progress" || history)
 		}
-	case "tool_start", "tool_end":
-		m.addOutput(seq, event.Type, event.Tool, event.Text)
+	}
+	return false
+}
+
+func (m *coreModel) sealOutput() {
+	o := &m.output
+	anchor, follow := m.outputAnchor(), m.atOutputBottom()
+	if m.shouldTrimLiveOutput() {
+		m.paintTail()
+		m.trimLiveOutput()
+	}
+	if o.firstLive() == len(o.blocks) {
+		o.seamClosed = true
+	}
+	o.seamSealed = true
+	m.syncOutputSeam()
+	o.sealTail(m.width, &m.paintStats)
+	if !m.history.newer {
+		h := &m.history.output
+		blocks := h.visibleBlocks()
+		if start := sealOutputBlocks(blocks, m.width, &m.paintStats); start != len(blocks) {
+			h.indexFrom(start)
+		}
+	}
+	if !follow {
+		m.restoreOutputAnchor(anchor, false)
 	}
 }
 
@@ -114,42 +278,143 @@ func (b *coreOutputBlock) foldable() bool {
 	return b.kind == "thinking" || b.kind == "tool_start" || b.kind == "tool_end"
 }
 
-func (o *coreOutput) selectOutput() {
-	if o.focus != (coreBlockID{}) {
-		return
+func (b *coreOutputBlock) lineCount() int { return b.prefixLines + len(b.lines) }
+
+func (b *coreOutputBlock) line(i int) string {
+	if i < b.prefixLines {
+		return b.prefix.lines[i]
 	}
-	for _, b := range slices.Backward(o.blocks) {
-		if b.foldable() {
-			o.focus, o.reveal = b.id, true
-			return
+	return b.lines[i-b.prefixLines]
+}
+
+func (b *coreOutputBlock) rows() int {
+	if b.foldable() && !b.expanded {
+		if b.width != 0 {
+			return 1
 		}
+		return 0
+	}
+	if b.kind == "thinking" {
+		return 1 + b.lineCount()
+	}
+	return b.lineCount()
+}
+
+func (b *coreOutputBlock) row(i, width int, focused bool) string {
+	if i < 0 || i >= b.rows() {
+		return ""
+	}
+	if b.foldable() && i == 0 {
+		label := b.label()
+		if b.kind == "thinking" && !b.expanded && b.first < b.lineCount() {
+			label = appendOutputLabel(label, b.line(b.first))
+		}
+		mark := "▸ "
+		if b.expanded {
+			mark = "▾ "
+		}
+		if focused {
+			mark = "› " + mark
+		}
+		return ansi.Truncate(mark+label, width, "…")
+	}
+	if b.kind == "thinking" {
+		i-- // The first row is the disclosure label.
+	}
+	return b.line(i)
+}
+
+func (b *coreOutputBlock) label() string {
+	switch b.kind {
+	case "thinking":
+		return "思考"
+	case "tool_start":
+		return appendOutputLabel("调用", outputToolName(b.tool))
+	case "tool_end":
+		return appendOutputLabel("结果", outputToolName(b.tool))
+	default:
+		return ""
 	}
 }
 
-func (o *coreOutput) key(pressed string) bool {
-	index := slices.IndexFunc(o.blocks, func(b coreOutputBlock) bool { return b.id == o.focus })
-	if index < 0 {
-		return false
+func outputToolName(name string) string {
+	if strings.TrimSpace(cleanCoreText(name)) == "" {
+		return "工具（名称未记录）"
 	}
-	switch pressed {
-	case "enter":
-		b := &o.blocks[index]
-		b.expanded, b.width = !b.expanded, 0
-		o.reveal = true
-		return true
-	case "up", "down":
-		step := 1
-		if pressed == "up" {
-			step = -1
-		}
-		for i := index + step; i >= 0 && i < len(o.blocks); i += step {
-			if o.blocks[i].foldable() {
-				o.focus, o.reveal = o.blocks[i].id, true
-				return true
+	return name
+}
+
+func (b *coreOutputBlock) layout(width int, stats *corePaintStats) {
+	if b.width == width {
+		return
+	}
+	b.width = width
+	if b.stream != nil {
+		s := b.stream
+		s.consume(stats)
+		b.lineStarts = nil
+		b.prefixLines, b.first = 0, 0
+		if b.kind == "delta" && b.sealed {
+			var body string
+			if b.prefix == nil {
+				body = string(s.body)
+			} else {
+				var combined strings.Builder
+				combined.Grow(len(b.prefix.stream.body) + len(s.body) - b.prefixBytes)
+				combined.Write(b.prefix.stream.body)
+				combined.Write(s.body[b.prefixBytes:])
+				body = combined.String()
 			}
+			markdown := terminalMarkdown{width: max(10, width)}
+			stats.markdown++
+			b.lines = coreWrappedLines(cleanCoreText(markdown.render(body)), width)
+			if len(b.historySources()) != 0 {
+				b.lineStarts = markdownSourceStarts(body, b.lines)
+			}
+		} else {
+			if p := b.prefix; p != nil && len(p.lines) != 0 {
+				b.prefixLines, b.first = len(p.lines)-1, p.first
+				tail := p.stream.body[p.lineStarts[b.prefixLines]:]
+				if len(tail) != 0 || b.prefixBytes != 0 {
+					s.body = slices.Concat(tail, s.body[b.prefixBytes:])
+					stats.copiedBytes += len(s.body)
+				}
+				b.prefixBytes = len(tail)
+			}
+			b.lines = nil
+			b.wrapMore(width, stats)
 		}
+		return
 	}
-	return false
+	body := cleanCoreText(b.text)
+	switch b.kind {
+	case "excerpt":
+		body = "历史节选\n" + body
+		if b.truncated {
+			body += "\n… 根回复节选已截断 …"
+		}
+	case "tool_progress":
+		label := appendOutputLabel("进度", outputToolName(b.tool))
+		body = strings.TrimSpace(body)
+		b.lines = []string{ansi.Truncate(appendOutputLabel(label, body[strings.LastIndexByte(body, '\n')+1:]), width, "…")}
+		return
+	case "tool_start", "tool_end":
+		// The disclosure label is drawn independently of the cached body.
+		b.lines = []string{""}
+		if body != "" {
+			b.lines = append(b.lines, coreWrappedLines(body, width)...)
+		}
+		return
+	case "run.started":
+		body = "轮次 " + b.id.RunID
+	case "run.finished":
+		body = "轮次 · " + body
+	}
+	b.lines = coreWrappedLines(body, width)
+}
+
+func coreWrappedLines(text string, width int) []string {
+	return strings.Split(ansi.Hardwrap(strings.ReplaceAll(text, "\t", "    "), width, true), "\n")
 }
 
 func cleanCoreText(text string) string {
@@ -161,55 +426,6 @@ func cleanCoreText(text string) string {
 	}, cleanText(text))
 }
 
-func (b *coreOutputBlock) render(width int, markdown *terminalMarkdown) string {
-	if b.width == width {
-		return b.rendered
-	}
-	b.width = width
-	text := cleanCoreText(b.text)
-	var label string
-	switch b.kind {
-	case "excerpt":
-		label = "历史节选"
-	case "delta":
-		if b.sealed {
-			// Markdown can turn an entity or a link into terminal controls.
-			b.rendered = ansi.Hardwrap(cleanCoreText(markdown.render(text)), width, true)
-		} else {
-			b.rendered = ansi.Wrap(text, width, "")
-		}
-		return b.rendered
-	case "thinking":
-		label = "思考"
-		if !b.expanded {
-			line, _, _ := strings.Cut(strings.TrimSpace(text), "\n")
-			label = appendOutputLabel(label, line)
-		}
-	case "tool_progress":
-		label = appendOutputLabel("进度", b.tool)
-		line := strings.TrimSpace(text)
-		label = appendOutputLabel(label, line[strings.LastIndexByte(line, '\n')+1:])
-		b.rendered = ansi.Truncate(label, width, "…")
-		return b.rendered
-	case "tool_start":
-		label = appendOutputLabel("调用", b.tool)
-	case "tool_end":
-		label = appendOutputLabel("结果", b.tool)
-	}
-	if b.foldable() {
-		mark := "▸ "
-		if b.expanded {
-			mark = "▾ "
-		}
-		label = ansi.Truncate(mark+label, width-2, "…")
-	}
-	b.rendered = label
-	if text != "" && (!b.foldable() || b.expanded) {
-		b.rendered += "\n" + ansi.Wrap(text, width, "")
-	}
-	return b.rendered
-}
-
 func appendOutputLabel(label, detail string) string {
 	if detail = strings.Join(strings.Fields(cleanCoreText(detail)), " "); detail != "" {
 		return label + " · " + detail
@@ -217,32 +433,67 @@ func appendOutputLabel(label, detail string) string {
 	return label
 }
 
-func (m *coreModel) outputText() (string, int) {
-	var result strings.Builder
-	line, focus := 0, -1
-	markdown := terminalMarkdown{width: max(10, m.width)}
-	browsing := m.panelMode == coreOutputPanel
-	if browsing {
-		m.output.selectOutput()
+func (m *coreModel) outputSections() [2]*coreOutputSection {
+	if m.history.newer {
+		return [2]*coreOutputSection{&m.history.output}
 	}
-	for i := range m.output.blocks {
-		b := &m.output.blocks[i]
-		if i != 0 {
-			result.WriteString("\n\n")
-			line += 2
+	return [2]*coreOutputSection{&m.history.output, &m.output.coreOutputSection}
+}
+
+func (m *coreModel) outputKey(pressed string) bool {
+	sections := m.outputSections()
+	var candidates []coreBlockID
+	for _, s := range sections {
+		if s == nil {
+			continue
 		}
-		if browsing && b.id == m.output.focus {
-			result.WriteString("› ")
-			focus = line
-		}
-		rendered := b.render(m.width, &markdown)
-		result.WriteString(rendered)
-		line += strings.Count(rendered, "\n")
-		if b.kind == "excerpt" && m.root.RootReply.Truncated {
-			gap := ansi.Wrap("… 根回复节选已截断 …", m.width, "")
-			result.WriteString("\n" + gap)
-			line += 1 + strings.Count(gap, "\n")
+		for i := range s.visibleBlocks() {
+			if b := &s.blocks[i]; b.foldable() && b.rows() != 0 {
+				candidates = append(candidates, b.id)
+			}
 		}
 	}
-	return result.String(), focus
+	i := slices.Index(candidates, m.output.focus)
+	if i < 0 && m.history.output.hiddenLast && m.output.focus == m.history.output.tail().id {
+		i = slices.Index(candidates, m.output.blocks[m.output.firstLive()].id)
+	}
+	if i < 0 {
+		if len(candidates) == 0 {
+			m.output.focus = coreBlockID{}
+			return false
+		}
+		i = len(candidates) - 1
+	}
+	switch pressed {
+	case "up":
+		i = max(0, i-1)
+	case "down":
+		i = min(len(candidates)-1, i+1)
+	}
+	m.output.focus = candidates[i]
+	m.output.reveal = true
+	if pressed == "enter" {
+		for _, s := range sections {
+			if s == nil {
+				continue
+			}
+			for i := range s.visibleBlocks() {
+				b := &s.blocks[i]
+				if b.id == m.output.focus {
+					b.expanded = !b.expanded
+					if s == &m.history.output {
+						m.history.setExpanded(b)
+					} else if b.prefix != nil {
+						h := &m.history.output
+						b.prefix.expanded = b.expanded
+						m.history.setExpanded(b.prefix)
+						h.indexFrom(len(h.blocks) - 1)
+					}
+					s.indexFrom(i)
+					return true
+				}
+			}
+		}
+	}
+	return true
 }

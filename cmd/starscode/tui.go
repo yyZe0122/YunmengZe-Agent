@@ -72,6 +72,7 @@ func runTUICore(ctx context.Context, cfg tui.CoreConfig, errOut io.Writer, conne
 		Capabilities: []string{"tree", localipc.RootView},
 		OptionalCapabilities: []string{
 			localipc.LatestRoot, localipc.ListRoots, localipc.TurnSelection, localipc.HumanInteractions, localipc.TurnHandoff,
+			localipc.RootHistory,
 		},
 	}, cfg.Redial)
 	if err != nil {

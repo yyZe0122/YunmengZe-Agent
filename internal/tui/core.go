@@ -13,7 +13,6 @@ import (
 
 	"charm.land/bubbles/v2/key"
 	"charm.land/bubbles/v2/textarea"
-	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"github.com/yyZe0122/starscode/v2/internal/coreclient"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
@@ -158,12 +157,17 @@ type coreModel struct {
 	treeSync    coreTreeSync
 	output      coreOutput
 
+	history          coreHistory
+	historyRequestID uint64
+	historyCapable   bool
+	paintStats       corePaintStats
+
 	handoffOutcomes map[localipc.RunParams]coreHandoffOutcome
 
 	interactions coreInteractionQueue
 
 	input         textarea.Model
-	viewport      viewport.Model
+	viewport      coreViewport
 	width, height int
 }
 
@@ -180,9 +184,10 @@ func newCoreModel(ctx context.Context, cfg CoreConfig) *coreModel {
 	input.Focus()
 	return &coreModel{
 		ctx: ctx, stop: stop, cfg: cfg, client: cfg.Client,
+		historyCapable:  slices.Contains(cfg.Client.Negotiated().Capabilities, localipc.RootHistory),
 		handoffOutcomes: make(map[localipc.RunParams]coreHandoffOutcome),
 		drafts:          make(map[string]string), selections: make(map[string]coreTurnSelection), unresolved: make(map[string]string),
-		input: input, viewport: viewport.New(viewport.WithWidth(80)), width: 80, height: 24,
+		input: input, width: 80, height: 24,
 	}
 }
 
@@ -247,6 +252,8 @@ func (m *coreModel) resetView(target CoreTarget) {
 		m.blankGen = m.gen
 	}
 	m.detach()
+	m.viewport.offset = 0
+	m.setHistoryHead(0)
 	if m.work != nil && m.work.stop != nil {
 		m.work.stop()
 	}
@@ -310,11 +317,16 @@ func (m *coreModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
+		anchor, follow := m.outputAnchor(), m.atOutputBottom()
+		width := m.width
 		m.width, m.height = max(4, msg.Width), max(1, msg.Height)
 		m.input.SetWidth(m.width)
 		m.input.SetHeight(min(3, max(1, m.height-4)))
-		m.output.reveal = m.panelMode == coreOutputPanel
-		m.refresh(false)
+		if m.width != width {
+			m.reflowOutput()
+		}
+		m.refreshOutputFrame()
+		m.restoreOutputAnchor(anchor, follow)
 	case *coreWork:
 		switch msg {
 		case m.work:
@@ -327,6 +339,12 @@ func (m *coreModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmd = tea.Batch(cmd, m.retryResume(), m.retrySessions(), m.advance())
 	case coreStreamMsg:
 		cmd = m.applyStream(msg)
+	case coreHistoryReply:
+		m.applyHistory(msg)
+	case corePaintTick:
+		if m.applyPaint(msg) {
+			cmd = m.nextStream()
+		}
 	case coreSessionsMsg:
 		m.applySessions(msg)
 		cmd = m.retrySessions()
@@ -442,11 +460,9 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 		return nil
 	case coreOutputPanel:
 		if pressed == "pgup" || pressed == "pgdown" {
-			var cmd tea.Cmd
-			m.viewport, cmd = m.viewport.Update(msg)
-			return cmd
+			return m.pageOutput(pressed == "pgup")
 		}
-		if m.output.key(pressed) {
+		if (pressed == "enter" || pressed == "up" || pressed == "down") && m.outputKey(pressed) {
 			m.refresh(false)
 		}
 		return nil
@@ -499,9 +515,7 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 		}
 		return nil
 	case "pgup", "pgdown":
-		var cmd tea.Cmd
-		m.viewport, cmd = m.viewport.Update(msg)
-		return cmd
+		return m.pageOutput(pressed == "pgup")
 	}
 	return m.updateChatInput(msg)
 }
@@ -536,6 +550,7 @@ func (m *coreModel) advance() tea.Cmd {
 		if m.stream == nil && m.root.HeadSeq > 0 {
 			return m.follow()
 		}
+		return m.requestInitialHistory()
 	case coreBlocked:
 	default:
 		return m.loadView()
@@ -633,6 +648,7 @@ func (m *coreModel) acceptStart(started localipc.StartTurnResult, prevRun string
 		return
 	}
 	m.gen++
+	m.setHistoryHead(0)
 	if m.sessions != nil {
 		m.sessions.gen = m.gen
 	}
@@ -643,6 +659,7 @@ func (m *coreModel) acceptStart(started localipc.StartTurnResult, prevRun string
 		m.replaceRoot(localipc.RootViewSnapshot{TreeID: started.TreeID, RunID: started.RunID, HeadSeq: replayAfter, State: "running"})
 	}
 	if replayAfter > 0 {
+		m.setHistoryHead(replayAfter)
 		m.phase = coreReady
 	} else {
 		m.phase = coreCheckingReceipt
@@ -650,6 +667,10 @@ func (m *coreModel) acceptStart(started localipc.StartTurnResult, prevRun string
 }
 
 func (m *coreModel) replaceRoot(root localipc.RootViewSnapshot) {
+	m.installRoot(root, false)
+}
+
+func (m *coreModel) installRoot(root localipc.RootViewSnapshot, keepOutput bool) {
 	sameRun := m.root.TreeID == root.TreeID && m.root.RunID == root.RunID
 	if !sameRun || root.State != "running" {
 		m.confirm, m.cancelSent = coreRunView{}, false
@@ -657,7 +678,7 @@ func (m *coreModel) replaceRoot(root localipc.RootViewSnapshot) {
 	m.stopTreeQuery()
 	m.treeSync = coreTreeSync{treeSeq: root.HeadSeq}
 	if !sameRun {
-		if w := m.resumeWork(); w != nil && w.turn == m.turnView() {
+		if w := m.resumeWork(); w != nil && w.turn == m.turnView() && !m.supportsRootHistory() {
 			// Leave the current run's blocks with the pending exact lookup.
 			w.priorOutput = m.output.blocks
 		}
@@ -674,5 +695,7 @@ func (m *coreModel) replaceRoot(root localipc.RootViewSnapshot) {
 		m.stopHandoffInfo()
 	}
 	m.replacePending(root.Pending)
-	m.resetOutput()
+	if !keepOutput {
+		m.resetOutput()
+	}
 }

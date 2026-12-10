@@ -85,6 +85,7 @@ func (m *coreModel) begin(w *coreWork, fn func(context.Context) coreWorkResult) 
 }
 
 func (m *coreModel) finishWork(w *coreWork) tea.Cmd {
+	follow := m.atOutputBottom()
 	m.work = nil
 	if w.stop != nil {
 		w.stop()
@@ -115,6 +116,18 @@ func (m *coreModel) finishWork(w *coreWork) tea.Cmd {
 		}
 		_ = m.client.Close()
 		m.client = r.client
+		hadHistory := m.historyCapable
+		m.historyCapable = slices.Contains(m.client.Negotiated().Capabilities, localipc.RootHistory)
+		if hadHistory && !m.historyCapable && (w.kind != coreLoad || r.replay) {
+			hadExcerpt := !m.history.ready
+			m.setHistoryHead(0)
+			m.syncOutputSeam()
+			if !hadExcerpt {
+				m.addReplyExcerpt()
+			} else {
+				m.output.reply.WriteString(m.root.RootReply.Text)
+			}
+		}
 		if p := m.sessions; p != nil {
 			p.client = m.client
 			if p.loading && p != w.picker {
@@ -158,6 +171,7 @@ func (m *coreModel) finishWork(w *coreWork) tea.Cmd {
 			infoCmd = m.refreshHandoffInfo()
 		case coreResume:
 			m.finishResume(w)
+			follow = true
 		case coreListSessions:
 			if w.picker == m.sessions {
 				m.finishSessions(w.picker, r.list, r.err)
@@ -181,7 +195,7 @@ func (m *coreModel) finishWork(w *coreWork) tea.Cmd {
 				}
 			}
 		}
-		m.refresh(true)
+		m.refresh(follow)
 	}
 	return tea.Batch(listCmd, infoCmd)
 }
@@ -312,6 +326,7 @@ func (m *coreModel) finishLoad(r coreWorkResult, priorOutput []coreOutputBlock) 
 	if r.err != nil {
 		m.phase = coreBlocked
 		m.notice = r.err.Error()
+		m.sealOutput()
 		switch code := coreErrorCode(r.err); {
 		case code == "not_found" || code == "run_unresolved":
 			m.markRunUnavailable(code)
@@ -323,18 +338,20 @@ func (m *coreModel) finishLoad(r coreWorkResult, priorOutput []coreOutputBlock) 
 	if !r.replay {
 		focus := m.output.focus
 		m.binding = r.binding
+		m.setHistoryHead(r.root.HeadSeq)
 		m.replaceRoot(r.root)
 		latest := localipc.RunParams{TreeID: r.root.TreeID, RunID: r.binding.runID}
 		m.observeHandoffOutcome(latest, r.binding.handoffState, localipc.HandoffBinding{Selection: r.binding.selection})
 		if r.root.RunID != r.binding.runID {
 			m.observeHandoffOutcome(m.turnView().RunParams, "", localipc.HandoffBinding{})
 		}
-		if r.keepOutput && priorOutput != nil {
+		if r.keepOutput && priorOutput != nil && !m.supportsRootHistory() {
 			// Status or a same-run root_view confirmed the current run. Keep its
 			// known live blocks instead of discarding non-excerpt tool/thinking blocks.
 			m.output.blocks, m.output.focus, m.output.reveal = priorOutput, focus, true
+			m.output.indexFrom(0)
 			if r.root.State != "running" {
-				m.output.sealTail()
+				m.output.sealTail(m.width, &m.paintStats)
 			}
 		}
 		if m.target.Continue && r.root.TreeID != "" {
@@ -352,7 +369,7 @@ func (m *coreModel) markRunUnavailable(state string) {
 	if m.root.State == "running" {
 		m.root.State = state
 		m.replacePending(nil)
-		m.output.sealTail()
+		m.sealOutput()
 		m.confirm = coreRunView{}
 	}
 }

@@ -23,7 +23,7 @@ import (
 )
 
 var tuiOffer = localipc.Hello{Major: 1, Minor: 7, Capabilities: []string{
-	"human_interactions", "latest_root", "list_roots", "root_view", "tree", "turn_handoff", "turn_selection",
+	"human_interactions", "latest_root", "list_roots", "root_history", "root_view", "tree", "turn_handoff", "turn_selection",
 }}
 
 func fixtureTUICommand(ctx context.Context, args []string, errOut io.Writer, connector coreConnector, render coreTUIRun) error {
@@ -244,6 +244,9 @@ func checkTUIOptionalGate(t *testing.T, ctx context.Context, cfg tui.CoreConfig,
 	case localipc.ListRoots:
 		_, err := c.ListRoots(ctx, localipc.ListRootsParams{Workspace: cfg.Workspace})
 		failures = append(failures, err)
+	case localipc.RootHistory:
+		_, err := c.RootHistory(ctx, localipc.RootHistoryParams{Workspace: cfg.Workspace, TreeID: fixtureTree, HeadSeq: 1})
+		failures = append(failures, err)
 	case localipc.HumanInteractions:
 		_, detailErr := c.GetInteraction(ctx, localipc.InteractionParams{TreeID: fixtureTree, TaskID: fixtureTree, Kind: localipc.QuestionKind, ID: "1"})
 		_, answerErr := c.AnswerQuestion(ctx, localipc.QuestionParams{TreeID: fixtureTree, TaskID: fixtureTree, QuestionID: "1", Answer: "yes"})
@@ -368,6 +371,9 @@ func TestTUIEntryAndTakeoverAfterTerminalRestoration(t *testing.T) {
 			done := make(chan error, 1)
 			go func() { done <- fixtureTUICommand(ctx, tc.args, diagnostics, connector, render) }()
 			ack := localipc.HelloAck{Major: 1, Minor: 7, Capabilities: tuiOffer.Capabilities, InstanceID: fixtureInstance}
+			if tc.reconnect {
+				ack.Capabilities = slices.DeleteFunc(slices.Clone(ack.Capabilities), func(cap string) bool { return cap == localipc.RootHistory })
+			}
 			tuiPeerAck(t, peer, ack)
 			if tc.target.Continue {
 				tuiPeerResult(t, peer, localipc.LatestRoot, localipc.LatestRootParams{Workspace: workspace}, localipc.LatestRootResult{RootID: fixtureTree})
@@ -382,6 +388,13 @@ func TestTUIEntryAndTakeoverAfterTerminalRestoration(t *testing.T) {
 				}
 				tuiPeerResult(t, peer, localipc.RootView, localipc.RootViewParams{Workspace: workspace, TreeID: fixtureTree}, localipc.RootViewResult{RootView: root})
 				tuiPeerResult(t, peer, "subscribe", localipc.SubscribeParams{TreeID: fixtureTree, AfterSeq: 1}, localipc.SubscribeResult{Mode: "replay", HeadSeq: 1})
+				if slices.Contains(ack.Capabilities, localipc.RootHistory) {
+					tuiPeerResult(t, peer, localipc.RootHistory, localipc.RootHistoryParams{Workspace: workspace, TreeID: fixtureTree, HeadSeq: 1},
+						localipc.RootHistoryResult{RootHistory: localipc.RootHistoryPage{
+							TreeID: fixtureTree, HeadSeq: 1, NextBeforeSeq: 1, NextAfterSeq: 1,
+							Records: []localipc.RootHistoryRecord{{Seq: 1, At: "2026-12-09T00:00:00Z", RunID: fixtureRun, Type: "run.started"}},
+						}})
+				}
 			}
 			if tc.reconnect {
 				_ = peer.Close()

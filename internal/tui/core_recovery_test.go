@@ -287,6 +287,42 @@ func TestCoreTUISubscriptionReconnect(t *testing.T) {
 	}
 }
 
+func TestCoreTUIFailedRedialFinalizesOutputWithoutFinishingTheRun(t *testing.T) {
+	ctx := tuiTestContext(t)
+	var dials atomic.Int32
+	redial := func(context.Context) (net.Conn, error) {
+		dials.Add(1)
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+	}
+	c, peer := tuiScriptClient(t, ctx, redial)
+	m := tuiTestModel(t, ctx, tuiConfig(t, c, CoreTarget{TreeID: tuiTreeA}, redial))
+	root := tuiRoot(tuiTreeA, tuiRun1, "running", "", 1, 3)
+	cmd := tuiReplyRoot(t, m, peer, m.Init(), root)
+	sub := tuiSubscribe(t, peer, root.TreeID, root.HeadSeq, root.HeadSeq)
+	output := driver.Event{Type: "delta", Text: "```go\nbeforeDisconnect()\n```"}
+	tuiSend(t, peer, localipc.Event{SubscriptionID: sub, Event: tuiDriverEvent(t, root.TreeID, root.RunID, 4, output)})
+	cmd = tuiStep(t, m, cmd)
+	if m.output.tail().sealed || !strings.Contains(tuiAllOutput(m), "```go") {
+		t.Fatal("the fixture did not leave a live code fence on screen")
+	}
+	if err := peer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cmd = tuiStep(t, m, cmd)
+	if m.phase != coreReconnecting || m.output.tail().sealed {
+		t.Fatal("the disconnect finalized output before attempting reconnection")
+	}
+	tuiStep(t, m, cmd)
+	if got := tuiAllOutput(m); dials.Load() != 1 || m.phase != coreBlocked || !m.output.tail().sealed ||
+		m.paintStats.markdown != 1 || strings.Contains(got, "```") || !strings.Contains(got, "beforeDisconnect()") ||
+		!strings.Contains(got, "connection refused") {
+		t.Fatalf("failed redial did not finalize the visible code block: %q", got)
+	}
+	if m.root.RunID != root.RunID || m.root.HeadSeq != 4 || m.root.State != "running" || !m.binding.running {
+		t.Fatalf("failed redial changed the last confirmed run state: %+v", m.root)
+	}
+}
+
 func TestCoreTUISubscriptionReconnectRefreshesOptionalCapabilities(t *testing.T) {
 	ctx := tuiTestContext(t)
 	conn, peer := tuiPipe(t, ctx)

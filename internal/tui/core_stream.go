@@ -22,8 +22,9 @@ type coreStream struct {
 	stop       context.CancelFunc
 	gen        uint64
 	msgs       chan coreStreamMsg
-	applied    chan string   // the active run after projection, or empty while idle
-	subscribed chan struct{} // closed after the subscribe request is sent
+	applied    chan string              // the active run after projection, or empty while idle
+	subscribed chan struct{}            // closed after the subscribe request is sent
+	sub        *coreclient.Subscription // published by closing subscribed
 }
 
 type coreStreamMsg struct {
@@ -46,12 +47,17 @@ func (m *coreModel) follow() tea.Cmd {
 		msgs: make(chan coreStreamMsg), applied: make(chan string, 1), subscribed: make(chan struct{}),
 	}
 	m.stream = s
+	if b := m.output.tail(); b != nil && b.dirty {
+		m.schedulePaint()
+	}
 	params := localipc.SubscribeParams{TreeID: m.root.TreeID, AfterSeq: m.root.HeadSeq}
 	go s.follow(m.ctx, m.client, params, m.followedRun())
-	return tea.Batch(s.next(), m.checkTree())
+	return tea.Batch(m.nextStream(), m.checkTree(), m.requestInitialHistory())
 }
 
 func (m *coreModel) detach() {
+	m.stopHistoryQuery()
+	m.stopPaint()
 	m.stopTreeQuery()
 	m.stopInteractionQuery()
 	m.invalidateHandoff("")
@@ -61,11 +67,24 @@ func (m *coreModel) detach() {
 	}
 }
 
-func (s *coreStream) next() tea.Cmd {
+func (m *coreModel) nextStream() tea.Cmd {
+	s, timer := m.stream, m.output.tick
+	var tick <-chan time.Time
+	if timer != nil {
+		tick = timer.C
+	}
 	return func() tea.Msg {
+		// Prioritize a due draw even when there is an unbroken stream of text.
+		select {
+		case <-tick:
+			return corePaintTick{stream: s, timer: timer}
+		default:
+		}
 		select {
 		case msg := <-s.msgs:
 			return msg
+		case <-tick:
+			return corePaintTick{stream: s, timer: timer}
 		case <-s.ctx.Done():
 			return nil
 		}
@@ -95,9 +114,10 @@ func (s *coreStream) follow(life context.Context, c *coreclient.Client, params l
 		_ = s.deliver(coreStreamMsg{err: err}, nil)
 		return
 	}
-	defer sub.Unsubscribe(life)
+	s.sub = sub
+	defer s.sub.Unsubscribe(life)
 	close(s.subscribed)
-	err = s.consume(c, sub, params.TreeID, active)
+	err = s.consume(c, s.sub, params.TreeID, active)
 	if err != nil && s.ctx.Err() == nil {
 		_ = s.deliver(coreStreamMsg{err: err}, nil)
 	}
@@ -166,6 +186,11 @@ func (m *coreModel) applyStream(msg coreStreamMsg) tea.Cmd {
 		return nil
 	}
 	if msg.err != nil {
+		follow := m.atOutputBottom()
+		m.paintTail()
+		if !follow {
+			m.trimLiveOutput()
+		}
 		m.detach()
 		m.confirm = coreRunView{}
 		if m.canRedial(msg.err) {
@@ -173,10 +198,13 @@ func (m *coreModel) applyStream(msg coreStreamMsg) tea.Cmd {
 		} else {
 			m.phase = coreBlocked
 			m.notice = msg.err.Error()
+			m.sealOutput()
 		}
-		m.refresh(false)
+		m.refresh(follow)
 		return m.advance()
 	}
+	follow := m.atOutputBottom()
+	textOnly := false
 	if msg.status != nil && msg.status.runID == m.followedRun() {
 		switch {
 		case msg.status.err != nil:
@@ -199,27 +227,36 @@ func (m *coreModel) applyStream(msg coreStreamMsg) tea.Cmd {
 		m.truncated = true
 		return m.rebuildView()
 	case localipc.Event:
-		rebuild, err := m.projectEvent(frame.Event)
+		if frame.Event.Seq <= m.root.HeadSeq {
+			break
+		}
+		effect, err := m.projectEvent(frame.Event)
 		if err != nil {
 			return m.applyStream(coreStreamMsg{stream: msg.stream, gen: msg.gen, err: err})
 		}
-		if rebuild {
+		if effect == coreEventRebuild {
 			return m.rebuildView()
 		}
 		m.root.HeadSeq = frame.Event.Seq
-		m.applyTreeAtHead()
+		treeChanged := m.applyTreeAtHead()
+		textOnly = effect == coreEventText && !treeChanged
 	}
 	m.reconcileHandoff()
-	m.refresh(false)
+	if !textOnly {
+		if !follow {
+			m.trimLiveOutput()
+		}
+		m.refresh(follow)
+	}
 	msg.stream.applied <- m.followedRun()
-	return tea.Batch(msg.stream.next(), m.checkTree())
+	return tea.Batch(m.nextStream(), m.checkTree(), m.requestInitialHistory())
 }
 
 func (m *coreModel) rebuildView() tea.Cmd {
 	m.detach()
 	m.confirm = coreRunView{}
 	m.phase = coreRebuilding
-	m.refresh(true)
+	m.refresh(false)
 	return m.advance()
 }
 
@@ -243,20 +280,28 @@ type coreEventData struct {
 	} `json:"handoff"`
 }
 
-func (m *coreModel) projectEvent(event localipc.TreeEvent) (bool, error) {
+type coreEventEffect uint8
+
+const (
+	coreEventOther coreEventEffect = iota
+	coreEventText
+	coreEventRebuild
+)
+
+func (m *coreModel) projectEvent(event localipc.TreeEvent) (coreEventEffect, error) {
 	switch event.Type {
 	case "run.started", "run.finished", "driver.event", "handoff.applied", "task.admitted", "task.state", "task.cancel_requested", "interaction.requested", "interaction.answered":
 	default:
-		return false, nil
+		return coreEventOther, nil
 	}
 	var row coreEventData
 	if err := json.Unmarshal(event.Payload, &row); err != nil {
-		return false, fmt.Errorf("tui: invalid %s event: %w", event.Type, err)
+		return coreEventOther, fmt.Errorf("tui: invalid %s event: %w", event.Type, err)
 	}
 	turn := localipc.RunParams{TreeID: event.TreeID, RunID: row.RunID}
 	if event.Type == "run.started" {
 		if !coreID.MatchString(row.RunID) || row.Selection.Driver == "" {
-			return false, errors.New("tui: run.started has no valid run identity or selection")
+			return coreEventOther, errors.New("tui: run.started has no valid run identity or selection")
 		}
 		m.binding = coreRootBinding{runID: row.RunID, selection: row.Selection, running: true}
 		if row.Handoff != nil {
@@ -266,7 +311,7 @@ func (m *coreModel) projectEvent(event localipc.TreeEvent) (bool, error) {
 		}
 		m.observeHandoffOutcome(turn, "", localipc.HandoffBinding{})
 		if m.target.RunID != "" && row.RunID != m.target.RunID {
-			return false, nil
+			return coreEventOther, nil
 		}
 		root := localipc.RootViewSnapshot{
 			TreeID: event.TreeID, RunID: row.RunID, StartSeq: event.Seq, HeadSeq: event.Seq, State: "running", Selection: m.binding.selection,
@@ -279,35 +324,48 @@ func (m *coreModel) projectEvent(event localipc.TreeEvent) (bool, error) {
 			m.binding.running = false
 		}
 		root.HandoffState = m.binding.handoffState
-		m.replaceRoot(root)
+		keepOutput := m.supportsRootHistory() && m.root.TreeID == event.TreeID
+		m.stopHistoryQuery()
+		m.installRoot(root, keepOutput)
+		if keepOutput {
+			m.addOutput(event.Seq, event.Type, "", "", true)
+		}
 		m.notice = ""
-		return false, nil
+		return coreEventOther, nil
 	}
 	if event.Type == "handoff.applied" && row.RunID == m.binding.runID && m.binding.handoffState != "" {
-		bound := m.observeHandoffOutcome(turn, localipc.HandoffApplied, localipc.HandoffBinding{Seq: event.Seq})
-		return !bound, nil
+		if !m.observeHandoffOutcome(turn, localipc.HandoffApplied, localipc.HandoffBinding{Seq: event.Seq}) {
+			return coreEventRebuild, nil
+		}
+		return coreEventOther, nil
 	}
 	if event.Type == "run.finished" && (row.RunID == m.binding.runID || row.RunID == m.root.RunID) {
 		if !driver.TaskTerminal(row.State).Valid() {
-			return false, fmt.Errorf("tui: invalid run.finished state %q", row.State)
+			return coreEventOther, fmt.Errorf("tui: invalid run.finished state %q", row.State)
 		}
 		m.finishRun(row.RunID, row.State, row.Error)
 		if row.RunID == m.root.RunID {
 			m.treeSync.treeSeq = event.Seq
+			if m.supportsRootHistory() {
+				m.addOutput(event.Seq, event.Type, "", row.State, true)
+			}
 		}
-		return false, nil
+		return coreEventOther, nil
 	}
 	if m.root.RunID == "" || row.RunID != m.root.RunID {
-		return false, nil
+		return coreEventOther, nil
 	}
 	var checkTree bool
 	switch event.Type {
 	case "driver.event":
-		m.projectDriverEvent(event.Seq, row)
-		return false, nil
+		if m.projectDriverEvent(event.Seq, row) {
+			m.schedulePaint()
+			return coreEventText, nil
+		}
+		return coreEventOther, nil
 	case "task.admitted":
 		if err := m.admitTask(event.Seq, row); err != nil {
-			return false, err
+			return coreEventOther, err
 		}
 	case "task.state":
 		switch row.State {
@@ -318,13 +376,13 @@ func (m *coreModel) projectEvent(event localipc.TreeEvent) (bool, error) {
 		case "admitted", "queued", "running":
 			checkTree = !m.setNodeState(row.TaskID, row.State)
 		default:
-			return false, fmt.Errorf("tui: invalid task.state %q", row.State)
+			return coreEventOther, fmt.Errorf("tui: invalid task.state %q", row.State)
 		}
 	case "task.cancel_requested":
 		m.cancelTask(row.TaskID)
 	case "interaction.requested", "interaction.answered":
 		if !coreID.MatchString(row.TaskID) || row.ID == "" || (row.Kind != localipc.ApprovalKind && row.Kind != localipc.QuestionKind) {
-			return false, fmt.Errorf("tui: invalid %s identity", event.Type)
+			return coreEventOther, fmt.Errorf("tui: invalid %s identity", event.Type)
 		}
 		pending := localipc.Pending{TaskID: row.TaskID, Kind: row.Kind, ID: row.ID}
 		if event.Type == "interaction.requested" {
@@ -343,14 +401,13 @@ func (m *coreModel) projectEvent(event localipc.TreeEvent) (bool, error) {
 	}
 	m.treeSync.treeSeq = event.Seq
 	m.treeSync.needed = m.treeSync.needed || checkTree
-	return false, nil
+	return coreEventOther, nil
 }
 
-func (m *coreModel) projectDriverEvent(seq int64, row coreEventData) {
+func (m *coreModel) projectDriverEvent(seq int64, row coreEventData) bool {
 	event := row.Event
 	if event.TaskID == "" || event.TaskID == m.root.TreeID {
-		m.projectRootOutput(seq, event)
-		return
+		return m.projectRootOutput(seq, event)
 	}
 	var checkTree bool
 	switch event.Type {
@@ -358,14 +415,15 @@ func (m *coreModel) projectDriverEvent(seq int64, row coreEventData) {
 		checkTree = !m.setNodeState(event.TaskID, "running")
 	case "task_end":
 		if !event.State.Valid() {
-			return
+			return false
 		}
 		checkTree = m.finishTask(event.TaskID, string(event.State), row.AdmissionSeq)
 	default:
-		return
+		return false
 	}
 	m.treeSync.treeSeq = seq
 	m.treeSync.needed = m.treeSync.needed || checkTree
+	return false
 }
 
 func (m *coreModel) finishRun(runID, state, detail string) {
@@ -392,6 +450,6 @@ func (m *coreModel) finishRun(runID, state, detail string) {
 		m.notice = detail
 	}
 	if m.root.State == state {
-		m.output.sealTail()
+		m.sealOutput()
 	}
 }
